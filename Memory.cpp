@@ -15,11 +15,13 @@
 #include <cstdarg>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -414,22 +416,6 @@ static bool FastIsReadable(uintptr_t address,
     return snapshot && IsReadableIn(*snapshot, address, length);
 }
 
-static bool FastIsWritable(uintptr_t address,
-                           const ReadableSnapshot& snapshot,
-                           size_t length = 1) {
-    if (!snapshot || address == 0 || length == 0) return false;
-    auto it = std::upper_bound(
-        snapshot->begin(), snapshot->end(), address,
-        [](uintptr_t value, const ReadableRange& range) {
-            return value < range.base;
-        });
-    if (it == snapshot->begin()) return false;
-    --it;
-    return (it->protection & VM_PROT_WRITE) != 0 &&
-           RangeInBounds(address, static_cast<uintptr_t>(length),
-                         it->base, it->size);
-}
-
 static size_t BytesAvailableInRange(uintptr_t address,
                                     size_t requested,
                                     const ReadableSnapshot& snapshot) {
@@ -759,29 +745,63 @@ struct ReadSpan {
     size_t length = 0;
 };
 
+struct RegionKey {
+    uintptr_t base = 0;
+    uintptr_t size = 0;
+    vm_prot_t protection = 0;
+
+    bool operator==(const RegionKey& other) const noexcept {
+        return base == other.base && size == other.size && protection == other.protection;
+    }
+    bool operator!=(const RegionKey& other) const noexcept { return !(*this == other); }
+};
+
+struct RegionKeyHash {
+    size_t operator()(const RegionKey& key) const noexcept {
+        size_t hash = std::hash<uintptr_t>{}(key.base);
+        auto mix = [&hash](size_t value) {
+            hash ^= value + static_cast<size_t>(0x9e3779b9U) + (hash << 6) + (hash >> 2);
+        };
+        mix(std::hash<uintptr_t>{}(key.size));
+        mix(std::hash<vm_prot_t>{}(key.protection));
+        return hash;
+    }
+};
+
 struct ScanCursor {
-    size_t regionIndex = 0;
+    RegionKey active{};
     uintptr_t address = 0;
+};
+
+struct CandidateTierProgress {
+    uint64_t contextFingerprint = 0;
+    std::unordered_set<RegionKey, RegionKeyHash> completed;
+    std::unordered_set<RegionKey, RegionKeyHash> withReadGaps;
+    std::unordered_map<RegionKey, uint8_t, RegionKeyHash> gapRetryCount;
+    ScanCursor cursor{};
 };
 
 struct LocalReadView {
     const uint8_t* bytes = nullptr;
     uintptr_t base = 0;
+    size_t length = 0;
     const std::vector<ReadSpan>* spans = nullptr;
 };
 
-// Reuse bytes already fetched for the current chunk before issuing another Mach
-// read. This is particularly valuable for Il2CppClass fields in the same block.
 static bool ReadLocalPointer(const LocalReadView& view,
                              uintptr_t address,
                              uintptr_t& output) {
     output = 0;
     if (!view.bytes || !view.spans || address < view.base) return false;
+
     const uintptr_t rawOffset = address - view.base;
-    if (rawOffset > static_cast<uintptr_t>(SIZE_MAX)) return false;
+    if (rawOffset > static_cast<uintptr_t>(view.length)) return false;
     const size_t offset = static_cast<size_t>(rawOffset);
+    if (sizeof(uintptr_t) > view.length - offset) return false;
+
     for (const ReadSpan& span : *view.spans) {
-        if (offset < span.offset || offset - span.offset > span.length) continue;
+        if (span.offset > view.length || span.length > view.length - span.offset) continue;
+        if (offset < span.offset) continue;
         const size_t within = offset - span.offset;
         if (within > span.length || sizeof(uintptr_t) > span.length - within) continue;
         std::memcpy(&output, view.bytes + offset, sizeof(output));
@@ -790,10 +810,79 @@ static bool ReadLocalPointer(const LocalReadView& view,
     return false;
 }
 
-// A normal read is one Mach call. On failure, probe a few distant 16-KiB
-// slices first: if all fail, the task port/range is probably gone and we avoid
-// a storm of tiny RPCs. If any probe succeeds, recursively salvage readable
-// subranges down to minimumPiece, with a strict per-chunk RPC ceiling.
+static RegionKey MakeRegionKey(const ReadableRange& range) {
+    return {range.base, range.size, range.protection};
+}
+
+static void ReconcileProgress(CandidateTierProgress& progress,
+                              uint64_t contextFingerprint,
+                              const std::unordered_set<RegionKey, RegionKeyHash>& currentKeys) {
+    if (progress.contextFingerprint != contextFingerprint) {
+        progress = CandidateTierProgress{};
+        progress.contextFingerprint = contextFingerprint;
+    }
+    for (auto it = progress.completed.begin(); it != progress.completed.end();) {
+        if (currentKeys.find(*it) == currentKeys.end()) it = progress.completed.erase(it);
+        else ++it;
+    }
+    for (auto it = progress.withReadGaps.begin(); it != progress.withReadGaps.end();) {
+        if (currentKeys.find(*it) == currentKeys.end()) it = progress.withReadGaps.erase(it);
+        else ++it;
+    }
+    for (auto it = progress.gapRetryCount.begin(); it != progress.gapRetryCount.end();) {
+        if (currentKeys.find(it->first) == currentKeys.end()) it = progress.gapRetryCount.erase(it);
+        else ++it;
+    }
+    if (progress.cursor.active.base != 0 &&
+        currentKeys.find(progress.cursor.active) == currentKeys.end()) {
+        // Keep the absolute address as a locator. The scanner will rebind it to
+        // a containing/next mapping instead of restarting at address zero.
+        progress.cursor.active = RegionKey{};
+    }
+}
+
+static bool IsTierComplete(const CandidateTierProgress& progress,
+                           const std::unordered_set<RegionKey, RegionKeyHash>& currentKeys) {
+    for (const RegionKey& key : currentKeys) {
+        if (progress.completed.find(key) == progress.completed.end()) return false;
+        if (progress.withReadGaps.find(key) != progress.withReadGaps.end()) {
+            const auto retry = progress.gapRetryCount.find(key);
+            if (retry == progress.gapRetryCount.end() || retry->second == 0) return false;
+        }
+    }
+    return true;
+}
+
+static const ReadableRange* FindResumeRegion(
+    const std::vector<ReadableRange>& candidateRegions,
+    const CandidateTierProgress& progress) {
+    if (progress.cursor.address == 0) return nullptr;
+
+    const ReadableRange* nextRegion = nullptr;
+    for (const ReadableRange& region : candidateRegions) {
+        const RegionKey key = MakeRegionKey(region);
+        if (progress.completed.find(key) != progress.completed.end()) continue;
+        uintptr_t end = 0;
+        if (!SafeAdd(region.base, region.size, end)) continue;
+
+        const bool containsCursor = progress.cursor.address >= region.base &&
+                                    progress.cursor.address < end;
+        if (containsCursor) {
+            // Exact identity is preferred, but a changed protection/size at
+            // the same absolute cursor is also a valid replacement mapping.
+            return &region;
+        }
+        if (region.base > progress.cursor.address &&
+            (!nextRegion || region.base < nextRegion->base)) {
+            nextRegion = &region;
+        }
+    }
+    return nextRegion;
+}
+
+// A normal read is one Mach call. On failure, use bounded breadth-first
+// subdivision so readable islands are not missed merely because a few fixed
+// probe addresses happened to be inaccessible. Only returned spans are valid.
 static bool ReadRemoteAdaptive(mach_port_t task,
                                uintptr_t address,
                                void* output,
@@ -804,61 +893,40 @@ static bool ReadRemoteAdaptive(mach_port_t task,
                                const ScanBudget& budget) {
     readableSpans.clear();
     bytesRead = 0;
-    if (length == 0 || !output || minimumPiece == 0) return false;
+    if (task == MACH_PORT_NULL || address == 0 || length == 0 ||
+        !output || minimumPiece == 0) return false;
 
     auto* destination = static_cast<uint8_t*>(output);
+    // Failed subranges may leave bytes from the previous block in the buffer.
+    // They are never scanned, but zeroing makes accidental future use fail closed.
+    std::memset(destination, 0, length);
     if (!budget.CanContinue()) return false;
+
     if (ReadRemote(task, address, destination, length)) {
         readableSpans.push_back({0, length});
         bytesRead = length;
         return true;
     }
 
-    const size_t probeLength = std::min(minimumPiece, length);
-    std::vector<uint8_t> probe(probeLength);
-    bool remoteResponded = false;
-    const size_t lastProbeOffset = length - probeLength;
-    const size_t probeOffsets[] = {
-        0,
-        (lastProbeOffset / 2) & ~(sizeof(uintptr_t) - 1),
-        lastProbeOffset & ~(sizeof(uintptr_t) - 1)
-    };
-    size_t previousProbeOffset = SIZE_MAX;
-    for (size_t probeOffset : probeOffsets) {
-        if (!budget.CanContinue()) return false;
-        if (probeOffset == previousProbeOffset) continue;
-        previousProbeOffset = probeOffset;
-        uintptr_t probeAddress = 0;
-        if (!SafeAdd(address, static_cast<uintptr_t>(probeOffset), probeAddress)) continue;
-        if (ReadRemote(task, probeAddress, probe.data(), probeLength)) {
-            remoteResponded = true;
-            break;
-        }
-    }
-    if (!remoteResponded) return false;
-
     std::vector<ReadSpan> successful;
-    successful.reserve(32);
     std::vector<ReadSpan> pending;
+    successful.reserve(32);
     pending.reserve(128);
     pending.push_back({0, length});
     size_t pendingIndex = 0;
     size_t recoveryCalls = 0;
-    constexpr size_t kMaxRecoveryReadsPerChunk = 96;
+    // A 1-MiB block split to 16-KiB leaves needs about 126 child reads.
+    // The slightly larger ceiling covers the string-search overlap as well;
+    // remaining holes are reported and retried on a later pass.
+    constexpr size_t kMaxRecoveryReadsPerChunk = 160;
 
-    // Breadth-first recovery tests both sides of a failed block before drilling
-    // deeper into either side. This prevents a damaged low-address page from
-    // consuming the entire recovery budget before readable higher pages are tried.
     while (pendingIndex < pending.size() &&
            recoveryCalls < kMaxRecoveryReadsPerChunk && budget.CanContinue()) {
         const ReadSpan failed = pending[pendingIndex++];
         if (failed.length <= minimumPiece) continue;
 
-        size_t leftLength = failed.length / 2;
-        leftLength &= ~(sizeof(uintptr_t) - 1);
-        if (leftLength == 0 || leftLength >= failed.length) {
-            leftLength = failed.length / 2;
-        }
+        size_t leftLength = (failed.length / 2) & ~(sizeof(uintptr_t) - 1);
+        if (leftLength == 0 || leftLength >= failed.length) leftLength = failed.length / 2;
         const size_t rightLength = failed.length - leftLength;
         if (leftLength == 0 || rightLength == 0) continue;
 
@@ -882,37 +950,41 @@ static bool ReadRemoteAdaptive(mach_port_t task,
 
         if (recoveryCalls >= kMaxRecoveryReadsPerChunk || !budget.CanContinue()) break;
         ++recoveryCalls;
+        const size_t rightOffset = failed.offset + leftLength;
         const bool rightOK = ReadRemote(task, rightAddress,
-                                        destination + failed.offset + leftLength,
-                                        rightLength);
+                                        destination + rightOffset, rightLength);
         if (rightOK) {
-            successful.push_back({failed.offset + leftLength, rightLength});
+            successful.push_back({rightOffset, rightLength});
             bytesRead += rightLength;
         } else if (rightLength > minimumPiece) {
-            pending.push_back({failed.offset + leftLength, rightLength});
+            pending.push_back({rightOffset, rightLength});
         }
     }
 
     if (successful.empty()) return false;
     std::sort(successful.begin(), successful.end(),
-              [](const ReadSpan& a, const ReadSpan& b) {
-                  return a.offset < b.offset;
-              });
+              [](const ReadSpan& a, const ReadSpan& b) { return a.offset < b.offset; });
 
     for (const ReadSpan& span : successful) {
+        if (span.offset > length || span.length > length - span.offset) continue;
         if (readableSpans.empty()) {
             readableSpans.push_back(span);
             continue;
         }
         ReadSpan& last = readableSpans.back();
-        if (last.offset + last.length == span.offset) last.length += span.length;
-        else readableSpans.push_back(span);
+        const size_t lastEnd = last.offset + last.length;
+        if (lastEnd == span.offset) last.length += span.length;
+        else if (span.offset >= lastEnd) readableSpans.push_back(span);
     }
-    return true;
+
+    // The spans are the source of truth. A partially recovered block is still
+    // useful, but callers must not treat bytes outside these spans as readable.
+    return !readableSpans.empty();
 }
 
 struct StringScanResult {
     size_t regionsVisited = 0;
+    size_t readGaps = 0;
     bool completed = false;
     bool foundStopCondition = false;
 };
@@ -945,7 +1017,8 @@ static StringScanResult ScanStringsMulti(
     for (const auto& needle : needles) maximumLength = std::max(maximumLength, needle.size());
     if (maximumLength == 0) return result;
 
-    constexpr uintptr_t kChunk = 4ULL * 1024ULL * 1024ULL;
+    // 1-MiB blocks bound worst-case recovery work on older devices.
+    constexpr uintptr_t kChunk = 1ULL * 1024ULL * 1024ULL;
     constexpr size_t kMinimumRead = 16ULL * 1024ULL;
     uintptr_t overlap = 0;
     uintptr_t readSize = 0;
@@ -960,6 +1033,7 @@ static StringScanResult ScanStringsMulti(
     const auto progressStart = ScanBudget::Clock::now();
 
     auto stopConditionMet = [&]() {
+        if (stopAfterNeedleIndex == -2) return false; // Explicitly scan every supplied region.
         if (stopAfterNeedleIndex >= 0 &&
             static_cast<size_t>(stopAfterNeedleIndex) < output.size()) {
             return !output[static_cast<size_t>(stopAfterNeedleIndex)].empty();
@@ -975,6 +1049,7 @@ static StringScanResult ScanStringsMulti(
         if (!SafeAdd(region.base, region.size, regionEnd)) continue;
 
         uintptr_t address = region.base;
+        bool regionHadReadGaps = false;
         while (address < regionEnd) {
             if (!budget.CanContinue()) break;
             const uintptr_t remaining = regionEnd - address;
@@ -987,8 +1062,8 @@ static StringScanResult ScanStringsMulti(
                 kMinimumRead, spans, bytesRead, budget);
             totalBytes += bytesRead;
             failedBytes += static_cast<uint64_t>(requested) - bytesRead;
-
             if (!budget.CanContinue()) break;
+            if (bytesRead < requested) regionHadReadGaps = true;
             if (anyRead) {
                 const size_t startsInThisChunk = static_cast<size_t>(
                     std::min(kChunk, remaining));
@@ -1015,8 +1090,9 @@ static StringScanResult ScanStringsMulti(
         }
 
         NormalizeStringHits(output);
+        if (regionHadReadGaps) ++result.readGaps;
         if (!budget.CanContinue()) break;
-        if (stopConditionMet()) {
+        if (!regionHadReadGaps && stopConditionMet()) {
             result.foundStopCondition = true;
             break; // Finish this whole region, then let candidate validation run.
         }
@@ -1035,10 +1111,10 @@ static StringScanResult ScanStringsMulti(
 
     NormalizeStringHits(output);
     result.regionsVisited = regionsVisited;
-    result.completed = budget.CanContinue() && regionsVisited == regions.size();
+    result.completed = budget.CanContinue() && regionsVisited == regions.size() && result.readGaps == 0;
     Logf("[SCAN] %s: regioes=%zu/%zu bytes_ok=%" PRIu64
-         " bytes_falha=%" PRIu64 " GameFacade=%zu MatchGame=%zu completo=%d early=%d elapsed_ms=%" PRIu64,
-         stageLabel, regionsVisited, regions.size(), totalBytes, failedBytes,
+         " bytes_nao_lidos=%" PRIu64 " read_gaps=%zu GameFacade=%zu MatchGame=%zu completo=%d early=%d elapsed_ms=%" PRIu64,
+         stageLabel, regionsVisited, regions.size(), totalBytes, failedBytes, result.readGaps,
          output.size() > 0 ? output[0].size() : 0,
          output.size() > 1 ? output[1].size() : 0,
          result.completed ? 1 : 0, result.foundStopCondition ? 1 : 0,
@@ -1100,6 +1176,22 @@ static bool ValidateIl2CppClassAt(
     if (!FastIsReadable(candidate, snapshot, 0x20)) return false;
     if (stringAddresses.find(knownNamePointer) == stringAddresses.end()) return false;
 
+    uintptr_t nameField = 0;
+    uintptr_t actualNamePointer = 0;
+    if (!SafeAdd(candidate, requiredNameOffset, nameField) ||
+        (!ReadLocalPointer(localView, nameField, actualNamePointer) &&
+         !ReadRemoteValue(task, nameField, actualNamePointer)) ||
+        actualNamePointer != knownNamePointer ||
+        !FastIsReadable(actualNamePointer, snapshot) ||
+        !IsCStringBoundaryBefore(task, actualNamePointer, snapshot)) {
+        return false;
+    }
+    char verifiedName[64] = {};
+    if (!ReadCString(task, actualNamePointer, verifiedName, sizeof(verifiedName), snapshot) ||
+        std::strcmp(verifiedName, "GameFacade") != 0) {
+        return false;
+    }
+
     uintptr_t imagePointer = 0;
     uintptr_t imageField = candidate;
     if ((!ReadLocalPointer(localView, imageField, imagePointer) &&
@@ -1139,94 +1231,150 @@ static bool ScanClassCandidatesOnline(
     size_t& weakCandidateCount,
     bool& completed,
     const ScanBudget& budget,
-    const ScanCursor& resumeCursor,
-    ScanCursor& nextCursor,
+    uint64_t contextFingerprint,
+    CandidateTierProgress& progress,
     OnStrongClass&& onStrongClass) {
     weakCandidateCount = 0;
     completed = false;
-    if (task == MACH_PORT_NULL || stringAddresses.empty() || !snapshot ||
-        candidateRegions.empty()) {
-        completed = candidateRegions.empty();
+    if (task == MACH_PORT_NULL || stringAddresses.empty() || !snapshot) return false;
+    if (candidateRegions.empty()) {
+        completed = true;
+        return false;
+    }
+
+    std::unordered_set<RegionKey, RegionKeyHash> currentKeys;
+    currentKeys.reserve(candidateRegions.size());
+    for (const ReadableRange& region : candidateRegions) currentKeys.insert(MakeRegionKey(region));
+    ReconcileProgress(progress, contextFingerprint, currentKeys);
+    if (IsTierComplete(progress, currentKeys)) {
+        completed = true;
         return false;
     }
 
     std::vector<uintptr_t> sortedStrings(stringAddresses.begin(), stringAddresses.end());
     std::sort(sortedStrings.begin(), sortedStrings.end());
-    sortedStrings.erase(std::unique(sortedStrings.begin(), sortedStrings.end()),
-                        sortedStrings.end());
+    sortedStrings.erase(std::unique(sortedStrings.begin(), sortedStrings.end()), sortedStrings.end());
 
     std::vector<ClassLayoutPair> layouts;
     if (IsKnownClassLayout(preferredNameOffset, preferredGCOffset)) {
         layouts.push_back({preferredNameOffset, preferredGCOffset});
     }
     for (const auto& known : kKnownClassLayouts) {
-        bool exists = false;
-        for (const auto& current : layouts) {
-            if (current.name_off == known.name_off && current.gc_off == known.gc_off) {
-                exists = true;
-                break;
-            }
-        }
+        const bool exists = std::any_of(layouts.begin(), layouts.end(), [&](const ClassLayoutPair& current) {
+            return current.name_off == known.name_off && current.gc_off == known.gc_off;
+        });
         if (!exists) layouts.push_back(known);
     }
 
     std::unordered_set<CandidateKey, CandidateKeyHash> seen;
-    // Smaller reference-scan blocks make deadline checks and resume points more
-    // granular on older devices. String scanning keeps its separate 4-MiB blocks.
     constexpr uintptr_t kChunk = 1ULL * 1024ULL * 1024ULL;
     constexpr size_t kMinimumRead = 16ULL * 1024ULL;
     std::vector<uintptr_t> buffer(static_cast<size_t>(kChunk / sizeof(uintptr_t)));
     std::vector<ReadSpan> spans;
+    spans.reserve(32);
     uint64_t bytesReadTotal = 0;
     uint64_t bytesFailedTotal = 0;
     size_t regionsVisited = 0;
     size_t candidatesChecked = 0;
     const auto progressStart = ScanBudget::Clock::now();
 
-    nextCursor = resumeCursor;
-    if (resumeCursor.regionIndex >= candidateRegions.size()) {
-        completed = true;
-        return false;
+    // Keep the one partial cursor first, then visit new/incomplete mappings,
+    // and finally retry previously completed mappings that had unread gaps.
+    // This preserves the partial cursor while still giving transient failures one retry.
+    std::vector<const ReadableRange*> scanOrder;
+    std::unordered_set<RegionKey, RegionKeyHash> orderedKeys;
+    scanOrder.reserve(candidateRegions.size());
+    orderedKeys.reserve(candidateRegions.size());
+    if (const ReadableRange* cursorRegion = FindResumeRegion(candidateRegions, progress)) {
+        const RegionKey key = MakeRegionKey(*cursorRegion);
+        uintptr_t end = 0;
+        if (SafeAdd(cursorRegion->base, cursorRegion->size, end)) {
+            uintptr_t resume = progress.cursor.address;
+            if (resume < cursorRegion->base || resume >= end) resume = cursorRegion->base;
+            scanOrder.push_back(cursorRegion);
+            orderedKeys.insert(key);
+            progress.cursor = {key, resume};
+        }
+    }
+    for (const ReadableRange& region : candidateRegions) {
+        const RegionKey key = MakeRegionKey(region);
+        if (orderedKeys.find(key) != orderedKeys.end()) continue;
+        if (progress.completed.find(key) == progress.completed.end()) {
+            scanOrder.push_back(&region);
+            orderedKeys.insert(key);
+        }
+    }
+    for (const ReadableRange& region : candidateRegions) {
+        const RegionKey key = MakeRegionKey(region);
+        if (orderedKeys.find(key) != orderedKeys.end()) continue;
+        if (progress.completed.find(key) != progress.completed.end() &&
+            progress.withReadGaps.find(key) != progress.withReadGaps.end()) {
+            const auto retry = progress.gapRetryCount.find(key);
+            if (retry == progress.gapRetryCount.end() || retry->second == 0) {
+                scanOrder.push_back(&region);
+                orderedKeys.insert(key);
+            }
+        }
     }
 
-    for (size_t regionIndex = resumeCursor.regionIndex;
-         regionIndex < candidateRegions.size(); ++regionIndex) {
+    for (const ReadableRange* regionPtr : scanOrder) {
+        const ReadableRange& region = *regionPtr;
+        const RegionKey key = MakeRegionKey(region);
+        if (progress.completed.find(key) != progress.completed.end()) {
+            const auto retry = progress.gapRetryCount.find(key);
+            const bool retryGap = progress.withReadGaps.find(key) != progress.withReadGaps.end() &&
+                (retry == progress.gapRetryCount.end() || retry->second == 0);
+            if (!retryGap) continue;
+            progress.completed.erase(key);
+            progress.withReadGaps.erase(key);
+            progress.gapRetryCount[key] = 1;
+            // A completed-with-gaps mapping is retried from its base exactly once.
+        }
         if (!budget.CanContinue()) {
-            nextCursor = {regionIndex, (regionIndex == resumeCursor.regionIndex)
-                ? resumeCursor.address : 0};
+            progress.cursor = {key, region.base};
             break;
         }
-        const ReadableRange& region = candidateRegions[regionIndex];
         ++regionsVisited;
+
         uintptr_t regionEnd = 0;
         if (!SafeAdd(region.base, region.size, regionEnd)) {
-            nextCursor = {regionIndex + 1, 0};
+            progress.withReadGaps.insert(key);
+            progress.completed.insert(key); // Invalid mapping metadata cannot be read.
+            if (progress.cursor.active == key) progress.cursor = ScanCursor{};
             continue;
         }
 
-        uintptr_t address = (regionIndex == resumeCursor.regionIndex &&
-                             resumeCursor.address >= region.base &&
-                             resumeCursor.address < regionEnd)
-            ? resumeCursor.address : region.base;
-        const uintptr_t misalignment = address % sizeof(uintptr_t);
+        uintptr_t address = region.base;
+        if (progress.cursor.active == key && progress.cursor.address >= region.base &&
+            progress.cursor.address < regionEnd) {
+            address = progress.cursor.address;
+        }
+        const uintptr_t misalignment = address % alignof(uintptr_t);
         if (misalignment != 0) {
-            const uintptr_t adjustment = sizeof(uintptr_t) - misalignment;
-            if (!SafeAdd(address, adjustment, address)) {
-                nextCursor = {regionIndex + 1, 0};
+            uintptr_t adjusted = 0;
+            if (!SafeAdd(address, alignof(uintptr_t) - misalignment, adjusted)) {
+                progress.withReadGaps.insert(key);
+                progress.completed.insert(key);
+                progress.cursor = ScanCursor{};
                 continue;
             }
+            address = adjusted;
         }
-        nextCursor = {regionIndex, address};
+        progress.cursor = {key, address};
 
         while (address < regionEnd) {
             if (!budget.CanContinue()) {
-                nextCursor = {regionIndex, address};
+                progress.cursor = {key, address};
                 break;
             }
             const uintptr_t remaining = regionEnd - address;
             uintptr_t requested = std::min(kChunk, remaining);
-            requested &= ~(static_cast<uintptr_t>(sizeof(uintptr_t)) - 1);
-            if (requested < sizeof(uintptr_t)) break;
+            requested &= ~(static_cast<uintptr_t>(alignof(uintptr_t)) - 1);
+            if (requested < sizeof(uintptr_t)) {
+                // A tail smaller than a pointer has no candidate-aligned slot.
+                address = regionEnd;
+                break;
+            }
 
             size_t bytesRead = 0;
             const bool anyRead = ReadRemoteAdaptive(
@@ -1236,31 +1384,48 @@ static bool ScanClassCandidatesOnline(
             bytesFailedTotal += static_cast<uint64_t>(requested) - bytesRead;
 
             if (!budget.CanContinue()) {
-                nextCursor = {regionIndex, address};
-                break; // Re-read this chunk on the next short slice.
+                // The incomplete block is retried from the same address next slice;
+                // a budget stop is not a permanent read gap.
+                progress.cursor = {key, address};
+                break;
             }
+            if (bytesRead < requested) progress.withReadGaps.insert(key);
 
             bool abortedByBudget = false;
             const LocalReadView localView{
-                reinterpret_cast<const uint8_t*>(buffer.data()), address, &spans};
+                reinterpret_cast<const uint8_t*>(buffer.data()), address,
+                static_cast<size_t>(requested), &spans};
+
             if (anyRead) {
                 for (const ReadSpan& span : spans) {
                     if (!budget.CanContinue()) {
-                        nextCursor = {regionIndex, address};
+                        progress.cursor = {key, address};
                         abortedByBudget = true;
                         break;
                     }
-                    const size_t alignedStart =
-                        (span.offset + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1);
-                    if (alignedStart >= span.offset + span.length) continue;
-                    const size_t usableLength =
-                        (span.offset + span.length - alignedStart) & ~(sizeof(uintptr_t) - 1);
+                    if (span.offset > requested || span.length > requested - span.offset) {
+                        progress.withReadGaps.insert(key);
+                        continue;
+                    }
+                    uintptr_t rawSpanAddress = 0;
+                    if (!SafeAdd(address, static_cast<uintptr_t>(span.offset), rawSpanAddress)) {
+                        progress.withReadGaps.insert(key);
+                        continue;
+                    }
+                    const uintptr_t misalignmentInSpan = rawSpanAddress % alignof(uintptr_t);
+                    size_t skip = 0;
+                    if (misalignmentInSpan != 0) {
+                        skip = static_cast<size_t>(alignof(uintptr_t) - misalignmentInSpan);
+                    }
+                    if (skip > span.length) continue;
+                    const size_t usableLength = (span.length - skip) &
+                        ~(static_cast<size_t>(alignof(uintptr_t)) - 1);
                     if (usableLength < sizeof(uintptr_t)) continue;
 
                     uintptr_t spanAddress = 0;
-                    if (!SafeAdd(address, static_cast<uintptr_t>(alignedStart), spanAddress)) continue;
-                    const uintptr_t* words = buffer.data() +
-                        (alignedStart / sizeof(uintptr_t));
+                    if (!SafeAdd(rawSpanAddress, static_cast<uintptr_t>(skip), spanAddress)) continue;
+                    const size_t alignedOffset = span.offset + skip;
+                    const uintptr_t* words = buffer.data() + alignedOffset / sizeof(uintptr_t);
                     const size_t wordCount = usableLength / sizeof(uintptr_t);
 
                     for (size_t index = 0; index < wordCount; ++index) {
@@ -1269,29 +1434,25 @@ static bool ScanClassCandidatesOnline(
                             if (!SafeAdd(spanAddress,
                                          static_cast<uintptr_t>(index * sizeof(uintptr_t)),
                                          resumeAddress)) resumeAddress = address;
-                            nextCursor = {regionIndex, resumeAddress};
+                            progress.cursor = {key, resumeAddress};
                             abortedByBudget = true;
                             break;
                         }
                         const uintptr_t value = words[index];
-                        if (!std::binary_search(sortedStrings.begin(), sortedStrings.end(), value)) {
-                            continue;
-                        }
+                        if (!std::binary_search(sortedStrings.begin(), sortedStrings.end(), value)) continue;
 
                         uintptr_t slotOffset = 0;
                         uintptr_t slotAddress = 0;
                         if (!SafeMul(static_cast<uintptr_t>(index), sizeof(uintptr_t), slotOffset) ||
-                            !SafeAdd(spanAddress, slotOffset, slotAddress)) {
-                            continue;
-                        }
+                            !SafeAdd(spanAddress, slotOffset, slotAddress)) continue;
 
                         static constexpr uintptr_t kNameOffsets[] = {0x10, 0x18};
                         for (uintptr_t nameOffset : kNameOffsets) {
                             if (slotAddress < nameOffset) continue;
                             const uintptr_t candidateClass = slotAddress - nameOffset;
                             if ((candidateClass % alignof(uintptr_t)) != 0) continue;
-                            CandidateKey key{candidateClass, nameOffset};
-                            if (!seen.insert(key).second) continue;
+                            CandidateKey candidateKey{candidateClass, nameOffset};
+                            if (!seen.insert(candidateKey).second) continue;
 
                             bool strongAccepted = false;
                             for (const ClassLayoutPair& layout : layouts) {
@@ -1303,22 +1464,17 @@ static bool ScanClassCandidatesOnline(
                                         stringAddresses, snapshot, localView, strong, false, budget)) {
                                     strongAccepted = true;
                                     if (onStrongClass(strong, localView)) {
-                                        completed = false; // Early success, not a full address-space pass.
-                                        nextCursor = {regionIndex, address};
+                                        progress.cursor = {key, address};
                                         Logf("[SCAN] classe validada online: candidates=%zu regioes=%zu/%zu",
                                              candidatesChecked, regionsVisited, candidateRegions.size());
                                         return true;
                                     }
                                     if (!budget.CanContinue()) {
-                                        nextCursor = {regionIndex, slotAddress};
+                                        progress.cursor = {key, slotAddress};
                                         abortedByBudget = true;
                                         break;
                                     }
                                 }
-                            }
-                            if (!budget.CanContinue()) {
-                                nextCursor = {regionIndex, slotAddress};
-                                abortedByBudget = true;
                             }
                             if (abortedByBudget) break;
 
@@ -1336,7 +1492,7 @@ static bool ScanClassCandidatesOnline(
                                 }
                             }
                             if (!budget.CanContinue()) {
-                                nextCursor = {regionIndex, slotAddress};
+                                progress.cursor = {key, slotAddress};
                                 abortedByBudget = true;
                                 break;
                             }
@@ -1346,41 +1502,47 @@ static bool ScanClassCandidatesOnline(
                     if (abortedByBudget) break;
                 }
             }
-            if (abortedByBudget || !budget.CanContinue()) {
-                if (nextCursor.regionIndex != regionIndex || nextCursor.address == 0) {
-                    nextCursor = {regionIndex, address};
-                }
-                break; // Never skip unread bytes at a timed-out chunk.
-            }
+
+            if (abortedByBudget || !budget.CanContinue()) break;
 
             uintptr_t next = 0;
             if (!SafeAdd(address, requested, next) || next <= address) {
-                nextCursor = {regionIndex + 1, 0};
+                progress.withReadGaps.insert(key);
                 address = regionEnd;
                 break;
             }
             address = next;
-            nextCursor = {regionIndex, address};
+            progress.cursor = {key, address};
         }
 
-        if (address >= regionEnd) nextCursor = {regionIndex + 1, 0};
-        if (!budget.CanContinue()) break;
+        if (address >= regionEnd) {
+            progress.completed.insert(key);
+            if (progress.cursor.active == key) progress.cursor = ScanCursor{};
+        } else if (!budget.CanContinue()) {
+            if (!(progress.cursor.active == key && progress.cursor.address > address &&
+                  progress.cursor.address < regionEnd)) {
+                progress.cursor = {key, address};
+            }
+            break;
+        }
+
         if ((regionsVisited % 128) == 0) {
             const uint64_t elapsed = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     ScanBudget::Clock::now() - progressStart).count());
-            Logf("[SCAN] referencias online: regioes=%zu/%zu bytes_ok=%" PRIu64
-                 " bytes_falha=%" PRIu64 " candidatos=%zu fracos=%zu elapsed_ms=%" PRIu64,
+            Logf("[SCAN] refs progresso: regioes=%zu/%zu bytes_ok=%" PRIu64
+                 " bytes_nao_lidos=%" PRIu64 " candidatos=%zu gaps=%zu elapsed_ms=%" PRIu64,
                  regionsVisited, candidateRegions.size(), bytesReadTotal,
-                 bytesFailedTotal, candidatesChecked, weakCandidateCount, elapsed);
+                 bytesFailedTotal, candidatesChecked, progress.withReadGaps.size(), elapsed);
         }
     }
 
-    completed = budget.CanContinue() && nextCursor.regionIndex >= candidateRegions.size();
+    completed = IsTierComplete(progress, currentKeys);
     Logf("[SCAN] referencias online: regioes=%zu/%zu bytes_ok=%" PRIu64
-         " bytes_falha=%" PRIu64 " candidatos=%zu fracos=%zu completo=%d elapsed_ms=%" PRIu64,
-         regionsVisited, candidateRegions.size(), bytesReadTotal, bytesFailedTotal,
-         candidatesChecked, weakCandidateCount, completed ? 1 : 0, budget.ElapsedMs());
+         " bytes_nao_lidos=%" PRIu64 " candidatos=%zu fracos=%zu gaps=%zu completo=%d elapsed_ms=%" PRIu64,
+         progress.completed.size(), candidateRegions.size(), bytesReadTotal,
+         bytesFailedTotal, candidatesChecked, weakCandidateCount,
+         progress.withReadGaps.size(), completed ? 1 : 0, budget.ElapsedMs());
     return false;
 }
 
@@ -1404,7 +1566,8 @@ static bool ClassNameMatchesFromKlass(
         !FastIsReadable(nameField, snapshot, sizeof(uintptr_t)) ||
         !ReadRemoteValue(task, nameField, namePointer) ||
         namePointer == 0 ||
-        !FastIsReadable(namePointer, snapshot)) {
+        !FastIsReadable(namePointer, snapshot) ||
+        !IsCStringBoundaryBefore(task, namePointer, snapshot)) {
         return false;
     }
 
@@ -1439,7 +1602,7 @@ static SFProbeResult TryReadMatchGameCachedOffset(
     result.failStage = 'B';
     uintptr_t object = 0;
     if (!budget.CanContinue() || !ReadRemoteValue(task, fieldAddress, object) ||
-        object == 0 || !FastIsWritable(object, snapshot, sizeof(uintptr_t))) return result;
+        object == 0 || !FastIsReadable(object, snapshot, sizeof(uintptr_t))) return result;
 
     result.failStage = 'C';
     uintptr_t objectKlass = 0;
@@ -1470,7 +1633,7 @@ static SFProbeResult TryReadMatchGameViaSF(
     SFProbeResult result{};
     result.failStage = 'A';
     if (!budget.CanContinue() || task == MACH_PORT_NULL || staticFields == 0 ||
-        !FastIsWritable(staticFields, snapshot, sizeof(uintptr_t))) return result;
+        !FastIsReadable(staticFields, snapshot, sizeof(uintptr_t))) return result;
 
     // Do not assume MatchGame is the second static field (+0x8). Read a small,
     // bounded prefix of GameFacade static data once and inspect pointer slots.
@@ -1480,7 +1643,7 @@ static SFProbeResult TryReadMatchGameViaSF(
     const size_t bytesToRead = std::min(available, kStaticWindowBytes) &
                                ~(sizeof(uintptr_t) - 1);
     if (bytesToRead < sizeof(uintptr_t) ||
-        !FastIsWritable(staticFields, snapshot, bytesToRead)) return result;
+        !FastIsReadable(staticFields, snapshot, bytesToRead)) return result;
 
     std::array<uintptr_t, kStaticWindowBytes / sizeof(uintptr_t)> slots{};
     if (!budget.CanContinue() ||
@@ -1537,13 +1700,16 @@ static SFProbeResult TryReadMatchGameViaSF(
             }
 
             bool nameMatches = false;
-            if (!matchGameStringAddresses.empty()) {
-                nameMatches = matchGameStringAddresses.find(namePointer) !=
-                              matchGameStringAddresses.end();
+            if (matchGameStringAddresses.find(namePointer) != matchGameStringAddresses.end()) {
+                // A raw substring hit is not enough: reject suffix matches such
+                // as OtherMatchGame and verify the complete NUL-terminated name.
+                char checkedName[64] = {};
+                nameMatches = IsCStringBoundaryBefore(task, namePointer, snapshot) &&
+                    ReadCString(task, namePointer, checkedName, sizeof(checkedName), snapshot) &&
+                    std::strcmp(checkedName, "MatchGame") == 0;
             }
-            // The first readonly tier may have stopped after its metadata mapping.
-            // A valid class can therefore point at a duplicate string outside the
-            // cached hit set; confirm the actual C string before rejecting it.
+            // Cached hits may be incomplete. A pointer not in the current set is
+            // still checked directly rather than being rejected prematurely.
             if (!nameMatches) {
                 nameMatches = ClassNameMatchesFromKlass(
                     task, objectKlass, nameOffset, "MatchGame", snapshot);
@@ -1589,7 +1755,7 @@ struct PersistCacheDisk {
 #pragma pack(pop)
 
 static constexpr uint32_t kCacheMagic = 0x46464D47; // "FFMG"
-static constexpr uint32_t kCacheVersion = 1;
+static constexpr uint32_t kCacheVersion = 2;
 
 static uint32_t CacheChecksum(const PersistCacheDisk& cache) {
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&cache);
@@ -1641,7 +1807,7 @@ static PersistCache LoadPersistCache() {
 
     if (!IsKnownClassLayout(nameOffset, gcOffset) ||
         !IsKnownStaticFieldsOffset(staticFieldsOffset) ||
-        matchGameOffset == 0 || matchGameOffset > 0x100 ||
+        matchGameOffset == 0 || matchGameOffset >= 0x400 ||
         (matchGameOffset % alignof(uintptr_t)) != 0) {
         return output;
     }
@@ -1658,7 +1824,7 @@ static void SavePersistCache(const PersistCache& cache) {
     if (!cache.valid ||
         !IsKnownClassLayout(cache.gfNameOffset, cache.gfGCOffset) ||
         !IsKnownStaticFieldsOffset(cache.gfClassToStaticFieldsOffset) ||
-        cache.matchGameFieldOffset == 0 || cache.matchGameFieldOffset > 0x100 ||
+        cache.matchGameFieldOffset == 0 || cache.matchGameFieldOffset >= 0x400 ||
         (cache.matchGameFieldOffset % alignof(uintptr_t)) != 0) {
         return;
     }
@@ -1703,19 +1869,11 @@ static void SavePersistCache(const PersistCache& cache) {
 // FindStaticMatchGame
 // -----------------------------------------------------------------------------
 
-struct CandidateTierProgress {
-    uint64_t fingerprint = 0;
-    ScanCursor cursor{};
-    bool completed = false;
-};
-
-static std::mutex g_CandidateProgressMutex;
-static std::array<CandidateTierProgress, 4> g_CandidateProgress{};
+static std::array<CandidateTierProgress, 5> g_CandidateProgress{};
 
 static uint64_t CandidateScanFingerprint(
     mach_port_t task,
     uintptr_t unityBase,
-    const std::vector<ReadableRange>& ranges,
     const std::unordered_set<uintptr_t>& stringAddresses,
     uintptr_t preferredNameOffset,
     uintptr_t preferredGCOffset) {
@@ -1731,11 +1889,9 @@ static uint64_t CandidateScanFingerprint(
     mix(static_cast<uint64_t>(unityBase));
     mix(static_cast<uint64_t>(preferredNameOffset));
     mix(static_cast<uint64_t>(preferredGCOffset));
-    mix(static_cast<uint64_t>(ranges.size()));
-    for (const auto& range : ranges) {
-        mix(static_cast<uint64_t>(range.base));
-        mix(static_cast<uint64_t>(range.size));
-        mix(static_cast<uint64_t>(range.protection));
+    std::array<uint8_t, 16> uuid{};
+    if (CopyUnityUUID(uuid)) {
+        for (uint8_t byte : uuid) mix(byte);
     }
     std::vector<uintptr_t> sortedStrings(stringAddresses.begin(), stringAddresses.end());
     std::sort(sortedStrings.begin(), sortedStrings.end());
@@ -1749,6 +1905,53 @@ static std::mutex g_StringHintsMutex;
 static mach_port_t g_StringHintsTask = MACH_PORT_NULL;
 static uintptr_t g_StringHintsUnityBase = 0;
 static std::vector<std::vector<uintptr_t>> g_StringHints;
+
+// Runtime-only candidates: addresses are scoped to task + UnityBase and are
+// never persisted. The cache is merely a shortlist; every candidate is re-read.
+static std::mutex g_RuntimeCandidatesMutex;
+static mach_port_t g_RuntimeCandidatesTask = MACH_PORT_NULL;
+static uintptr_t g_RuntimeCandidatesUnityBase = 0;
+static std::vector<Il2CppClassCheck> g_RuntimeGameFacadeCandidates;
+
+static void ResetRuntimeCandidatesForSession(mach_port_t task, uintptr_t unityBase) {
+    std::lock_guard<std::mutex> lock(g_RuntimeCandidatesMutex);
+    if (g_RuntimeCandidatesTask != task || g_RuntimeCandidatesUnityBase != unityBase) {
+        g_RuntimeCandidatesTask = task;
+        g_RuntimeCandidatesUnityBase = unityBase;
+        g_RuntimeGameFacadeCandidates.clear();
+    }
+}
+
+static void RememberRuntimeGameFacade(const Il2CppClassCheck& candidate) {
+    if (candidate.klass == 0 || candidate.name_ptr == 0 || candidate.weak) return;
+    std::lock_guard<std::mutex> lock(g_RuntimeCandidatesMutex);
+    const auto existing = std::find_if(g_RuntimeGameFacadeCandidates.begin(),
+                                       g_RuntimeGameFacadeCandidates.end(),
+        [&](const Il2CppClassCheck& item) { return item.klass == candidate.klass; });
+    if (existing != g_RuntimeGameFacadeCandidates.end()) {
+        *existing = candidate;
+        return;
+    }
+    constexpr size_t kMaxRuntimeCandidates = 16;
+    if (g_RuntimeGameFacadeCandidates.size() >= kMaxRuntimeCandidates) {
+        g_RuntimeGameFacadeCandidates.erase(g_RuntimeGameFacadeCandidates.begin());
+    }
+    g_RuntimeGameFacadeCandidates.push_back(candidate);
+}
+
+static std::vector<Il2CppClassCheck> CopyRuntimeGameFacadeCandidates() {
+    std::lock_guard<std::mutex> lock(g_RuntimeCandidatesMutex);
+    return g_RuntimeGameFacadeCandidates;
+}
+
+static void ForgetRuntimeGameFacade(uintptr_t klass) {
+    if (klass == 0) return;
+    std::lock_guard<std::mutex> lock(g_RuntimeCandidatesMutex);
+    g_RuntimeGameFacadeCandidates.erase(
+        std::remove_if(g_RuntimeGameFacadeCandidates.begin(), g_RuntimeGameFacadeCandidates.end(),
+                       [&](const Il2CppClassCheck& item) { return item.klass == klass; }),
+        g_RuntimeGameFacadeCandidates.end());
+}
 
 static std::vector<std::vector<uintptr_t>> GetValidatedStringHints(
     mach_port_t task,
@@ -1794,7 +1997,29 @@ static void SaveStringHints(mach_port_t task,
     g_StringHints = hits;
 }
 
+static std::vector<ReadableRange> RegionsContainingHits(
+    const std::vector<uintptr_t>& hits,
+    const std::vector<ReadableRange>& universe) {
+    std::vector<ReadableRange> result;
+    if (hits.empty()) return result;
+    for (const ReadableRange& range : universe) {
+        uintptr_t end = 0;
+        if (!SafeAdd(range.base, range.size, end)) continue;
+        const bool contains = std::any_of(hits.begin(), hits.end(), [&](uintptr_t hit) {
+            return hit >= range.base && hit < end;
+        });
+        if (contains) result.push_back(range);
+    }
+    return result;
+}
+
 uintptr_t FindStaticMatchGame() {
+    static std::mutex scanMutex;
+    std::unique_lock<std::mutex> scanLock(scanMutex, std::try_to_lock);
+    if (!scanLock.owns_lock()) {
+        Log("[-] FindStaticMatchGame: scan ja em andamento; chamada concorrente ignorada");
+        return 0;
+    }
     static std::mutex retryMutex;
     static ScanBudget::Clock::time_point nextRetry{};
     static mach_port_t retryTask = MACH_PORT_NULL;
@@ -1805,6 +2030,7 @@ uintptr_t FindStaticMatchGame() {
         return 0;
     }
     const uintptr_t unityBaseAddr = GetUnityBase();
+    ResetRuntimeCandidatesForSession(task, unityBaseAddr);
 
     const auto callNow = ScanBudget::Clock::now();
     {
@@ -1909,9 +2135,34 @@ uintptr_t FindStaticMatchGame() {
     const std::vector<std::string> needles = {"GameFacade", "MatchGame"};
     std::vector<std::vector<uintptr_t>> stringHits = GetValidatedStringHints(
         task, unityBaseAddr, needles, snapshot);
+
+    // Re-scan only the exact mappings that previously contained validated hints.
+    // This refreshes duplicate strings in the known metadata mapping without
+    // walking the entire readonly address space on every 45-second slice.
+    std::vector<uintptr_t> cachedHitAddresses;
+    if (stringHits.size() > 0)
+        cachedHitAddresses.insert(cachedHitAddresses.end(), stringHits[0].begin(), stringHits[0].end());
+    if (stringHits.size() > 1)
+        cachedHitAddresses.insert(cachedHitAddresses.end(), stringHits[1].begin(), stringHits[1].end());
+    std::sort(cachedHitAddresses.begin(), cachedHitAddresses.end());
+    cachedHitAddresses.erase(std::unique(cachedHitAddresses.begin(), cachedHitAddresses.end()),
+                             cachedHitAddresses.end());
+    const std::vector<ReadableRange> cachedHintRegions =
+        RegionsContainingHits(cachedHitAddresses, *snapshot);
+    if (!cachedHintRegions.empty() && budget.CanContinue()) {
+        const auto hintSeeds = stringHits;
+        const StringScanResult refreshed = ScanStringsMulti(
+            task, cachedHintRegions, needles, stringHits, budget,
+            "strings-cached-hit-regions", &hintSeeds, -2);
+        Logf("[CACHE] refresh de regioes conhecidas: regioes=%zu completo=%d",
+             refreshed.regionsVisited, refreshed.completed ? 1 : 0);
+    }
+    NormalizeStringHits(stringHits);
+
     const bool cachedGameFacade = !stringHits.empty() && !stringHits[0].empty();
-    if (cachedGameFacade) {
-        Logf("[CACHE] string hints revalidados: GameFacade=%zu MatchGame=%zu",
+    const bool cachedMatchGame = stringHits.size() > 1 && !stringHits[1].empty();
+    if (cachedGameFacade || cachedMatchGame) {
+        Logf("[CACHE] string hints apos revalidacao: GameFacade=%zu MatchGame=%zu",
              stringHits[0].size(), stringHits.size() > 1 ? stringHits[1].size() : 0);
     }
 
@@ -1923,28 +2174,19 @@ uintptr_t FindStaticMatchGame() {
     orderedReadonly.insert(orderedReadonly.end(), readonlyPriority.begin(), readonlyPriority.end());
     orderedReadonly.insert(orderedReadonly.end(), readonlyRemainder.begin(), readonlyRemainder.end());
 
-    size_t readonlyRegionsScanned = 0;
-    bool stringsComplete = false; // true only when this attempt scanned every selected range.
-    if (cachedGameFacade) {
-        // These addresses were re-read and validated for this task/UnityBase. Do not
-        // reread the same first metadata mapping on every 45-second resume slice.
-        // MatchGame validation has a direct C-string fallback for unseen duplicates.
-        readonlyRegionsScanned = orderedReadonly.size();
-        Log("[CACHE] hints readonly revalidados; repeticao da busca de strings ignorada");
-    }
-    if (!cachedGameFacade && !orderedReadonly.empty()) {
-        // Stop after the first complete mapping that contains GameFacade. Large
-        // nearby regions are deliberately eligible; this matches the prior log.
+    bool stringsComplete = false; // Means the ordered readonly set was fully scanned, not just that hits exist.
+    if (!(cachedGameFacade && cachedMatchGame) && !orderedReadonly.empty() && budget.CanContinue()) {
         const auto initialStringSeeds = stringHits;
+        const int stopIndex = cachedGameFacade ? 1 : (cachedMatchGame ? 0 : -1);
         const StringScanResult result = ScanStringsMulti(
             task, orderedReadonly, needles, stringHits, budget,
-            "strings-readonly-priority", &initialStringSeeds, 0);
-        readonlyRegionsScanned = result.regionsVisited;
+            "strings-readonly-priority", &initialStringSeeds, stopIndex);
         stringsComplete = result.completed;
     }
 
     if (stringHits.size() != needles.size()) stringHits.resize(needles.size());
-    if (stringHits[0].empty() && !writableRanges.empty() && budget.CanContinue()) {
+    if ((stringHits[0].empty() || stringHits[1].empty()) &&
+        !writableRanges.empty() && budget.CanContinue()) {
         std::vector<ReadableRange> writablePriority, writableRemainder;
         PrioritizeRangesByUnityDistance(writableRanges, unityBaseAddr,
                                         writablePriority, writableRemainder);
@@ -1955,7 +2197,8 @@ uintptr_t FindStaticMatchGame() {
         const auto writableStringSeeds = stringHits;
         const StringScanResult result = ScanStringsMulti(
             task, orderedWritable, needles, stringHits, budget,
-            "strings-writable-fallback", &writableStringSeeds, 0);
+            "strings-writable-fallback", &writableStringSeeds,
+            !stringHits[0].empty() ? 1 : (!stringHits[1].empty() ? 0 : -1));
         if (!result.completed && !budget.CanContinue()) {
             SaveStringHints(task, unityBaseAddr, stringHits);
             return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s na busca de strings writable" :
@@ -1984,6 +2227,37 @@ uintptr_t FindStaticMatchGame() {
     Logf("[SCAN] strings utilizaveis: GameFacade=%zu MatchGame=%zu readonly_completo=%d",
          stringHits[0].size(), stringHits[1].size(), stringsComplete ? 1 : 0);
 
+    std::vector<ReadableRange> metadataHitRegions = RegionsContainingHits(stringHits[0], *snapshot);
+    {
+        const auto mgRegions = RegionsContainingHits(stringHits[1], *snapshot);
+        for (const ReadableRange& range : mgRegions) {
+            const bool duplicate = std::any_of(metadataHitRegions.begin(), metadataHitRegions.end(),
+                [&](const ReadableRange& existing) {
+                    return existing.base == range.base && existing.size == range.size &&
+                           existing.protection == range.protection;
+                });
+            if (!duplicate) metadataHitRegions.push_back(range);
+        }
+    }
+
+    auto removeMetadataRanges = [&](std::vector<ReadableRange>& ranges) {
+        ranges.erase(std::remove_if(ranges.begin(), ranges.end(), [&](const ReadableRange& range) {
+            return std::any_of(metadataHitRegions.begin(), metadataHitRegions.end(),
+                [&](const ReadableRange& metadata) {
+                    return metadata.base == range.base && metadata.size == range.size &&
+                           metadata.protection == range.protection;
+                });
+        }), ranges.end());
+    };
+    removeMetadataRanges(readonlyPriority);
+    removeMetadataRanges(readonlyRemainder);
+    std::vector<ReadableRange> writablePriority, writableRemainder;
+    PrioritizeRangesByUnityDistance(writableRanges, unityBaseAddr,
+                                    writablePriority, writableRemainder);
+    removeMetadataRanges(writablePriority);
+    removeMetadataRanges(writableRemainder);
+    Logf("[SCAN] metadata_hit_regions=%zu; duplicatas removidas dos demais tiers", metadataHitRegions.size());
+
     const uintptr_t preferredNameOffset = diskCache.valid ? diskCache.gfNameOffset : 0;
     const uintptr_t preferredGCOffset = diskCache.valid ? diskCache.gfGCOffset : 0;
 
@@ -1992,37 +2266,24 @@ uintptr_t FindStaticMatchGame() {
     auto tryCandidateTier = [&](const std::vector<ReadableRange>& candidateRanges,
                                 const char* tierLabel,
                                 size_t tierIndex) -> uintptr_t {
-        if (candidateRanges.empty() || !budget.CanContinue()) return 0;
+        if (candidateRanges.empty() || !budget.CanContinue() || tierIndex >= g_CandidateProgress.size()) return 0;
         Logf("[SCAN] referencias online tier=%s regioes=%zu", tierLabel, candidateRanges.size());
         size_t weakCandidates = 0;
         bool completed = false;
         uintptr_t foundObject = 0;
+
         const uint64_t fingerprint = CandidateScanFingerprint(
-            task, unityBaseAddr, candidateRanges, gameFacadeStringSet,
+            task, unityBaseAddr, gameFacadeStringSet,
             preferredNameOffset, preferredGCOffset);
-        ScanCursor resumeCursor{};
-        {
-            std::lock_guard<std::mutex> progressLock(g_CandidateProgressMutex);
-            CandidateTierProgress& progress = g_CandidateProgress[tierIndex];
-            if (progress.fingerprint != fingerprint) {
-                progress.fingerprint = fingerprint;
-                progress.cursor = {};
-                progress.completed = false;
-            }
-            if (progress.completed) {
-                Logf("[CACHE] tier=%s ja concluido para este snapshot", tierLabel);
-                return 0;
-            }
-            resumeCursor = progress.cursor;
-        }
-        ScanCursor nextCursor{};
+        CandidateTierProgress& progress = g_CandidateProgress[tierIndex];
 
         const bool found = ScanClassCandidatesOnline(
             task, gameFacadeStringSet, candidateRanges, snapshot,
             preferredNameOffset, preferredGCOffset, weakCandidates, completed,
-            budget, resumeCursor, nextCursor,
+            budget, fingerprint, progress,
             [&](const Il2CppClassCheck& gameFacade,
                 const LocalReadView& localView) -> bool {
+                RememberRuntimeGameFacade(gameFacade);
                 Logf("[CANDIDATE] GameFacade class=0x%" PRIxPTR
                      " nameOff=0x%" PRIxPTR " gcOff=0x%" PRIxPTR,
                      gameFacade.klass, gameFacade.name_off, gameFacade.gc_off);
@@ -2044,10 +2305,9 @@ uintptr_t FindStaticMatchGame() {
                     uintptr_t sfField = 0, staticFields = 0;
                     if (!SafeAdd(gameFacade.klass, staticFieldsOffset, sfField)) continue;
                     if (!ReadLocalPointer(localView, sfField, staticFields) &&
-                        (!budget.CanContinue() ||
-                         !ReadRemoteValue(task, sfField, staticFields))) continue;
+                        (!budget.CanContinue() || !ReadRemoteValue(task, sfField, staticFields))) continue;
                     if (staticFields == 0 ||
-                        !FastIsWritable(staticFields, snapshot, sizeof(uintptr_t))) continue;
+                        !FastIsReadable(staticFields, snapshot, sizeof(uintptr_t))) continue;
 
                     const SFProbeResult probe = TryReadMatchGameViaSF(
                         task, staticFields, gameFacade.name_off,
@@ -2087,103 +2347,113 @@ uintptr_t FindStaticMatchGame() {
                 return false;
             });
 
-        {
-            std::lock_guard<std::mutex> progressLock(g_CandidateProgressMutex);
-            CandidateTierProgress& progress = g_CandidateProgress[tierIndex];
-            if (found) {
-                progress.cursor = {};
-                progress.completed = false;
-            } else if (completed) {
-                progress.cursor = {};
-                progress.completed = true;
-            } else {
-                progress.cursor = nextCursor;
-                progress.completed = false;
-            }
-        }
-
-        Logf("[SCAN] tier=%s completo=%d candidatos_fracos=%zu resume_region=%zu resume_addr=0x%" PRIxPTR,
-             tierLabel, completed ? 1 : 0, weakCandidates,
-             nextCursor.regionIndex, nextCursor.address);
+        const size_t gaps = progress.withReadGaps.size();
+        Logf("[SCAN] tier=%s completo=%d regioes_concluidas=%zu gaps=%zu candidatos_fracos=%zu",
+             tierLabel, completed ? 1 : 0, progress.completed.size(), gaps, weakCandidates);
         return found ? foundObject : 0;
     };
 
-    std::vector<ReadableRange> writablePriority, writableRemainder;
-    PrioritizeRangesByUnityDistance(writableRanges, unityBaseAddr,
-                                    writablePriority, writableRemainder);
-    uintptr_t found = tryCandidateTier(writablePriority, "writable-near-unity", 0);
-    if (found != 0) {
-        std::lock_guard<std::mutex> lock(retryMutex);
-        nextRetry = {};
-        return found;
-    }
-    if (!budget.CanContinue()) {
-        SaveStringHints(task, unityBaseAddr, stringHits);
-        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no tier writable prioritario" :
-                                                   "scan cancelado", budget.TimedOut());
-    }
-
-    found = tryCandidateTier(writableRemainder, "writable-restante", 1);
-    if (found != 0) {
-        std::lock_guard<std::mutex> lock(retryMutex);
-        nextRetry = {};
-        return found;
-    }
-    if (!budget.CanContinue()) {
-        SaveStringHints(task, unityBaseAddr, stringHits);
-        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no tier writable restante" :
-                                                   "scan cancelado", budget.TimedOut());
-    }
-
-    // Fallback: when the first string-bearing mapping was not enough, continue
-    // through the unread readonly mappings, preserving already found addresses.
-    bool addedStringHits = false;
-    if (readonlyRegionsScanned < orderedReadonly.size() && budget.CanContinue()) {
-        std::vector<ReadableRange> unreadReadonly(
-            orderedReadonly.begin() + static_cast<std::ptrdiff_t>(readonlyRegionsScanned),
-            orderedReadonly.end());
-        const auto previousGF = stringHits[0];
-        const auto seedStringHits = stringHits;
-        const StringScanResult fallbackStrings = ScanStringsMulti(
-            task, unreadReadonly, needles, stringHits, budget,
-            "strings-readonly-remainder", &seedStringHits, -1);
-        NormalizeStringHits(stringHits);
-        addedStringHits = stringHits[0].size() > previousGF.size();
-        stringsComplete = fallbackStrings.completed;
-        LogStringHitDetails("strings-fallback-final", "GameFacade", stringHits[0], *snapshot, unityBaseAddr);
-        LogStringHitDetails("strings-fallback-final", "MatchGame", stringHits[1], *snapshot, unityBaseAddr);
-        SaveStringHints(task, unityBaseAddr, stringHits);
-        if (addedStringHits && budget.CanContinue()) {
-            gameFacadeStringSet = makeStringSet();
-            // Only the smaller near-Unity writable tier is retried first; the
-            // full remainder remains available immediately afterward.
-            found = tryCandidateTier(writablePriority, "writable-retry-extra-strings", 0);
-            if (found != 0) {
-                std::lock_guard<std::mutex> lock(retryMutex);
-                nextRetry = {};
-                return found;
-            }
-            if (!budget.CanContinue()) {
-                return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no retry de strings" :
-                                                           "scan cancelado", budget.TimedOut());
-            }
+    // Fast path: reuse runtime GameFacade candidates, but revalidate every
+    // class/name/static_fields pointer before accepting a MatchGame object.
+    for (const Il2CppClassCheck& cachedGF : CopyRuntimeGameFacadeCandidates()) {
+        if (!budget.CanContinue()) break;
+        const LocalReadView emptyView{};
+        Il2CppClassCheck revalidatedGF{};
+        auto runtimeNameSet = gameFacadeStringSet;
+        runtimeNameSet.insert(cachedGF.name_ptr);
+        if (!ValidateIl2CppClassAt(task, cachedGF.klass, cachedGF.name_ptr,
+                                   cachedGF.name_off, cachedGF.gc_off,
+                                   runtimeNameSet, snapshot, emptyView,
+                                   revalidatedGF, false, budget)) {
+            ForgetRuntimeGameFacade(cachedGF.klass);
+            continue;
+        }
+        std::vector<uintptr_t> sfOffsets;
+        const bool layoutMatches = diskCache.valid &&
+            cachedGF.name_off == diskCache.gfNameOffset && cachedGF.gc_off == diskCache.gfGCOffset;
+        if (layoutMatches && IsKnownStaticFieldsOffset(diskCache.gfClassToStaticFieldsOffset))
+            sfOffsets.push_back(diskCache.gfClassToStaticFieldsOffset);
+        for (uintptr_t off : kStaticFieldsOffsets) {
+            if (std::find(sfOffsets.begin(), sfOffsets.end(), off) == sfOffsets.end()) sfOffsets.push_back(off);
+        }
+        for (uintptr_t sfOff : sfOffsets) {
+            if (!budget.CanContinue()) break;
+            uintptr_t sfField = 0, staticFields = 0;
+            if (!SafeAdd(cachedGF.klass, sfOff, sfField) ||
+                !FastIsReadable(sfField, snapshot, sizeof(uintptr_t)) ||
+                !ReadRemoteValue(task, sfField, staticFields) || staticFields == 0 ||
+                !FastIsReadable(staticFields, snapshot, sizeof(uintptr_t))) continue;
+            const SFProbeResult probe = TryReadMatchGameViaSF(
+                task, staticFields, cachedGF.name_off,
+                layoutMatches ? diskCache.matchGameFieldOffset : 0,
+                matchGameStringSet, snapshot, budget);
+            if (!probe.matched) continue;
+            SetFacadeCache(staticFields, cachedGF.klass, cachedGF.name_off,
+                           cachedGF.gc_off, sfOff, probe.fieldOffset);
+            PersistCache newCache{};
+            newCache.valid = true;
+            newCache.gfNameOffset = cachedGF.name_off;
+            newCache.gfGCOffset = cachedGF.gc_off;
+            newCache.gfClassToStaticFieldsOffset = sfOff;
+            newCache.matchGameFieldOffset = probe.fieldOffset;
+            SavePersistCache(newCache);
+            SetStaticMatchGame(probe.object);
+            Log("[CACHE] candidato GameFacade da sessao revalidado");
+            std::lock_guard<std::mutex> lock(retryMutex);
+            nextRetry = {};
+            return probe.object;
         }
     }
 
-    // Final reference fallback. The string-bearing mapping is only a hint; the
-    // Il2CppClass object may be in a different readable mapping.
-    found = tryCandidateTier(readonlyPriority, "readonly-near-unity", 2);
+    uintptr_t found = tryCandidateTier(metadataHitRegions, "metadata-hit-regions", 0);
     if (found != 0) {
         std::lock_guard<std::mutex> lock(retryMutex);
         nextRetry = {};
         return found;
     }
     if (!budget.CanContinue()) {
-        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no tier readonly prioritario" :
-                                                   "scan cancelado", budget.TimedOut());
+        SaveStringHints(task, unityBaseAddr, stringHits);
+        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no tier metadata" : "scan cancelado",
+                                budget.TimedOut());
     }
 
-    found = tryCandidateTier(readonlyRemainder, "readonly-restante", 3);
+    found = tryCandidateTier(readonlyPriority, "readonly-near-unity", 1);
+    if (found != 0) {
+        std::lock_guard<std::mutex> lock(retryMutex);
+        nextRetry = {};
+        return found;
+    }
+    if (!budget.CanContinue()) {
+        SaveStringHints(task, unityBaseAddr, stringHits);
+        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no tier readonly prioritario" : "scan cancelado",
+                                budget.TimedOut());
+    }
+
+    found = tryCandidateTier(writablePriority, "writable-near-unity", 2);
+    if (found != 0) {
+        std::lock_guard<std::mutex> lock(retryMutex);
+        nextRetry = {};
+        return found;
+    }
+    if (!budget.CanContinue()) {
+        SaveStringHints(task, unityBaseAddr, stringHits);
+        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no tier writable prioritario" : "scan cancelado",
+                                budget.TimedOut());
+    }
+
+    found = tryCandidateTier(writableRemainder, "writable-restante", 3);
+    if (found != 0) {
+        std::lock_guard<std::mutex> lock(retryMutex);
+        nextRetry = {};
+        return found;
+    }
+    if (!budget.CanContinue()) {
+        SaveStringHints(task, unityBaseAddr, stringHits);
+        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no tier writable restante" : "scan cancelado",
+                                budget.TimedOut());
+    }
+
+    found = tryCandidateTier(readonlyRemainder, "readonly-restante", 4);
     if (found != 0) {
         std::lock_guard<std::mutex> lock(retryMutex);
         nextRetry = {};
@@ -2192,8 +2462,8 @@ uintptr_t FindStaticMatchGame() {
 
     SaveStringHints(task, unityBaseAddr, stringHits);
     if (!budget.CanContinue()) {
-        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s na busca de referencias" :
-                                                   "scan cancelado", budget.TimedOut());
+        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s na busca de referencias" : "scan cancelado",
+                                budget.TimedOut());
     }
     return failWithCooldown("nenhum par GameFacade/static_fields/MatchGame validado", false);
 }
@@ -2232,6 +2502,19 @@ static bool ReadCStringDirect(mach_port_t task,
     return false;
 }
 
+static bool IsCStringBoundaryBeforeDirect(mach_port_t task, uintptr_t address) {
+    if (task == MACH_PORT_NULL || address == 0) return false;
+    RegionInfo region{};
+    if (!WalkRegion(task, address, region) ||
+        (region.protection & VM_PROT_READ) == 0 ||
+        !RangeInBounds(address, 1, region.base, region.size)) return false;
+    if (address == region.base) return true;
+    uintptr_t previousAddress = 0;
+    if (!SafeSub(address, 1, previousAddress)) return false;
+    char previous = 0;
+    return ReadRemote(task, previousAddress, &previous, sizeof(previous)) && previous == '\0';
+}
+
 static bool ClassNameMatchesFromKlassDirect(mach_port_t task,
                                             uintptr_t klass,
                                             uintptr_t nameOffset,
@@ -2244,7 +2527,8 @@ static bool ClassNameMatchesFromKlassDirect(mach_port_t task,
     uintptr_t nameField = 0;
     uintptr_t namePointer = 0;
     if (!SafeAdd(klass, nameOffset, nameField) ||
-        !ReadRemoteValue(task, nameField, namePointer) || namePointer == 0) {
+        !ReadRemoteValue(task, nameField, namePointer) || namePointer == 0 ||
+        !IsCStringBoundaryBeforeDirect(task, namePointer)) {
         return false;
     }
 
@@ -2257,6 +2541,12 @@ static void InvalidateMatchGameSessionState() {
     SetStaticMatchGame(0);
     SetFacadeCache(0, 0);
     InvalidateReadableRangesCache();
+    {
+        std::lock_guard<std::mutex> lock(g_RuntimeCandidatesMutex);
+        g_RuntimeGameFacadeCandidates.clear();
+        g_RuntimeCandidatesTask = MACH_PORT_NULL;
+        g_RuntimeCandidatesUnityBase = 0;
+    }
 }
 
 // Cheap session check used by HackLoop to discard a MatchGame object after
