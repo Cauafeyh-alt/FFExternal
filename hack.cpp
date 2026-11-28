@@ -34,8 +34,22 @@ void HackLoop() {
             SetUnityBase(ub);
         }
 
-        // 3. MatchGame
+        // 3. MatchGame: revalida por leituras remotas diretas (sem vm_region_64 walk).
+        // Mantemos 500 ms para detectar troca de objeto sem custo de snapshot completo.
         uintptr_t matchGame = GetStaticMatchGame();
+        static auto lastMatchGameValidation = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        if (matchGame != 0 &&
+            (lastMatchGameValidation.time_since_epoch().count() == 0 ||
+             now - lastMatchGameValidation >= std::chrono::milliseconds(500))) {
+            lastMatchGameValidation = now;
+            if (!IsMatchGameObjectValid(matchGame)) {
+                Log("[CACHE] MatchGame de sessao invalido; buscando novamente");
+                SetStaticMatchGame(0);
+                matchGame = 0;
+            }
+        }
+
         if (matchGame == 0) {
             { std::lock_guard<std::mutex> lk(g_PlayerMutex); g_DebugInfo = "Status: Procurando MatchGame (Scan)..."; }
             matchGame = FindStaticMatchGame();
@@ -45,6 +59,7 @@ void HackLoop() {
                 continue;
             }
             SetStaticMatchGame(matchGame);
+            lastMatchGameValidation = now;
         }
 
         // 4. Camera (usa CameraControllerManager, offset 0xD8)

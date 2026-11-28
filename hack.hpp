@@ -26,6 +26,7 @@ inline bool SafeMul(uintptr_t a, uintptr_t b, uintptr_t& out) {
 // -------------------------
 
 void Log(const std::string& msg);
+void InvalidateReadableRangesCache();
 
 struct Vector2 { float x, y; };
 struct Vector3 {
@@ -65,8 +66,15 @@ inline void UpdateConfig(F&& f) {
 }
 
 struct FacadeCache {
+    // Runtime pointers: valid only for the current process session.
     uintptr_t static_fields = 0;
     uintptr_t class_ptr = 0;
+
+    // Structural offsets: retained in memory alongside the runtime pointers.
+    uintptr_t name_off = 0;
+    uintptr_t gc_off = 0;
+    uintptr_t class_to_static_fields_off = 0;
+    uintptr_t match_game_field_off = 0;
 };
 inline FacadeCache g_FacadeCache;
 inline std::mutex  g_FacadeMtx;
@@ -75,10 +83,19 @@ inline FacadeCache GetFacadeCache() {
     std::lock_guard<std::mutex> lk(g_FacadeMtx);
     return g_FacadeCache;
 }
-inline void SetFacadeCache(uintptr_t sf, uintptr_t klass) {
+inline void SetFacadeCache(uintptr_t sf,
+                           uintptr_t klass,
+                           uintptr_t nameOff = 0,
+                           uintptr_t gcOff = 0,
+                           uintptr_t classToStaticFieldsOff = 0,
+                           uintptr_t matchGameFieldOff = 0) {
     std::lock_guard<std::mutex> lk(g_FacadeMtx);
     g_FacadeCache.static_fields = sf;
     g_FacadeCache.class_ptr = klass;
+    g_FacadeCache.name_off = nameOff;
+    g_FacadeCache.gc_off = gcOff;
+    g_FacadeCache.class_to_static_fields_off = classToStaticFieldsOff;
+    g_FacadeCache.match_game_field_off = matchGameFieldOff;
 }
 
 inline std::atomic<uintptr_t>   g_LocalPlayerAtomic{0};
@@ -96,7 +113,19 @@ inline void      SetGameCamera(uintptr_t v)    { g_GameCameraAtomic.store(v, std
 inline uintptr_t GetStaticMatchGame(){ return g_StaticMatchGameAtomic.load(std::memory_order_acquire); }
 inline void      SetStaticMatchGame(uintptr_t v){ g_StaticMatchGameAtomic.store(v, std::memory_order_release); }
 inline mach_port_t GetTaskPort()     { return g_TaskPortAtomic.load(std::memory_order_acquire); }
-inline void      SetTaskPort(mach_port_t p)    { g_TaskPortAtomic.store(p, std::memory_order_release); }
+inline void SetTaskPort(mach_port_t p) {
+    const mach_port_t previous = g_TaskPortAtomic.exchange(
+        p, std::memory_order_acq_rel);
+    if (previous == p) return;
+
+    // A task-port change means every session pointer and region snapshot is stale.
+    InvalidateReadableRangesCache();
+    SetLocalPlayer(0);
+    SetUnityBase(0);
+    SetGameCamera(0);
+    SetStaticMatchGame(0);
+    SetFacadeCache(0, 0);
+}
 
 inline std::vector<uintptr_t> g_Players;
 inline std::mutex             g_PlayerMutex;
@@ -148,6 +177,7 @@ inline Vector3 GetEntityPosition(uintptr_t player) {
 mach_port_t get_task_port(const char* process_name);
 uintptr_t   FindUnityBase();
 uintptr_t   FindStaticMatchGame();
+bool        IsMatchGameObjectValid(uintptr_t object);
 bool        IsAddressValid(uintptr_t addr, vm_prot_t required_prot);
 void        DumpCameraOffsets();
 
