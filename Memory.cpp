@@ -194,20 +194,157 @@ void CollectRegions(mach_port_t task,
 struct ReadableRange {
     uintptr_t base = 0;
     uintptr_t size = 0;
+    vm_prot_t protection = 0;
 };
 
 using ReadableSnapshot = std::shared_ptr<const std::vector<ReadableRange>>;
 
-static ReadableSnapshot SnapshotReadableRanges(mach_port_t task) {
-    auto result = std::make_shared<std::vector<ReadableRange>>();
-    std::vector<std::pair<uintptr_t, uintptr_t>> regions;
-    CollectRegions(task, regions);
-    result->reserve(regions.size());
+// One scan attempt is bounded to 4m30s, leaving time for HackLoop/UI cleanup.
+// This is a hard work budget, not a promise that every target is found in time.
+struct ScanBudget {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point started = Clock::now();
+    Clock::time_point deadline = started + std::chrono::minutes(4) +
+                                  std::chrono::seconds(30);
 
-    for (const auto& region : regions) {
-        result->push_back({region.first, region.second});
+    bool CanContinue() const {
+        return g_Running.load(std::memory_order_acquire) &&
+               Clock::now() < deadline;
+    }
+
+    uint64_t ElapsedMs() const {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now() - started).count());
+    }
+
+    bool TimedOut() const { return Clock::now() >= deadline; }
+};
+
+static ReadableSnapshot SnapshotReadableRanges(mach_port_t task,
+                                                const ScanBudget* budget = nullptr) {
+    if (task == MACH_PORT_NULL) return {};
+
+    auto result = std::make_shared<std::vector<ReadableRange>>();
+    uintptr_t cursor = 0;
+    for (size_t guard = 0; guard < 1000000; ++guard) {
+        if (budget && !budget->CanContinue()) return {};
+
+        RegionInfo region{};
+        if (!WalkRegion(task, cursor, region)) break;
+
+        uintptr_t next = 0;
+        if (!SafeAdd(region.base, region.size, next) || next <= cursor) break;
+        if ((region.protection & VM_PROT_READ) != 0) {
+            result->push_back({region.base, region.size, region.protection});
+        }
+        cursor = next;
     }
     return result;
+}
+
+static void SplitReadableRanges(const ReadableSnapshot& snapshot,
+                                std::vector<ReadableRange>& writable,
+                                std::vector<ReadableRange>& nonWritable) {
+    writable.clear();
+    nonWritable.clear();
+    if (!snapshot) return;
+    writable.reserve(snapshot->size());
+    nonWritable.reserve(snapshot->size());
+    for (const auto& range : *snapshot) {
+        if ((range.protection & VM_PROT_WRITE) != 0) {
+            writable.push_back(range);
+        } else {
+            nonWritable.push_back(range);
+        }
+    }
+}
+
+// Diagnostic only: show where each exact string hit lives. The delta from
+// UnityBase is NOT called an RVA because a hit may belong to global-metadata
+// or another mapping rather than the UnityFramework image.
+static void LogStringHitDetails(const char* stage,
+                                const char* needleName,
+                                const std::vector<uintptr_t>& hits,
+                                const std::vector<ReadableRange>& searchedRanges,
+                                uintptr_t unityBase) {
+    if (!stage || !needleName) return;
+    for (size_t index = 0; index < hits.size(); ++index) {
+        const uintptr_t hit = hits[index];
+        const ReadableRange* owner = nullptr;
+        for (const auto& range : searchedRanges) {
+            uintptr_t rangeEnd = 0;
+            if (!SafeAdd(range.base, range.size, rangeEnd)) continue;
+            if (hit >= range.base && hit < rangeEnd) {
+                owner = &range;
+                break;
+            }
+        }
+
+        char delta[40] = "unknown";
+        if (unityBase != 0) {
+            if (hit >= unityBase) {
+                std::snprintf(delta, sizeof(delta), "+0x%" PRIxPTR, hit - unityBase);
+            } else {
+                std::snprintf(delta, sizeof(delta), "-0x%" PRIxPTR, unityBase - hit);
+            }
+        }
+
+        if (owner) {
+            char protection[4] = {
+                (owner->protection & VM_PROT_READ) ? 'r' : '-',
+                (owner->protection & VM_PROT_WRITE) ? 'w' : '-',
+                (owner->protection & VM_PROT_EXECUTE) ? 'x' : '-',
+                '\0'
+            };
+            Logf("[SCAN] %s %s hit[%zu] addr=0x%" PRIxPTR
+                 " delta_unitybase=%s range=0x%" PRIxPTR
+                 " size=0x%" PRIxPTR " prot=%s",
+                 stage, needleName, index, hit, delta,
+                 owner->base, owner->size, protection);
+        } else {
+            Logf("[SCAN] %s %s hit[%zu] addr=0x%" PRIxPTR
+                 " delta_unitybase=%s range=unknown",
+                 stage, needleName, index, hit, delta);
+        }
+    }
+}
+
+// Put small, nearby non-writable mappings first, but never discard the rest:
+// distance and size are prioritization hints, not proof that a mapping cannot
+// contain runtime metadata. The shared ScanBudget remains the hard time bound.
+static void PrioritizeNonWritableRanges(
+    const std::vector<ReadableRange>& input,
+    uintptr_t unityBase,
+    std::vector<ReadableRange>& priority,
+    std::vector<ReadableRange>& remainder) {
+    constexpr uintptr_t kNearDistance = 512ULL * 1024ULL * 1024ULL;
+    constexpr uintptr_t kSmallRegion = 16ULL * 1024ULL * 1024ULL;
+    priority.clear();
+    remainder.clear();
+    priority.reserve(input.size());
+    remainder.reserve(input.size());
+
+    for (const auto& range : input) {
+        const uintptr_t distance = (unityBase == 0)
+            ? UINTPTR_MAX
+            : (range.base >= unityBase ? range.base - unityBase : unityBase - range.base);
+        const bool nearUnity = distance <= kNearDistance;
+        const bool smallRegion = range.size != 0 && range.size <= kSmallRegion;
+        if (nearUnity && smallRegion) priority.push_back(range);
+        else remainder.push_back(range);
+    }
+
+    auto orderByDistanceThenSize = [unityBase](const ReadableRange& a,
+                                                const ReadableRange& b) {
+        const uintptr_t da = unityBase == 0 ? UINTPTR_MAX
+            : (a.base >= unityBase ? a.base - unityBase : unityBase - a.base);
+        const uintptr_t db = unityBase == 0 ? UINTPTR_MAX
+            : (b.base >= unityBase ? b.base - unityBase : unityBase - b.base);
+        if (da != db) return da < db;
+        return a.size < b.size;
+    };
+    std::stable_sort(priority.begin(), priority.end(), orderByDistanceThenSize);
+    std::stable_sort(remainder.begin(), remainder.end(), orderByDistanceThenSize);
 }
 
 // A short-lived, task-scoped map snapshot. The map is only a read-safety hint;
@@ -227,7 +364,8 @@ void InvalidateReadableRangesCache() {
 }
 
 static ReadableSnapshot GetCachedReadableRanges(mach_port_t task,
-                                                  bool forceRefresh = false) {
+                                                  bool forceRefresh = false,
+                                                  const ScanBudget* budget = nullptr) {
     if (task == MACH_PORT_NULL) return {};
 
     std::lock_guard<std::mutex> lock(g_RangesCacheMutex);
@@ -239,7 +377,7 @@ static ReadableSnapshot GetCachedReadableRanges(mach_port_t task,
 
     if (!forceRefresh && fresh) return g_RangesCache;
 
-    ReadableSnapshot refreshed = SnapshotReadableRanges(task);
+    ReadableSnapshot refreshed = SnapshotReadableRanges(task, budget);
     if (!refreshed || refreshed->empty()) {
         g_RangesCache.reset();
         g_RangesCacheTask = MACH_PORT_NULL;
@@ -570,21 +708,49 @@ static bool IsKnownStaticFieldsOffset(uintptr_t offset) {
     return false;
 }
 
+static void AppendExactCStringHits(const char* buffer,
+                                   size_t bytesAvailable,
+                                   size_t startsOwned,
+                                   uintptr_t chunkAddress,
+                                   const std::string& needle,
+                                   std::vector<uintptr_t>& output) {
+    const size_t length = needle.size();
+    if (length == 0 || bytesAvailable <= length) return;
+
+    const char* cursor = buffer + length;
+    const char* const end = buffer + bytesAvailable;
+    while (cursor < end) {
+        const char* nul = static_cast<const char*>(
+            std::memchr(cursor, '\0', static_cast<size_t>(end - cursor)));
+        if (!nul) break;
+
+        const size_t nulIndex = static_cast<size_t>(nul - buffer);
+        if (nulIndex >= length) {
+            const size_t startIndex = nulIndex - length;
+            if (startIndex < startsOwned &&
+                std::memcmp(buffer + startIndex, needle.data(), length) == 0) {
+                uintptr_t hit = 0;
+                if (SafeAdd(chunkAddress, static_cast<uintptr_t>(startIndex), hit)) {
+                    output.push_back(hit);
+                }
+            }
+        }
+        cursor = nul + 1;
+    }
+}
+
 static bool ScanStringsMulti(
     mach_port_t task,
-    const ReadableSnapshot& snapshot,
+    const std::vector<ReadableRange>& regions,
     const std::vector<std::string>& needles,
-    std::vector<std::vector<uintptr_t>>& output) {
+    std::vector<std::vector<uintptr_t>>& output,
+    const ScanBudget& budget,
+    const char* stageLabel) {
     output.assign(needles.size(), {});
-    if (task == MACH_PORT_NULL || !snapshot || snapshot->empty() || needles.empty()) {
-        return false;
-    }
+    if (task == MACH_PORT_NULL || regions.empty() || needles.empty()) return false;
 
     size_t maximumLength = 0;
-    std::vector<size_t> lengths;
-    lengths.reserve(needles.size());
     for (const auto& needle : needles) {
-        lengths.push_back(needle.size());
         maximumLength = std::max(maximumLength, needle.size());
     }
     if (maximumLength == 0) return false;
@@ -599,22 +765,29 @@ static bool ScanStringsMulti(
     uint64_t readFailures = 0;
     uint64_t totalBytes = 0;
     size_t regionsVisited = 0;
+    const auto progressStart = ScanBudget::Clock::now();
 
-    for (const ReadableRange& region : *snapshot) {
-        ++regionsVisited;
-        if ((regionsVisited % 100) == 0) {
-            Logf("[SCAN] strings progresso: regioes=%zu/%zu bytes=%" PRIu64,
-                 regionsVisited, snapshot->size(), totalBytes);
+    for (const ReadableRange& region : regions) {
+        if (!budget.CanContinue()) {
+            Logf("[TIMEOUT] etapa=%s bytes=%" PRIu64 " regioes=%zu/%zu elapsed_ms=%" PRIu64,
+                 stageLabel, totalBytes, regionsVisited, regions.size(), budget.ElapsedMs());
+            return false;
         }
+        ++regionsVisited;
 
         uintptr_t regionEnd = 0;
         if (!SafeAdd(region.base, region.size, regionEnd)) continue;
 
         uintptr_t address = region.base;
         while (address < regionEnd) {
+            if (!budget.CanContinue()) {
+                Logf("[TIMEOUT] etapa=%s bytes=%" PRIu64 " regioes=%zu/%zu elapsed_ms=%" PRIu64,
+                     stageLabel, totalBytes, regionsVisited, regions.size(), budget.ElapsedMs());
+                return false;
+            }
+
             const uintptr_t remaining = regionEnd - address;
             const uintptr_t requested = std::min(readSize, remaining);
-
             if (requested > buffer.size() ||
                 !ReadRemote(task, address, buffer.data(), static_cast<size_t>(requested))) {
                 ++readFailures;
@@ -631,25 +804,8 @@ static bool ScanStringsMulti(
                 std::min(kChunk, remaining));
 
             for (size_t needleIndex = 0; needleIndex < needles.size(); ++needleIndex) {
-                const size_t length = lengths[needleIndex];
-                if (got <= length) continue;
-
-                // Only test starts owned by this chunk. The overlap bytes are
-                // available for matching, but are not emitted twice next chunk.
-                for (size_t index = 0;
-                     index < startsInThisChunk && index + length < got;
-                     ++index) {
-                    if (buffer[index + length] != '\0') continue;
-                    if (std::memcmp(buffer.data() + index,
-                                    needles[needleIndex].data(), length) != 0) {
-                        continue;
-                    }
-
-                    uintptr_t hit = 0;
-                    if (SafeAdd(address, static_cast<uintptr_t>(index), hit)) {
-                        output[needleIndex].push_back(hit);
-                    }
-                }
+                AppendExactCStringHits(buffer.data(), got, startsInThisChunk,
+                                       address, needles[needleIndex], output[needleIndex]);
             }
 
             const uintptr_t advance = std::min(kChunk, remaining);
@@ -657,14 +813,24 @@ static bool ScanStringsMulti(
             if (!SafeAdd(address, advance, next) || next <= address) break;
             address = next;
         }
+
+        if ((regionsVisited % 100) == 0) {
+            const uint64_t elapsed = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    ScanBudget::Clock::now() - progressStart).count());
+            Logf("[SCAN] %s progresso: regioes=%zu/%zu bytes=%" PRIu64
+                 " hits_GF=%zu hits_MG=%zu elapsed_ms=%" PRIu64,
+                 stageLabel, regionsVisited, regions.size(), totalBytes,
+                 output.size() > 0 ? output[0].size() : 0,
+                 output.size() > 1 ? output[1].size() : 0, elapsed);
+        }
     }
 
-    Logf("[SCAN] string scan: regioes=%zu bytes=%" PRIu64
-         " falhas_leitura=%" PRIu64 " GameFacade=%zu MatchGame=%zu",
-         snapshot->size(), totalBytes, readFailures,
+    Logf("[SCAN] %s concluido: regioes=%zu bytes=%" PRIu64
+         " falhas_leitura=%" PRIu64 " GameFacade=%zu MatchGame=%zu elapsed_ms=%" PRIu64,
+         stageLabel, regions.size(), totalBytes, readFailures,
          output.size() > 0 ? output[0].size() : 0,
-         output.size() > 1 ? output[1].size() : 0);
-
+         output.size() > 1 ? output[1].size() : 0, budget.ElapsedMs());
     return true;
 }
 
@@ -688,11 +854,20 @@ struct CandidateKeyHash {
 static std::vector<CandidateKey> CollectClassCandidates(
     mach_port_t task,
     const std::vector<ReadableRange>& regions,
-    const std::unordered_set<uintptr_t>& stringAddresses) {
+    const std::unordered_set<uintptr_t>& stringAddresses,
+    const ScanBudget& budget,
+    bool& completed) {
     std::vector<CandidateKey> candidates;
+    completed = false;
     if (task == MACH_PORT_NULL || regions.empty() || stringAddresses.empty()) {
+        completed = true;
         return candidates;
     }
+
+    std::vector<uintptr_t> sortedStrings(stringAddresses.begin(), stringAddresses.end());
+    std::sort(sortedStrings.begin(), sortedStrings.end());
+    sortedStrings.erase(std::unique(sortedStrings.begin(), sortedStrings.end()),
+                        sortedStrings.end());
 
     std::unordered_set<CandidateKey, CandidateKeyHash> seen;
     constexpr uintptr_t kChunk = 4ULL * 1024ULL * 1024ULL;
@@ -701,13 +876,13 @@ static std::vector<CandidateKey> CollectClassCandidates(
     static constexpr uintptr_t kNameOffsets[] = {0x10, 0x18};
 
     uint64_t readFailures = 0;
+    uint64_t bytesScanned = 0;
     size_t regionsVisited = 0;
+    const auto progressStart = ScanBudget::Clock::now();
+
     for (const ReadableRange& region : regions) {
+        if (!budget.CanContinue()) break;
         ++regionsVisited;
-        if ((regionsVisited % 100) == 0) {
-            Logf("[SCAN] referencias progresso: regioes=%zu/%zu candidatos=%zu",
-                 regionsVisited, regions.size(), candidates.size());
-        }
 
         uintptr_t regionEnd = 0;
         if (!SafeAdd(region.base, region.size, regionEnd)) continue;
@@ -720,6 +895,7 @@ static std::vector<CandidateKey> CollectClassCandidates(
         }
 
         while (address < regionEnd) {
+            if (!budget.CanContinue()) break;
             const uintptr_t remaining = regionEnd - address;
             uintptr_t requested = std::min(kChunk, remaining);
             requested &= ~(kPointerSize - 1);
@@ -732,16 +908,18 @@ static std::vector<CandidateKey> CollectClassCandidates(
                 address = next;
                 continue;
             }
+            bytesScanned += requested;
 
             const size_t count = static_cast<size_t>(requested / kPointerSize);
             for (size_t index = 0; index < count; ++index) {
                 const uintptr_t value = buffer[index];
-                if (stringAddresses.find(value) == stringAddresses.end()) continue;
+                if (!std::binary_search(sortedStrings.begin(), sortedStrings.end(), value)) {
+                    continue;
+                }
 
                 uintptr_t slotOffset = 0;
                 uintptr_t slotAddress = 0;
-                if (!SafeMul(static_cast<uintptr_t>(index), kPointerSize,
-                             slotOffset) ||
+                if (!SafeMul(static_cast<uintptr_t>(index), kPointerSize, slotOffset) ||
                     !SafeAdd(address, slotOffset, slotAddress)) {
                     continue;
                 }
@@ -750,7 +928,6 @@ static std::vector<CandidateKey> CollectClassCandidates(
                     if (slotAddress < nameOffset) continue;
                     const uintptr_t candidateClass = slotAddress - nameOffset;
                     if ((candidateClass % alignof(uintptr_t)) != 0) continue;
-
                     CandidateKey key{candidateClass, nameOffset};
                     if (seen.insert(key).second) candidates.push_back(key);
                 }
@@ -760,10 +937,24 @@ static std::vector<CandidateKey> CollectClassCandidates(
             if (!SafeAdd(address, requested, next) || next <= address) break;
             address = next;
         }
+
+        if (!budget.CanContinue()) break;
+        if ((regionsVisited % 100) == 0) {
+            const uint64_t elapsed = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    ScanBudget::Clock::now() - progressStart).count());
+            Logf("[SCAN] referencias progresso: regioes=%zu/%zu bytes=%" PRIu64
+                 " candidatos=%zu falhas=%" PRIu64 " elapsed_ms=%" PRIu64,
+                 regionsVisited, regions.size(), bytesScanned,
+                 candidates.size(), readFailures, elapsed);
+        }
     }
 
-    Logf("[SCAN] referencias a strings: candidatos=%zu falhas_leitura=%" PRIu64,
-         candidates.size(), readFailures);
+    completed = budget.CanContinue() && regionsVisited == regions.size();
+    Logf("[SCAN] referencias: regioes=%zu/%zu bytes=%" PRIu64
+         " candidatos=%zu falhas_leitura=%" PRIu64 " completo=%d elapsed_ms=%" PRIu64,
+         regionsVisited, regions.size(), bytesScanned, candidates.size(),
+         readFailures, completed ? 1 : 0, budget.ElapsedMs());
     return candidates;
 }
 
@@ -829,18 +1020,23 @@ static bool ValidateIl2CppClassAt(
 static std::vector<Il2CppClassCheck> ScanForValidatedClasses(
     mach_port_t task,
     const std::unordered_set<uintptr_t>& stringAddresses,
+    const std::vector<ReadableRange>& candidateRegions,
     const ReadableSnapshot& snapshot,
     uintptr_t preferredNameOffset,
     uintptr_t preferredGCOffset,
-    size_t& weakCandidateCount) {
+    size_t& weakCandidateCount,
+    const ScanBudget& budget) {
     std::vector<Il2CppClassCheck> validClasses;
     weakCandidateCount = 0;
-    if (task == MACH_PORT_NULL || stringAddresses.empty() || !snapshot) {
+    if (task == MACH_PORT_NULL || stringAddresses.empty() || !snapshot ||
+        candidateRegions.empty()) {
         return validClasses;
     }
 
-    const auto candidates = CollectClassCandidates(task, *snapshot, stringAddresses);
-    if (candidates.empty()) return validClasses;
+    bool candidatesComplete = false;
+    const auto candidates = CollectClassCandidates(
+        task, candidateRegions, stringAddresses, budget, candidatesComplete);
+    if (candidates.empty() || !budget.CanContinue()) return validClasses;
 
     std::vector<ClassLayoutPair> layouts;
     if (IsKnownClassLayout(preferredNameOffset, preferredGCOffset)) {
@@ -849,8 +1045,7 @@ static std::vector<Il2CppClassCheck> ScanForValidatedClasses(
     for (const auto& known : kKnownClassLayouts) {
         bool alreadyAdded = false;
         for (const auto& current : layouts) {
-            if (current.name_off == known.name_off &&
-                current.gc_off == known.gc_off) {
+            if (current.name_off == known.name_off && current.gc_off == known.gc_off) {
                 alreadyAdded = true;
                 break;
             }
@@ -859,9 +1054,12 @@ static std::vector<Il2CppClassCheck> ScanForValidatedClasses(
     }
 
     std::unordered_set<uintptr_t> acceptedClasses;
+    size_t checked = 0;
     for (const auto& layout : layouts) {
         for (const auto& candidate : candidates) {
+            if (!budget.CanContinue()) break;
             if (candidate.name_off != layout.name_off) continue;
+            ++checked;
 
             Il2CppClassCheck strong{};
             if (ValidateIl2CppClassAt(
@@ -878,14 +1076,15 @@ static std::vector<Il2CppClassCheck> ScanForValidatedClasses(
             if (ValidateIl2CppClassAt(
                     task, candidate.klass, layout.name_off, layout.gc_off,
                     stringAddresses, *snapshot, snapshot,
-                    "GameFacade", weak, true)) {
-                if (weak.weak) ++weakCandidateCount;
+                    "GameFacade", weak, true) && weak.weak) {
+                ++weakCandidateCount;
             }
         }
+        if (!budget.CanContinue()) break;
     }
 
-    Logf("[SCAN] Il2CppClass: strong=%zu weak_diagnostic=%zu",
-         validClasses.size(), weakCandidateCount);
+    Logf("[SCAN] Il2CppClass: strong=%zu weak_diagnostic=%zu checked=%zu candidates_complete=%d",
+         validClasses.size(), weakCandidateCount, checked, candidatesComplete ? 1 : 0);
     return validClasses;
 }
 
@@ -1135,217 +1334,354 @@ static void SavePersistCache(const PersistCache& cache) {
 // -----------------------------------------------------------------------------
 
 uintptr_t FindStaticMatchGame() {
+    static std::mutex retryMutex;
+    static ScanBudget::Clock::time_point nextRetry{};
+    static mach_port_t retryTask = MACH_PORT_NULL;
+
     const mach_port_t task = GetTaskPort();
     if (task == MACH_PORT_NULL) {
         Log("[-] FindStaticMatchGame: task port indisponivel");
         return 0;
     }
+    const uintptr_t unityBaseAddr = GetUnityBase();
 
-    ReadableSnapshot snapshot = GetCachedReadableRanges(task);
-    if (!snapshot || snapshot->empty()) {
-        Log("[-] FindStaticMatchGame: nenhuma regiao legivel");
+    const auto callNow = ScanBudget::Clock::now();
+    {
+        std::lock_guard<std::mutex> lock(retryMutex);
+        if (retryTask != task) {
+            retryTask = task;
+            nextRetry = {};
+        }
+        if (callNow < nextRetry) return 0;
+    }
+
+    ScanBudget budget{};
+    auto failWithCooldown = [&](const char* reason, bool timedOut) -> uintptr_t {
+        Logf("[-] FindStaticMatchGame: %s elapsed_ms=%" PRIu64,
+             reason, budget.ElapsedMs());
+        std::lock_guard<std::mutex> lock(retryMutex);
+        retryTask = task;
+        nextRetry = ScanBudget::Clock::now() +
+                    (timedOut ? std::chrono::minutes(5) : std::chrono::seconds(12));
         return 0;
+    };
+
+    ReadableSnapshot snapshot = GetCachedReadableRanges(task, false, &budget);
+    if (!snapshot || snapshot->empty()) {
+        if (!budget.CanContinue()) {
+            return failWithCooldown(budget.TimedOut() ? "limite de tempo na enumeracao de regioes" :
+                                                       "scan cancelado", budget.TimedOut());
+        }
+        return failWithCooldown("nenhuma regiao legivel", false);
     }
 
     const PersistCache diskCache = LoadPersistCache();
 
-    // 1) Revalidate the in-process cache. These pointers are used only in this
-    //    process lifetime and are never written to disk.
+    // 1) Fast path: validate the current-session pointers before scanning memory.
     const FacadeCache memoryCache = GetFacadeCache();
     if (memoryCache.static_fields != 0 && memoryCache.class_ptr != 0) {
         std::vector<uintptr_t> nameOffsets;
-        if (memoryCache.name_off != 0) {
-            nameOffsets.push_back(memoryCache.name_off);
-        } else {
-            nameOffsets = {0x10, 0x18};
-        }
+        if (memoryCache.name_off != 0) nameOffsets.push_back(memoryCache.name_off);
+        else nameOffsets = {0x10, 0x18};
 
         std::vector<uintptr_t> matchOffsets;
-        if (memoryCache.match_game_field_off != 0) {
-            matchOffsets.push_back(memoryCache.match_game_field_off);
-        }
-        if (std::find(matchOffsets.begin(), matchOffsets.end(), 0x8) ==
-            matchOffsets.end()) {
+        if (memoryCache.match_game_field_off != 0) matchOffsets.push_back(memoryCache.match_game_field_off);
+        if (std::find(matchOffsets.begin(), matchOffsets.end(), 0x8) == matchOffsets.end()) {
             matchOffsets.push_back(0x8);
         }
 
         for (uintptr_t nameOffset : nameOffsets) {
-            if (!ClassNameMatchesFromKlass(
-                    task, memoryCache.class_ptr, nameOffset,
-                    "GameFacade", snapshot)) {
-                continue;
-            }
-
+            if (!ClassNameMatchesFromKlass(task, memoryCache.class_ptr, nameOffset,
+                                           "GameFacade", snapshot)) continue;
             if (memoryCache.class_to_static_fields_off != 0) {
-                uintptr_t staticFieldsField = 0;
-                uintptr_t staticFieldsCheck = 0;
-                if (!SafeAdd(memoryCache.class_ptr,
-                             memoryCache.class_to_static_fields_off,
+                uintptr_t staticFieldsField = 0, staticFieldsCheck = 0;
+                if (!SafeAdd(memoryCache.class_ptr, memoryCache.class_to_static_fields_off,
                              staticFieldsField) ||
                     !FastIsReadable(staticFieldsField, snapshot, sizeof(uintptr_t)) ||
                     !ReadRemoteValue(task, staticFieldsField, staticFieldsCheck) ||
-                    staticFieldsCheck != memoryCache.static_fields) {
-                    continue;
-                }
+                    staticFieldsCheck != memoryCache.static_fields) continue;
             }
-
             for (uintptr_t matchOffset : matchOffsets) {
                 const SFProbeResult probe = TryReadMatchGameViaSF(
-                    task, memoryCache.static_fields, matchOffset,
-                    nameOffset, snapshot);
+                    task, memoryCache.static_fields, matchOffset, nameOffset, snapshot);
                 if (!probe.matched) continue;
-
-                SetFacadeCache(
-                    memoryCache.static_fields, memoryCache.class_ptr,
-                    nameOffset, memoryCache.gc_off,
-                    memoryCache.class_to_static_fields_off, matchOffset);
+                SetFacadeCache(memoryCache.static_fields, memoryCache.class_ptr,
+                               nameOffset, memoryCache.gc_off,
+                               memoryCache.class_to_static_fields_off, matchOffset);
+                SetStaticMatchGame(probe.object);
                 Log("[CACHE] hit em memoria validado");
+                std::lock_guard<std::mutex> lock(retryMutex);
+                nextRetry = {};
                 return probe.object;
             }
         }
 
         SetFacadeCache(0, 0);
         InvalidateReadableRangesCache();
-        snapshot = GetCachedReadableRanges(task, true);
+        snapshot = GetCachedReadableRanges(task, true, &budget);
         if (!snapshot || snapshot->empty()) {
-            Log("[-] FindStaticMatchGame: snapshot atualizado indisponivel");
-            return 0;
+            return failWithCooldown(budget.TimedOut() ? "limite de tempo atualizando snapshot" :
+                                                       "snapshot atualizado indisponivel",
+                                    budget.TimedOut());
         }
-        Log("[CACHE] ponteiros da sessao invalidados; snapshot atualizado e nova busca iniciada");
+        Log("[CACHE] ponteiros da sessao invalidados; snapshot atualizado");
     }
 
-    // 2) Locate every exact string occurrence. We intentionally retain multiple
-    //    hits: the first matching string may belong to a different mapping.
-    Log("[SCAN] procurando strings exatas GameFacade e MatchGame");
+    std::vector<ReadableRange> writableRanges;
+    std::vector<ReadableRange> nonWritableRanges;
+    SplitReadableRanges(snapshot, writableRanges, nonWritableRanges);
+    uint64_t writableBytes = 0;
+    uint64_t nonWritableBytes = 0;
+    for (const auto& range : writableRanges) {
+        if (range.size <= UINT64_MAX - writableBytes) writableBytes += range.size;
+    }
+    for (const auto& range : nonWritableRanges) {
+        if (range.size <= UINT64_MAX - nonWritableBytes) nonWritableBytes += range.size;
+    }
+    Logf("[SCAN] regioes=%zu writable=%zu (%.1f MiB) readonly=%zu (%.1f MiB); limite=270s",
+         snapshot->size(), writableRanges.size(),
+         static_cast<double>(writableBytes) / (1024.0 * 1024.0),
+         nonWritableRanges.size(),
+         static_cast<double>(nonWritableBytes) / (1024.0 * 1024.0));
+
     const std::vector<std::string> needles = {"GameFacade", "MatchGame"};
     std::vector<std::vector<uintptr_t>> stringHits;
-    if (!ScanStringsMulti(task, snapshot, needles, stringHits) ||
-        stringHits.empty() || stringHits[0].empty()) {
-        Log("[-] GameFacade nao encontrado nas regioes legiveis");
-        InvalidateReadableRangesCache();
-        return 0;
-    }
+    bool stringsComplete = false;
+    bool scannedNonWritableStrings = false;
 
-    std::unordered_set<uintptr_t> gameFacadeStringSet(
-        stringHits[0].begin(), stringHits[0].end());
-    if (gameFacadeStringSet.empty()) return 0;
-
-    // 3) Collect all class candidates first. The cached pair is validated
-    //    globally before fallback pairs, not merely first for each candidate.
-    size_t weakCandidates = 0;
-    const uintptr_t preferredNameOffset =
-        diskCache.valid ? diskCache.gfNameOffset : 0;
-    const uintptr_t preferredGCOffset =
-        diskCache.valid ? diskCache.gfGCOffset : 0;
-
-    const std::vector<Il2CppClassCheck> classes = ScanForValidatedClasses(
-        task, gameFacadeStringSet, snapshot,
-        preferredNameOffset, preferredGCOffset,
-        weakCandidates);
-
-    if (classes.empty()) {
-        Logf("[-] nenhum Il2CppClass strong para GameFacade (weak diagnostico=%zu)",
-             weakCandidates);
-        InvalidateReadableRangesCache();
-        return 0;
-    }
-
-    // 4) Test all validated GameFacade candidates. Do not stop at the first
-    //    readable class: require a MatchGame object whose own klass name agrees.
-    for (const Il2CppClassCheck& gameFacade : classes) {
-        if (gameFacade.weak ||
-            !ClassNameMatchesFromKlass(
-                task, gameFacade.klass, gameFacade.name_off,
-                "GameFacade", snapshot)) {
-            continue;
+    // 2) Metadata/image constants are normally in non-writable mappings.
+    // Search these first; only scan writable regions for strings if the fast
+    // tier did not expose GameFacade or if later candidate resolution fails.
+    if (!nonWritableRanges.empty()) {
+        scannedNonWritableStrings = true;
+        stringsComplete = ScanStringsMulti(task, nonWritableRanges, needles,
+                                           stringHits, budget, "strings-readonly");
+        if (stringHits.size() >= 2) {
+            LogStringHitDetails("strings-readonly", "GameFacade", stringHits[0],
+                                nonWritableRanges, unityBaseAddr);
+            LogStringHitDetails("strings-readonly", "MatchGame", stringHits[1],
+                                nonWritableRanges, unityBaseAddr);
         }
-
-        std::vector<uintptr_t> staticFieldsOffsets;
-        const bool cacheLayoutMatches =
-            diskCache.valid &&
-            gameFacade.name_off == diskCache.gfNameOffset &&
-            gameFacade.gc_off == diskCache.gfGCOffset;
-
-        if (cacheLayoutMatches &&
-            IsKnownStaticFieldsOffset(diskCache.gfClassToStaticFieldsOffset)) {
-            staticFieldsOffsets.push_back(diskCache.gfClassToStaticFieldsOffset);
+        if (!stringsComplete && !budget.CanContinue()) {
+            return failWithCooldown(budget.TimedOut() ? "limite de 270s na busca de strings" :
+                                                       "scan cancelado", budget.TimedOut());
         }
-        for (uintptr_t offset : kStaticFieldsOffsets) {
-            if (std::find(staticFieldsOffsets.begin(),
-                          staticFieldsOffsets.end(), offset) ==
-                staticFieldsOffsets.end()) {
-                staticFieldsOffsets.push_back(offset);
+    }
+    if (stringHits.empty()) stringHits.assign(needles.size(), {});
+
+    bool scannedWritableStrings = false;
+    if (stringHits[0].empty() && !writableRanges.empty() && budget.CanContinue()) {
+        std::vector<std::vector<uintptr_t>> writableHits;
+        const bool completed = ScanStringsMulti(task, writableRanges, needles,
+                                                writableHits, budget, "strings-writable");
+        if (writableHits.size() >= 2) {
+            LogStringHitDetails("strings-writable", "GameFacade", writableHits[0],
+                                writableRanges, unityBaseAddr);
+            LogStringHitDetails("strings-writable", "MatchGame", writableHits[1],
+                                writableRanges, unityBaseAddr);
+        }
+        scannedWritableStrings = true;
+        stringsComplete = scannedNonWritableStrings ? (stringsComplete && completed) : completed;
+        if (!completed && !budget.CanContinue()) {
+            return failWithCooldown(budget.TimedOut() ? "limite de 270s na busca de strings writable" :
+                                                       "scan cancelado", budget.TimedOut());
+        }
+        if (writableHits.size() == stringHits.size()) {
+            for (size_t i = 0; i < stringHits.size(); ++i) {
+                stringHits[i].insert(stringHits[i].end(),
+                                     writableHits[i].begin(), writableHits[i].end());
             }
         }
+    }
 
-        std::vector<uintptr_t> matchGameOffsets;
-        if (cacheLayoutMatches && diskCache.matchGameFieldOffset != 0) {
-            matchGameOffsets.push_back(diskCache.matchGameFieldOffset);
-        }
-        if (std::find(matchGameOffsets.begin(), matchGameOffsets.end(), 0x8) ==
-            matchGameOffsets.end()) {
-            matchGameOffsets.push_back(0x8);
-        }
+    if (!budget.CanContinue()) {
+        return failWithCooldown(budget.TimedOut() ? "limite de 270s na busca de strings" :
+                                                   "scan cancelado", budget.TimedOut());
+    }
+    if (stringHits[0].empty()) {
+        return failWithCooldown("GameFacade nao encontrado nas regioes prioritarias", false);
+    }
 
-        for (uintptr_t staticFieldsOffset : staticFieldsOffsets) {
-            uintptr_t staticFieldsField = 0;
-            uintptr_t staticFields = 0;
-            if (!SafeAdd(gameFacade.klass, staticFieldsOffset,
-                         staticFieldsField) ||
-                !FastIsReadable(staticFieldsField, snapshot, sizeof(uintptr_t)) ||
-                !ReadRemoteValue(task, staticFieldsField, staticFields) ||
-                staticFields == 0 ||
-                !FastIsReadable(staticFields, snapshot, sizeof(uintptr_t))) {
+    auto makeStringSet = [&]() {
+        return std::unordered_set<uintptr_t>(stringHits[0].begin(), stringHits[0].end());
+    };
+    std::unordered_set<uintptr_t> gameFacadeStringSet = makeStringSet();
+    Logf("[SCAN] strings utilizaveis: GameFacade=%zu MatchGame=%zu string_pass_complete=%d",
+         stringHits[0].size(), stringHits[1].size(), stringsComplete ? 1 : 0);
+
+    const uintptr_t preferredNameOffset = diskCache.valid ? diskCache.gfNameOffset : 0;
+    const uintptr_t preferredGCOffset = diskCache.valid ? diskCache.gfGCOffset : 0;
+
+    // Helper: collect/validate classes in one protection tier and test their
+    // static_fields relationships. It stops as soon as a fully checked object
+    // is found or the shared 4m30s budget expires.
+    auto tryCandidateTier = [&](const std::vector<ReadableRange>& candidateRanges,
+                                const char* tierLabel) -> uintptr_t {
+        if (candidateRanges.empty() || !budget.CanContinue()) return 0;
+        Logf("[SCAN] referencias tier=%s regioes=%zu", tierLabel, candidateRanges.size());
+
+        size_t weakCandidates = 0;
+        const auto classes = ScanForValidatedClasses(
+            task, gameFacadeStringSet, candidateRanges, snapshot,
+            preferredNameOffset, preferredGCOffset, weakCandidates, budget);
+        if (classes.empty()) return 0;
+
+        for (const Il2CppClassCheck& gameFacade : classes) {
+            if (!budget.CanContinue()) break;
+            if (gameFacade.weak ||
+                !ClassNameMatchesFromKlass(task, gameFacade.klass,
+                                           gameFacade.name_off, "GameFacade", snapshot)) {
                 continue;
             }
 
-            for (uintptr_t matchGameOffset : matchGameOffsets) {
-                const SFProbeResult probe = TryReadMatchGameViaSF(
-                    task, staticFields, matchGameOffset,
-                    gameFacade.name_off, snapshot);
+            std::vector<uintptr_t> staticFieldsOffsets;
+            const bool cacheLayoutMatches = diskCache.valid &&
+                gameFacade.name_off == diskCache.gfNameOffset &&
+                gameFacade.gc_off == diskCache.gfGCOffset;
+            if (cacheLayoutMatches &&
+                IsKnownStaticFieldsOffset(diskCache.gfClassToStaticFieldsOffset)) {
+                staticFieldsOffsets.push_back(diskCache.gfClassToStaticFieldsOffset);
+            }
+            for (uintptr_t offset : kStaticFieldsOffsets) {
+                if (std::find(staticFieldsOffsets.begin(), staticFieldsOffsets.end(), offset) ==
+                    staticFieldsOffsets.end()) staticFieldsOffsets.push_back(offset);
+            }
 
-                Logf("[PROBE] class=0x%" PRIxPTR
-                     " nameOff=0x%" PRIxPTR " gcOff=0x%" PRIxPTR
-                     " sfOff=0x%" PRIxPTR " mgOff=0x%" PRIxPTR
-                     " sf=0x%" PRIxPTR " obj=0x%" PRIxPTR
-                     " stage=%c result=%s",
-                     gameFacade.klass,
-                     gameFacade.name_off,
-                     gameFacade.gc_off,
-                     staticFieldsOffset,
-                     matchGameOffset,
-                     staticFields,
-                     probe.object,
-                     probe.failStage,
-                     probe.matched ? "MATCH+PARENT" : "no");
+            std::vector<uintptr_t> matchGameOffsets;
+            if (cacheLayoutMatches && diskCache.matchGameFieldOffset != 0) {
+                matchGameOffsets.push_back(diskCache.matchGameFieldOffset);
+            }
+            if (std::find(matchGameOffsets.begin(), matchGameOffsets.end(), 0x8) ==
+                matchGameOffsets.end()) matchGameOffsets.push_back(0x8);
 
-                if (!probe.matched) continue;
+            for (uintptr_t staticFieldsOffset : staticFieldsOffsets) {
+                if (!budget.CanContinue()) break;
+                uintptr_t staticFieldsField = 0, staticFields = 0;
+                if (!SafeAdd(gameFacade.klass, staticFieldsOffset, staticFieldsField) ||
+                    !FastIsReadable(staticFieldsField, snapshot, sizeof(uintptr_t)) ||
+                    !ReadRemoteValue(task, staticFieldsField, staticFields) ||
+                    staticFields == 0 ||
+                    !FastIsReadable(staticFields, snapshot, sizeof(uintptr_t))) continue;
 
-                SetFacadeCache(
-                    staticFields, gameFacade.klass,
-                    gameFacade.name_off, gameFacade.gc_off,
-                    staticFieldsOffset, matchGameOffset);
+                for (uintptr_t matchGameOffset : matchGameOffsets) {
+                    const SFProbeResult probe = TryReadMatchGameViaSF(
+                        task, staticFields, matchGameOffset,
+                        gameFacade.name_off, snapshot);
+                    Logf("[PROBE] tier=%s class=0x%" PRIxPTR
+                         " sfOff=0x%" PRIxPTR " mgOff=0x%" PRIxPTR
+                         " stage=%c result=%s",
+                         tierLabel, gameFacade.klass, staticFieldsOffset,
+                         matchGameOffset, probe.failStage,
+                         probe.matched ? "MATCH+PARENT" : "no");
+                    if (!probe.matched) continue;
 
-                PersistCache newCache{};
-                newCache.valid = true;
-                newCache.gfNameOffset = gameFacade.name_off;
-                newCache.gfGCOffset = gameFacade.gc_off;
-                newCache.gfClassToStaticFieldsOffset = staticFieldsOffset;
-                newCache.matchGameFieldOffset = matchGameOffset;
-                SavePersistCache(newCache);
-
-                SetStaticMatchGame(probe.object);
-                Logf("[+] MatchGame validado: object=0x%" PRIxPTR
-                     " GameFacade=0x%" PRIxPTR,
-                     probe.object, gameFacade.klass);
-                return probe.object;
+                    SetFacadeCache(staticFields, gameFacade.klass,
+                                   gameFacade.name_off, gameFacade.gc_off,
+                                   staticFieldsOffset, matchGameOffset);
+                    PersistCache newCache{};
+                    newCache.valid = true;
+                    newCache.gfNameOffset = gameFacade.name_off;
+                    newCache.gfGCOffset = gameFacade.gc_off;
+                    newCache.gfClassToStaticFieldsOffset = staticFieldsOffset;
+                    newCache.matchGameFieldOffset = matchGameOffset;
+                    SavePersistCache(newCache);
+                    SetStaticMatchGame(probe.object);
+                    Logf("[+] MatchGame validado: object=0x%" PRIxPTR
+                         " GameFacade=0x%" PRIxPTR " tier=%s elapsed_ms=%" PRIu64,
+                         probe.object, gameFacade.klass, tierLabel, budget.ElapsedMs());
+                    return probe.object;
+                }
             }
         }
+        return 0;
+    };
+
+    // 3) IL2CPP class objects are expected in writable runtime/heap mappings.
+    // Scan that smaller tier first. If it does not resolve the owner/object,
+    // scan the remaining readable mappings as a bounded fallback.
+    uintptr_t found = tryCandidateTier(writableRanges, "writable");
+    if (found != 0) {
+        std::lock_guard<std::mutex> lock(retryMutex);
+        nextRetry = {};
+        return found;
+    }
+    if (!budget.CanContinue()) {
+        return failWithCooldown(budget.TimedOut() ? "limite de 270s na busca de referencias" :
+                                                   "scan cancelado", budget.TimedOut());
     }
 
-    Log("[-] nenhum par GameFacade/static_fields/MatchGame passou nas validacoes");
-    InvalidateReadableRangesCache();
-    return 0;
+    // If the string name might have been in a writable mapping, add those hits
+    // before the fallback reference scan. The memchr-based scanner avoids the
+    // previous byte-by-byte strcmp checks for every byte of the process.
+    if (!scannedWritableStrings && !writableRanges.empty()) {
+        std::vector<std::vector<uintptr_t>> writableHits;
+        const bool writableScanComplete = ScanStringsMulti(
+            task, writableRanges, needles, writableHits,
+            budget, "strings-fallback-writable");
+        if (writableHits.size() >= 2) {
+            LogStringHitDetails("strings-fallback-writable", "GameFacade", writableHits[0],
+                                writableRanges, unityBaseAddr);
+            LogStringHitDetails("strings-fallback-writable", "MatchGame", writableHits[1],
+                                writableRanges, unityBaseAddr);
+        }
+        if (writableHits.size() == stringHits.size()) {
+            for (size_t i = 0; i < stringHits.size(); ++i) {
+                stringHits[i].insert(stringHits[i].end(),
+                                     writableHits[i].begin(), writableHits[i].end());
+            }
+            const size_t before = gameFacadeStringSet.size();
+            gameFacadeStringSet = makeStringSet();
+            if (gameFacadeStringSet.size() > before && budget.CanContinue()) {
+                found = tryCandidateTier(writableRanges, "writable-with-extra-string-hits");
+                if (found != 0) {
+                    std::lock_guard<std::mutex> lock(retryMutex);
+                    nextRetry = {};
+                    return found;
+                }
+            }
+        }
+        stringsComplete = stringsComplete && writableScanComplete;
+    }
+
+    if (!budget.CanContinue()) {
+        return failWithCooldown(budget.TimedOut() ? "limite de 270s antes do fallback" :
+                                                   "scan cancelado", budget.TimedOut());
+    }
+
+    std::vector<ReadableRange> nonWritablePriority;
+    std::vector<ReadableRange> nonWritableRemainder;
+    PrioritizeNonWritableRanges(nonWritableRanges, unityBaseAddr,
+                                nonWritablePriority, nonWritableRemainder);
+    Logf("[SCAN] non-writable prioridade: total=%zu prioridade=%zu restante=%zu "
+         "(near<=512MiB, size<=16MiB; restante preservado)",
+         nonWritableRanges.size(), nonWritablePriority.size(),
+         nonWritableRemainder.size());
+
+    found = tryCandidateTier(nonWritablePriority, "non-writable-near-small-priority");
+    if (found != 0) {
+        std::lock_guard<std::mutex> lock(retryMutex);
+        nextRetry = {};
+        return found;
+    }
+    if (!budget.CanContinue()) {
+        return failWithCooldown(budget.TimedOut() ? "limite de 270s no fallback prioritario" :
+                                                   "scan cancelado", budget.TimedOut());
+    }
+
+    // Do not throw away large or distant mappings: they may hold metadata in
+    // a separate mapping. Scan them only if time remains in the same budget.
+    found = tryCandidateTier(nonWritableRemainder, "non-writable-remaining");
+    if (found != 0) {
+        std::lock_guard<std::mutex> lock(retryMutex);
+        nextRetry = {};
+        return found;
+    }
+
+    if (!budget.CanContinue()) {
+        return failWithCooldown(budget.TimedOut() ? "limite de 270s na busca de referencias" :
+                                                   "scan cancelado", budget.TimedOut());
+    }
+    return failWithCooldown("nenhum par GameFacade/static_fields/MatchGame validado", false);
 }
 
 void DumpCameraOffsets() {

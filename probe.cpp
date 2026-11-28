@@ -208,7 +208,7 @@ void Stop() {
     std::lock_guard<std::mutex> lk(g_lifecycleMx);
     if (!g_probeAlive.exchange(false, std::memory_order_relaxed)) return;
     if (g_thread.joinable()) g_thread.join();
-    Log("[probe] Stop() join limpo");
+    Log("[probe] thread de diagnostico encerrada; HackLoop possui encerramento separado");
 }
 
 void SetDumpList(bool on) {
