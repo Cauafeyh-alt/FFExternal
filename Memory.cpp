@@ -199,13 +199,15 @@ struct ReadableRange {
 
 using ReadableSnapshot = std::shared_ptr<const std::vector<ReadableRange>>;
 
-// One scan attempt is bounded to 4m30s, leaving time for HackLoop/UI cleanup.
-// This is a hard work budget, not a promise that every target is found in time.
+// Each invocation is a short resumable slice. The cursor is retained in memory
+// for the current task/session, so the next invocation continues rather than
+// monopolizing the game process for several minutes. One in-flight Mach call
+// cannot be preempted, so this is a cooperative upper bound.
 struct ScanBudget {
     using Clock = std::chrono::steady_clock;
+    static constexpr auto kSlice = std::chrono::seconds(45);
     Clock::time_point started = Clock::now();
-    Clock::time_point deadline = started + std::chrono::minutes(4) +
-                                  std::chrono::seconds(30);
+    Clock::time_point deadline = started + kSlice;
 
     bool CanContinue() const {
         return g_Running.load(std::memory_order_acquire) &&
@@ -410,6 +412,22 @@ static bool FastIsReadable(uintptr_t address,
                            const ReadableSnapshot& snapshot,
                            size_t length = 1) {
     return snapshot && IsReadableIn(*snapshot, address, length);
+}
+
+static bool FastIsWritable(uintptr_t address,
+                           const ReadableSnapshot& snapshot,
+                           size_t length = 1) {
+    if (!snapshot || address == 0 || length == 0) return false;
+    auto it = std::upper_bound(
+        snapshot->begin(), snapshot->end(), address,
+        [](uintptr_t value, const ReadableRange& range) {
+            return value < range.base;
+        });
+    if (it == snapshot->begin()) return false;
+    --it;
+    return (it->protection & VM_PROT_WRITE) != 0 &&
+           RangeInBounds(address, static_cast<uintptr_t>(length),
+                         it->base, it->size);
 }
 
 static size_t BytesAvailableInRange(uintptr_t address,
@@ -746,6 +764,32 @@ struct ScanCursor {
     uintptr_t address = 0;
 };
 
+struct LocalReadView {
+    const uint8_t* bytes = nullptr;
+    uintptr_t base = 0;
+    const std::vector<ReadSpan>* spans = nullptr;
+};
+
+// Reuse bytes already fetched for the current chunk before issuing another Mach
+// read. This is particularly valuable for Il2CppClass fields in the same block.
+static bool ReadLocalPointer(const LocalReadView& view,
+                             uintptr_t address,
+                             uintptr_t& output) {
+    output = 0;
+    if (!view.bytes || !view.spans || address < view.base) return false;
+    const uintptr_t rawOffset = address - view.base;
+    if (rawOffset > static_cast<uintptr_t>(SIZE_MAX)) return false;
+    const size_t offset = static_cast<size_t>(rawOffset);
+    for (const ReadSpan& span : *view.spans) {
+        if (offset < span.offset || offset - span.offset > span.length) continue;
+        const size_t within = offset - span.offset;
+        if (within > span.length || sizeof(uintptr_t) > span.length - within) continue;
+        std::memcpy(&output, view.bytes + offset, sizeof(output));
+        return true;
+    }
+    return false;
+}
+
 // A normal read is one Mach call. On failure, probe a few distant 16-KiB
 // slices first: if all fail, the task port/range is probably gone and we avoid
 // a storm of tiny RPCs. If any probe succeeds, recursively salvage readable
@@ -756,12 +800,14 @@ static bool ReadRemoteAdaptive(mach_port_t task,
                                size_t length,
                                size_t minimumPiece,
                                std::vector<ReadSpan>& readableSpans,
-                               size_t& bytesRead) {
+                               size_t& bytesRead,
+                               const ScanBudget& budget) {
     readableSpans.clear();
     bytesRead = 0;
     if (length == 0 || !output || minimumPiece == 0) return false;
 
     auto* destination = static_cast<uint8_t*>(output);
+    if (!budget.CanContinue()) return false;
     if (ReadRemote(task, address, destination, length)) {
         readableSpans.push_back({0, length});
         bytesRead = length;
@@ -779,6 +825,7 @@ static bool ReadRemoteAdaptive(mach_port_t task,
     };
     size_t previousProbeOffset = SIZE_MAX;
     for (size_t probeOffset : probeOffsets) {
+        if (!budget.CanContinue()) return false;
         if (probeOffset == previousProbeOffset) continue;
         previousProbeOffset = probeOffset;
         uintptr_t probeAddress = 0;
@@ -803,7 +850,7 @@ static bool ReadRemoteAdaptive(mach_port_t task,
     // deeper into either side. This prevents a damaged low-address page from
     // consuming the entire recovery budget before readable higher pages are tried.
     while (pendingIndex < pending.size() &&
-           recoveryCalls < kMaxRecoveryReadsPerChunk) {
+           recoveryCalls < kMaxRecoveryReadsPerChunk && budget.CanContinue()) {
         const ReadSpan failed = pending[pendingIndex++];
         if (failed.length <= minimumPiece) continue;
 
@@ -822,6 +869,7 @@ static bool ReadRemoteAdaptive(mach_port_t task,
             continue;
         }
 
+        if (!budget.CanContinue()) break;
         ++recoveryCalls;
         const bool leftOK = ReadRemote(task, leftAddress,
                                        destination + failed.offset, leftLength);
@@ -832,7 +880,7 @@ static bool ReadRemoteAdaptive(mach_port_t task,
             pending.push_back({failed.offset, leftLength});
         }
 
-        if (recoveryCalls >= kMaxRecoveryReadsPerChunk) break;
+        if (recoveryCalls >= kMaxRecoveryReadsPerChunk || !budget.CanContinue()) break;
         ++recoveryCalls;
         const bool rightOK = ReadRemote(task, rightAddress,
                                         destination + failed.offset + leftLength,
@@ -936,10 +984,11 @@ static StringScanResult ScanStringsMulti(
             size_t bytesRead = 0;
             const bool anyRead = ReadRemoteAdaptive(
                 task, address, buffer.data(), static_cast<size_t>(requested),
-                kMinimumRead, spans, bytesRead);
+                kMinimumRead, spans, bytesRead, budget);
             totalBytes += bytesRead;
             failedBytes += static_cast<uint64_t>(requested) - bytesRead;
 
+            if (!budget.CanContinue()) break;
             if (anyRead) {
                 const size_t startsInThisChunk = static_cast<size_t>(
                     std::min(kChunk, remaining));
@@ -1035,58 +1084,44 @@ static bool IsCStringBoundaryBefore(mach_port_t task,
 static bool ValidateIl2CppClassAt(
     mach_port_t task,
     uintptr_t candidate,
+    uintptr_t knownNamePointer,
     uintptr_t requiredNameOffset,
     uintptr_t requiredGCOffset,
     const std::unordered_set<uintptr_t>& stringAddresses,
     const ReadableSnapshot& snapshot,
-    const char* expectedName,
+    const LocalReadView& localView,
     Il2CppClassCheck& output,
-    bool allowWeak) {
+    bool allowWeak,
+    const ScanBudget& budget) {
     output = Il2CppClassCheck{};
-    if (task == MACH_PORT_NULL || candidate == 0 || !expectedName) return false;
+    if (task == MACH_PORT_NULL || candidate == 0 || knownNamePointer == 0 ||
+        !snapshot || !budget.CanContinue()) return false;
     if ((candidate % alignof(uintptr_t)) != 0) return false;
-    // Candidate ranges are traversed in priority order (not necessarily address
-    // order), so use the canonical sorted snapshot for pointer validation.
     if (!FastIsReadable(candidate, snapshot, 0x20)) return false;
+    if (stringAddresses.find(knownNamePointer) == stringAddresses.end()) return false;
 
-    uintptr_t imageField = 0;
     uintptr_t imagePointer = 0;
-    if (!SafeAdd(candidate, 0x00, imageField) ||
-        !ReadRemoteValue(task, imageField, imagePointer) ||
+    uintptr_t imageField = candidate;
+    if ((!ReadLocalPointer(localView, imageField, imagePointer) &&
+         !ReadRemoteValue(task, imageField, imagePointer)) ||
         imagePointer == 0 ||
         !FastIsReadable(imagePointer, snapshot, sizeof(uintptr_t))) {
         return false;
     }
 
-    uintptr_t nameField = 0;
-    uintptr_t namePointer = 0;
-    if (!SafeAdd(candidate, requiredNameOffset, nameField) ||
-        !ReadRemoteValue(task, nameField, namePointer) ||
-        namePointer == 0 ||
-        stringAddresses.find(namePointer) == stringAddresses.end() ||
-        !FastIsReadable(namePointer, snapshot) ||
-        !IsCStringBoundaryBefore(task, namePointer, snapshot)) {
-        return false;
-    }
-
-    char className[64] = {};
-    if (!ReadCString(task, namePointer, className, sizeof(className), snapshot) ||
-        std::strcmp(className, expectedName) != 0) {
-        return false;
-    }
-
+    if (!budget.CanContinue()) return false;
     uintptr_t gcField = 0;
     uintptr_t gcPointer = 0;
-    const bool gcValid =
+    const bool gcRead =
         SafeAdd(candidate, requiredGCOffset, gcField) &&
-        ReadRemoteValue(task, gcField, gcPointer) &&
-        gcPointer != 0 &&
-        FastIsReadable(gcPointer, snapshot, 1);
-
+        (ReadLocalPointer(localView, gcField, gcPointer) ||
+         ReadRemoteValue(task, gcField, gcPointer));
+    const bool gcValid = gcRead && gcPointer != 0 &&
+                         FastIsReadable(gcPointer, snapshot, 1);
     if (!gcValid && !allowWeak) return false;
 
     output.klass = candidate;
-    output.name_ptr = namePointer;
+    output.name_ptr = knownNamePointer;
     output.name_off = requiredNameOffset;
     output.gc_off = requiredGCOffset;
     output.weak = !gcValid;
@@ -1136,7 +1171,9 @@ static bool ScanClassCandidatesOnline(
     }
 
     std::unordered_set<CandidateKey, CandidateKeyHash> seen;
-    constexpr uintptr_t kChunk = 4ULL * 1024ULL * 1024ULL;
+    // Smaller reference-scan blocks make deadline checks and resume points more
+    // granular on older devices. String scanning keeps its separate 4-MiB blocks.
+    constexpr uintptr_t kChunk = 1ULL * 1024ULL * 1024ULL;
     constexpr size_t kMinimumRead = 16ULL * 1024ULL;
     std::vector<uintptr_t> buffer(static_cast<size_t>(kChunk / sizeof(uintptr_t)));
     std::vector<ReadSpan> spans;
@@ -1194,12 +1231,25 @@ static bool ScanClassCandidatesOnline(
             size_t bytesRead = 0;
             const bool anyRead = ReadRemoteAdaptive(
                 task, address, buffer.data(), static_cast<size_t>(requested),
-                kMinimumRead, spans, bytesRead);
+                kMinimumRead, spans, bytesRead, budget);
             bytesReadTotal += bytesRead;
             bytesFailedTotal += static_cast<uint64_t>(requested) - bytesRead;
 
+            if (!budget.CanContinue()) {
+                nextCursor = {regionIndex, address};
+                break; // Re-read this chunk on the next short slice.
+            }
+
+            bool abortedByBudget = false;
+            const LocalReadView localView{
+                reinterpret_cast<const uint8_t*>(buffer.data()), address, &spans};
             if (anyRead) {
                 for (const ReadSpan& span : spans) {
+                    if (!budget.CanContinue()) {
+                        nextCursor = {regionIndex, address};
+                        abortedByBudget = true;
+                        break;
+                    }
                     const size_t alignedStart =
                         (span.offset + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1);
                     if (alignedStart >= span.offset + span.length) continue;
@@ -1214,6 +1264,15 @@ static bool ScanClassCandidatesOnline(
                     const size_t wordCount = usableLength / sizeof(uintptr_t);
 
                     for (size_t index = 0; index < wordCount; ++index) {
+                        if ((index & 0x3FFFU) == 0 && !budget.CanContinue()) {
+                            uintptr_t resumeAddress = 0;
+                            if (!SafeAdd(spanAddress,
+                                         static_cast<uintptr_t>(index * sizeof(uintptr_t)),
+                                         resumeAddress)) resumeAddress = address;
+                            nextCursor = {regionIndex, resumeAddress};
+                            abortedByBudget = true;
+                            break;
+                        }
                         const uintptr_t value = words[index];
                         if (!std::binary_search(sortedStrings.begin(), sortedStrings.end(), value)) {
                             continue;
@@ -1240,35 +1299,58 @@ static bool ScanClassCandidatesOnline(
                                 Il2CppClassCheck strong{};
                                 ++candidatesChecked;
                                 if (ValidateIl2CppClassAt(
-                                        task, candidateClass, layout.name_off, layout.gc_off,
-                                        stringAddresses, snapshot, "GameFacade", strong, false)) {
+                                        task, candidateClass, value, layout.name_off, layout.gc_off,
+                                        stringAddresses, snapshot, localView, strong, false, budget)) {
                                     strongAccepted = true;
-                                    if (onStrongClass(strong)) {
+                                    if (onStrongClass(strong, localView)) {
                                         completed = false; // Early success, not a full address-space pass.
                                         nextCursor = {regionIndex, address};
                                         Logf("[SCAN] classe validada online: candidates=%zu regioes=%zu/%zu",
                                              candidatesChecked, regionsVisited, candidateRegions.size());
                                         return true;
                                     }
+                                    if (!budget.CanContinue()) {
+                                        nextCursor = {regionIndex, slotAddress};
+                                        abortedByBudget = true;
+                                        break;
+                                    }
                                 }
                             }
+                            if (!budget.CanContinue()) {
+                                nextCursor = {regionIndex, slotAddress};
+                                abortedByBudget = true;
+                            }
+                            if (abortedByBudget) break;
 
-                            if (!strongAccepted) {
+                            if (!strongAccepted && budget.CanContinue()) {
                                 for (const ClassLayoutPair& layout : layouts) {
                                     if (layout.name_off != nameOffset) continue;
                                     Il2CppClassCheck weak{};
                                     if (ValidateIl2CppClassAt(
-                                            task, candidateClass, layout.name_off, layout.gc_off,
-                                            stringAddresses, snapshot, "GameFacade", weak, true) &&
+                                            task, candidateClass, value, layout.name_off, layout.gc_off,
+                                            stringAddresses, snapshot, localView, weak, true, budget) &&
                                         weak.weak) {
                                         ++weakCandidateCount;
                                         break;
                                     }
                                 }
                             }
+                            if (!budget.CanContinue()) {
+                                nextCursor = {regionIndex, slotAddress};
+                                abortedByBudget = true;
+                                break;
+                            }
                         }
+                        if (abortedByBudget) break;
                     }
+                    if (abortedByBudget) break;
                 }
+            }
+            if (abortedByBudget || !budget.CanContinue()) {
+                if (nextCursor.regionIndex != regionIndex || nextCursor.address == 0) {
+                    nextCursor = {regionIndex, address};
+                }
+                break; // Never skip unread bytes at a timed-out chunk.
             }
 
             uintptr_t next = 0;
@@ -1331,77 +1413,151 @@ static bool ClassNameMatchesFromKlass(
            std::strcmp(name, expectedName) == 0;
 }
 
-static bool ObjectKlassNameMatches(
-    mach_port_t task,
-    uintptr_t object,
-    uintptr_t nameOffset,
-    const char* expectedName,
-    const ReadableSnapshot& snapshot,
-    uintptr_t* outKlass = nullptr) {
-    if (outKlass) *outKlass = 0;
-    if (task == MACH_PORT_NULL || object == 0 || !expectedName || !snapshot ||
-        !FastIsReadable(object, snapshot, sizeof(uintptr_t))) {
-        return false;
-    }
-
-    uintptr_t klass = 0;
-    if (!ReadRemoteValue(task, object, klass) || klass == 0 ||
-        !FastIsReadable(klass, snapshot, 0x20)) {
-        return false;
-    }
-
-    if (!ClassNameMatchesFromKlass(
-            task, klass, nameOffset, expectedName, snapshot)) {
-        return false;
-    }
-
-    if (outKlass) *outKlass = klass;
-    return true;
-}
 
 struct SFProbeResult {
     uintptr_t object = 0;
     uintptr_t objectKlass = 0;
+    uintptr_t fieldOffset = 0;
     bool matched = false;
     char failStage = 'A';
 };
 
-static SFProbeResult TryReadMatchGameViaSF(
+static SFProbeResult TryReadMatchGameCachedOffset(
     mach_port_t task,
     uintptr_t staticFields,
-    uintptr_t matchGameFieldOffset,
+    uintptr_t fieldOffset,
     uintptr_t classNameOffset,
-    const ReadableSnapshot& snapshot) {
+    const ReadableSnapshot& snapshot,
+    const ScanBudget& budget) {
     SFProbeResult result{};
     result.failStage = 'A';
-
     uintptr_t fieldAddress = 0;
-    if (!SafeAdd(staticFields, matchGameFieldOffset, fieldAddress)) return result;
+    if (!budget.CanContinue() ||
+        !SafeAdd(staticFields, fieldOffset, fieldAddress) ||
+        !FastIsReadable(fieldAddress, snapshot, sizeof(uintptr_t))) return result;
 
     result.failStage = 'B';
     uintptr_t object = 0;
-    if (!ReadRemoteValue(task, fieldAddress, object) || object == 0) return result;
+    if (!budget.CanContinue() || !ReadRemoteValue(task, fieldAddress, object) ||
+        object == 0 || !FastIsWritable(object, snapshot, sizeof(uintptr_t))) return result;
 
     result.failStage = 'C';
-    if (!FastIsReadable(object, snapshot, sizeof(uintptr_t))) return result;
+    uintptr_t objectKlass = 0;
+    if (!budget.CanContinue() || !ReadRemoteValue(task, object, objectKlass) ||
+        objectKlass == 0 || !FastIsReadable(objectKlass, snapshot, 0x20)) return result;
 
     result.failStage = 'D';
-    uintptr_t objectKlass = 0;
-    if (!ReadRemoteValue(task, object, objectKlass) || objectKlass == 0) return result;
-
-    result.failStage = 'E';
-    if (!FastIsReadable(objectKlass, snapshot, 0x20)) return result;
+    if (!budget.CanContinue() ||
+        !ClassNameMatchesFromKlass(task, objectKlass, classNameOffset,
+                                   "MatchGame", snapshot)) return result;
 
     result.object = object;
     result.objectKlass = objectKlass;
+    result.fieldOffset = fieldOffset;
+    result.matched = true;
     result.failStage = 'F';
+    return result;
+}
 
-    if (!ObjectKlassNameMatches(
-            task, object, classNameOffset, "MatchGame", snapshot, nullptr)) {
+static SFProbeResult TryReadMatchGameViaSF(
+    mach_port_t task,
+    uintptr_t staticFields,
+    uintptr_t classNameOffset,
+    uintptr_t preferredFieldOffset,
+    const std::unordered_set<uintptr_t>& matchGameStringAddresses,
+    const ReadableSnapshot& snapshot,
+    const ScanBudget& budget) {
+    SFProbeResult result{};
+    result.failStage = 'A';
+    if (!budget.CanContinue() || task == MACH_PORT_NULL || staticFields == 0 ||
+        !FastIsWritable(staticFields, snapshot, sizeof(uintptr_t))) return result;
+
+    // Do not assume MatchGame is the second static field (+0x8). Read a small,
+    // bounded prefix of GameFacade static data once and inspect pointer slots.
+    constexpr size_t kStaticWindowBytes = 0x400; // 128 ARM64 pointer slots
+    const size_t available = BytesAvailableInRange(
+        staticFields, kStaticWindowBytes, snapshot);
+    const size_t bytesToRead = std::min(available, kStaticWindowBytes) &
+                               ~(sizeof(uintptr_t) - 1);
+    if (bytesToRead < sizeof(uintptr_t) ||
+        !FastIsWritable(staticFields, snapshot, bytesToRead)) return result;
+
+    std::array<uintptr_t, kStaticWindowBytes / sizeof(uintptr_t)> slots{};
+    if (!budget.CanContinue() ||
+        !ReadRemote(task, staticFields, slots.data(), bytesToRead)) {
+        result.failStage = 'B';
         return result;
     }
 
-    result.matched = true;
+    const size_t slotCount = bytesToRead / sizeof(uintptr_t);
+    std::vector<size_t> order;
+    order.reserve(slotCount);
+    auto addPreferred = [&](uintptr_t offset) {
+        if ((offset % sizeof(uintptr_t)) != 0 || offset >= bytesToRead) return;
+        const size_t index = static_cast<size_t>(offset / sizeof(uintptr_t));
+        if (std::find(order.begin(), order.end(), index) == order.end()) {
+            order.push_back(index);
+        }
+    };
+    addPreferred(preferredFieldOffset);
+    addPreferred(0x8);
+    for (size_t index = 0; index < slotCount; ++index) {
+        if (std::find(order.begin(), order.end(), index) == order.end()) {
+            order.push_back(index);
+        }
+    }
+
+    std::unordered_set<uintptr_t> seenObjects;
+    for (size_t index : order) {
+        if (!budget.CanContinue()) return result;
+        const uintptr_t object = slots[index];
+        if (object == 0 || (object % alignof(uintptr_t)) != 0 ||
+            !FastIsReadable(object, snapshot, sizeof(uintptr_t)) ||
+            !seenObjects.insert(object).second) continue;
+
+        result.failStage = 'C';
+        uintptr_t objectKlass = 0;
+        if (!budget.CanContinue() ||
+            !ReadRemoteValue(task, object, objectKlass) || objectKlass == 0 ||
+            (objectKlass % alignof(uintptr_t)) != 0 ||
+            !FastIsReadable(objectKlass, snapshot, 0x20)) continue;
+
+        result.failStage = 'D';
+        uintptr_t nameOffsets[2] = {classNameOffset, 0x10};
+        if (classNameOffset == 0x10) nameOffsets[1] = 0x18;
+        else if (classNameOffset == 0x18) nameOffsets[1] = 0x10;
+        for (uintptr_t nameOffset : nameOffsets) {
+            if (!budget.CanContinue()) return result;
+            uintptr_t nameField = 0;
+            uintptr_t namePointer = 0;
+            if (!SafeAdd(objectKlass, nameOffset, nameField) ||
+                !FastIsReadable(nameField, snapshot, sizeof(uintptr_t)) ||
+                !ReadRemoteValue(task, nameField, namePointer) || namePointer == 0) {
+                continue;
+            }
+
+            bool nameMatches = false;
+            if (!matchGameStringAddresses.empty()) {
+                nameMatches = matchGameStringAddresses.find(namePointer) !=
+                              matchGameStringAddresses.end();
+            }
+            // The first readonly tier may have stopped after its metadata mapping.
+            // A valid class can therefore point at a duplicate string outside the
+            // cached hit set; confirm the actual C string before rejecting it.
+            if (!nameMatches) {
+                nameMatches = ClassNameMatchesFromKlass(
+                    task, objectKlass, nameOffset, "MatchGame", snapshot);
+            }
+            if (!nameMatches) continue;
+
+            result.object = object;
+            result.objectKlass = objectKlass;
+            result.fieldOffset = static_cast<uintptr_t>(index * sizeof(uintptr_t));
+            result.matched = true;
+            result.failStage = 'F';
+            return result;
+        }
+    }
     return result;
 }
 
@@ -1550,6 +1706,7 @@ static void SavePersistCache(const PersistCache& cache) {
 struct CandidateTierProgress {
     uint64_t fingerprint = 0;
     ScanCursor cursor{};
+    bool completed = false;
 };
 
 static std::mutex g_CandidateProgressMutex;
@@ -1666,7 +1823,7 @@ uintptr_t FindStaticMatchGame() {
         std::lock_guard<std::mutex> lock(retryMutex);
         retryTask = task;
         nextRetry = ScanBudget::Clock::now() +
-                    (timedOut ? std::chrono::minutes(2) : std::chrono::seconds(12));
+                    (timedOut ? std::chrono::seconds(3) : std::chrono::seconds(12));
         return 0;
     };
 
@@ -1706,8 +1863,9 @@ uintptr_t FindStaticMatchGame() {
                     sfCheck != memoryCache.static_fields) continue;
             }
             for (uintptr_t matchOffset : matchOffsets) {
-                const SFProbeResult probe = TryReadMatchGameViaSF(
-                    task, memoryCache.static_fields, matchOffset, nameOffset, snapshot);
+                const SFProbeResult probe = TryReadMatchGameCachedOffset(
+                    task, memoryCache.static_fields, matchOffset, nameOffset,
+                    snapshot, budget);
                 if (!probe.matched) continue;
                 SetFacadeCache(memoryCache.static_fields, memoryCache.class_ptr,
                                nameOffset, memoryCache.gc_off,
@@ -1742,7 +1900,7 @@ uintptr_t FindStaticMatchGame() {
     for (const auto& range : nonWritableRanges) {
         if (range.size <= UINT64_MAX - nonWritableBytes) nonWritableBytes += range.size;
     }
-    Logf("[SCAN] regioes=%zu writable=%zu (%.1f MiB) readonly=%zu (%.1f MiB); limite=270s",
+    Logf("[SCAN] regioes=%zu writable=%zu (%.1f MiB) readonly=%zu (%.1f MiB); limite=45s por fatia",
          snapshot->size(), writableRanges.size(),
          static_cast<double>(writableBytes) / (1024.0 * 1024.0),
          nonWritableRanges.size(),
@@ -1767,6 +1925,13 @@ uintptr_t FindStaticMatchGame() {
 
     size_t readonlyRegionsScanned = 0;
     bool stringsComplete = false; // true only when this attempt scanned every selected range.
+    if (cachedGameFacade) {
+        // These addresses were re-read and validated for this task/UnityBase. Do not
+        // reread the same first metadata mapping on every 45-second resume slice.
+        // MatchGame validation has a direct C-string fallback for unseen duplicates.
+        readonlyRegionsScanned = orderedReadonly.size();
+        Log("[CACHE] hints readonly revalidados; repeticao da busca de strings ignorada");
+    }
     if (!cachedGameFacade && !orderedReadonly.empty()) {
         // Stop after the first complete mapping that contains GameFacade. Large
         // nearby regions are deliberately eligible; this matches the prior log.
@@ -1793,7 +1958,7 @@ uintptr_t FindStaticMatchGame() {
             "strings-writable-fallback", &writableStringSeeds, 0);
         if (!result.completed && !budget.CanContinue()) {
             SaveStringHints(task, unityBaseAddr, stringHits);
-            return failWithCooldown(budget.TimedOut() ? "limite de 270s na busca de strings writable" :
+            return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s na busca de strings writable" :
                                                        "scan cancelado", budget.TimedOut());
         }
     }
@@ -1803,7 +1968,7 @@ uintptr_t FindStaticMatchGame() {
     LogStringHitDetails("strings-final", "MatchGame", stringHits[1], *snapshot, unityBaseAddr);
     SaveStringHints(task, unityBaseAddr, stringHits);
     if (!budget.CanContinue()) {
-        return failWithCooldown(budget.TimedOut() ? "limite de 270s na busca de strings" :
+        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s na busca de strings" :
                                                    "scan cancelado", budget.TimedOut());
     }
     if (stringHits[0].empty()) {
@@ -1814,6 +1979,8 @@ uintptr_t FindStaticMatchGame() {
         return std::unordered_set<uintptr_t>(stringHits[0].begin(), stringHits[0].end());
     };
     std::unordered_set<uintptr_t> gameFacadeStringSet = makeStringSet();
+    std::unordered_set<uintptr_t> matchGameStringSet(
+        stringHits[1].begin(), stringHits[1].end());
     Logf("[SCAN] strings utilizaveis: GameFacade=%zu MatchGame=%zu readonly_completo=%d",
          stringHits[0].size(), stringHits[1].size(), stringsComplete ? 1 : 0);
 
@@ -1840,6 +2007,11 @@ uintptr_t FindStaticMatchGame() {
             if (progress.fingerprint != fingerprint) {
                 progress.fingerprint = fingerprint;
                 progress.cursor = {};
+                progress.completed = false;
+            }
+            if (progress.completed) {
+                Logf("[CACHE] tier=%s ja concluido para este snapshot", tierLabel);
+                return 0;
             }
             resumeCursor = progress.cursor;
         }
@@ -1849,7 +2021,11 @@ uintptr_t FindStaticMatchGame() {
             task, gameFacadeStringSet, candidateRanges, snapshot,
             preferredNameOffset, preferredGCOffset, weakCandidates, completed,
             budget, resumeCursor, nextCursor,
-            [&](const Il2CppClassCheck& gameFacade) -> bool {
+            [&](const Il2CppClassCheck& gameFacade,
+                const LocalReadView& localView) -> bool {
+                Logf("[CANDIDATE] GameFacade class=0x%" PRIxPTR
+                     " nameOff=0x%" PRIxPTR " gcOff=0x%" PRIxPTR,
+                     gameFacade.klass, gameFacade.name_off, gameFacade.gc_off);
                 std::vector<uintptr_t> staticFieldsOffsets;
                 const bool cacheLayoutMatches = diskCache.valid &&
                     gameFacade.name_off == diskCache.gfNameOffset &&
@@ -1863,51 +2039,50 @@ uintptr_t FindStaticMatchGame() {
                         staticFieldsOffsets.end()) staticFieldsOffsets.push_back(offset);
                 }
 
-                std::vector<uintptr_t> matchGameOffsets;
-                if (cacheLayoutMatches && diskCache.matchGameFieldOffset != 0) {
-                    matchGameOffsets.push_back(diskCache.matchGameFieldOffset);
-                }
-                if (std::find(matchGameOffsets.begin(), matchGameOffsets.end(), 0x8) ==
-                    matchGameOffsets.end()) matchGameOffsets.push_back(0x8);
-
                 for (uintptr_t staticFieldsOffset : staticFieldsOffsets) {
                     if (!budget.CanContinue()) return false;
                     uintptr_t sfField = 0, staticFields = 0;
-                    if (!SafeAdd(gameFacade.klass, staticFieldsOffset, sfField) ||
-                        !FastIsReadable(sfField, snapshot, sizeof(uintptr_t)) ||
-                        !ReadRemoteValue(task, sfField, staticFields) ||
-                        staticFields == 0 ||
-                        !FastIsReadable(staticFields, snapshot, sizeof(uintptr_t))) continue;
+                    if (!SafeAdd(gameFacade.klass, staticFieldsOffset, sfField)) continue;
+                    if (!ReadLocalPointer(localView, sfField, staticFields) &&
+                        (!budget.CanContinue() ||
+                         !ReadRemoteValue(task, sfField, staticFields))) continue;
+                    if (staticFields == 0 ||
+                        !FastIsWritable(staticFields, snapshot, sizeof(uintptr_t))) continue;
 
-                    for (uintptr_t matchGameOffset : matchGameOffsets) {
-                        const SFProbeResult probe = TryReadMatchGameViaSF(
-                            task, staticFields, matchGameOffset,
-                            gameFacade.name_off, snapshot);
-                        Logf("[PROBE] tier=%s class=0x%" PRIxPTR
-                             " sfOff=0x%" PRIxPTR " mgOff=0x%" PRIxPTR
-                             " stage=%c result=%s",
-                             tierLabel, gameFacade.klass, staticFieldsOffset,
-                             matchGameOffset, probe.failStage,
-                             probe.matched ? "MATCH+PARENT" : "no");
-                        if (!probe.matched) continue;
-
-                        SetFacadeCache(staticFields, gameFacade.klass,
-                                       gameFacade.name_off, gameFacade.gc_off,
-                                       staticFieldsOffset, matchGameOffset);
-                        PersistCache newCache{};
-                        newCache.valid = true;
-                        newCache.gfNameOffset = gameFacade.name_off;
-                        newCache.gfGCOffset = gameFacade.gc_off;
-                        newCache.gfClassToStaticFieldsOffset = staticFieldsOffset;
-                        newCache.matchGameFieldOffset = matchGameOffset;
-                        SavePersistCache(newCache);
-                        SetStaticMatchGame(probe.object);
-                        foundObject = probe.object;
-                        Logf("[+] MatchGame validado online: object=0x%" PRIxPTR
-                             " GameFacade=0x%" PRIxPTR " tier=%s elapsed_ms=%" PRIu64,
-                             probe.object, gameFacade.klass, tierLabel, budget.ElapsedMs());
-                        return true;
+                    const SFProbeResult probe = TryReadMatchGameViaSF(
+                        task, staticFields, gameFacade.name_off,
+                        cacheLayoutMatches ? diskCache.matchGameFieldOffset : 0,
+                        matchGameStringSet, snapshot, budget);
+                    Logf("[PROBE] tier=%s class=0x%" PRIxPTR
+                         " sfOff=0x%" PRIxPTR " sf=0x%" PRIxPTR
+                         " mgOff=0x%" PRIxPTR " object=0x%" PRIxPTR
+                         " stage=%c result=%s",
+                         tierLabel, gameFacade.klass, staticFieldsOffset,
+                         staticFields, probe.fieldOffset, probe.object,
+                         probe.failStage, probe.matched ? "MATCH" : "no");
+                    if (!probe.matched) {
+                        if (!budget.CanContinue()) return false;
+                        continue;
                     }
+
+                    SetFacadeCache(staticFields, gameFacade.klass,
+                                   gameFacade.name_off, gameFacade.gc_off,
+                                   staticFieldsOffset, probe.fieldOffset);
+                    PersistCache newCache{};
+                    newCache.valid = true;
+                    newCache.gfNameOffset = gameFacade.name_off;
+                    newCache.gfGCOffset = gameFacade.gc_off;
+                    newCache.gfClassToStaticFieldsOffset = staticFieldsOffset;
+                    newCache.matchGameFieldOffset = probe.fieldOffset;
+                    SavePersistCache(newCache);
+                    SetStaticMatchGame(probe.object);
+                    foundObject = probe.object;
+                    Logf("[+] MatchGame validado online: object=0x%" PRIxPTR
+                         " GameFacade=0x%" PRIxPTR " sfOff=0x%" PRIxPTR
+                         " mgOff=0x%" PRIxPTR " tier=%s elapsed_ms=%" PRIu64,
+                         probe.object, gameFacade.klass, staticFieldsOffset,
+                         probe.fieldOffset, tierLabel, budget.ElapsedMs());
+                    return true;
                 }
                 return false;
             });
@@ -1915,8 +2090,16 @@ uintptr_t FindStaticMatchGame() {
         {
             std::lock_guard<std::mutex> progressLock(g_CandidateProgressMutex);
             CandidateTierProgress& progress = g_CandidateProgress[tierIndex];
-            if (found || completed) progress.cursor = {};
-            else progress.cursor = nextCursor;
+            if (found) {
+                progress.cursor = {};
+                progress.completed = false;
+            } else if (completed) {
+                progress.cursor = {};
+                progress.completed = true;
+            } else {
+                progress.cursor = nextCursor;
+                progress.completed = false;
+            }
         }
 
         Logf("[SCAN] tier=%s completo=%d candidatos_fracos=%zu resume_region=%zu resume_addr=0x%" PRIxPTR,
@@ -1936,7 +2119,7 @@ uintptr_t FindStaticMatchGame() {
     }
     if (!budget.CanContinue()) {
         SaveStringHints(task, unityBaseAddr, stringHits);
-        return failWithCooldown(budget.TimedOut() ? "limite de 270s no tier writable prioritario" :
+        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no tier writable prioritario" :
                                                    "scan cancelado", budget.TimedOut());
     }
 
@@ -1948,7 +2131,7 @@ uintptr_t FindStaticMatchGame() {
     }
     if (!budget.CanContinue()) {
         SaveStringHints(task, unityBaseAddr, stringHits);
-        return failWithCooldown(budget.TimedOut() ? "limite de 270s no tier writable restante" :
+        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no tier writable restante" :
                                                    "scan cancelado", budget.TimedOut());
     }
 
@@ -1981,7 +2164,7 @@ uintptr_t FindStaticMatchGame() {
                 return found;
             }
             if (!budget.CanContinue()) {
-                return failWithCooldown(budget.TimedOut() ? "limite de 270s no retry de strings" :
+                return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no retry de strings" :
                                                            "scan cancelado", budget.TimedOut());
             }
         }
@@ -1996,7 +2179,7 @@ uintptr_t FindStaticMatchGame() {
         return found;
     }
     if (!budget.CanContinue()) {
-        return failWithCooldown(budget.TimedOut() ? "limite de 270s no tier readonly prioritario" :
+        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s no tier readonly prioritario" :
                                                    "scan cancelado", budget.TimedOut());
     }
 
@@ -2009,7 +2192,7 @@ uintptr_t FindStaticMatchGame() {
 
     SaveStringHints(task, unityBaseAddr, stringHits);
     if (!budget.CanContinue()) {
-        return failWithCooldown(budget.TimedOut() ? "limite de 270s na busca de referencias" :
+        return failWithCooldown(budget.TimedOut() ? "limite da fatia de 45s na busca de referencias" :
                                                    "scan cancelado", budget.TimedOut());
     }
     return failWithCooldown("nenhum par GameFacade/static_fields/MatchGame validado", false);
