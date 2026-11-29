@@ -1,4 +1,4 @@
-// hack.hpp — FFExternal V15.3.5
+// File: hack.hpp
 #pragma once
 
 #include <mach/mach.h>
@@ -10,12 +10,6 @@
 #include <string>
 #include <thread>
 
-// ---------------------------------------------------------------------------
-// mach_vm_* — declarados manualmente porque <mach/mach_vm.h> é bloqueado no
-// iOS SDK ("#error mach_vm.h unsupported"). As funções EXISTEM em libSystem,
-// só o header é que tem o guard.
-// ---------------------------------------------------------------------------
-
 typedef uint64_t mach_vm_address_t;
 typedef uint64_t mach_vm_size_t;
 
@@ -25,12 +19,10 @@ kern_return_t mach_vm_read_overwrite(vm_map_read_t target_task,
                                      mach_vm_size_t size,
                                      mach_vm_address_t data,
                                      mach_vm_size_t *outsize);
-
 kern_return_t mach_vm_write(vm_map_t target_task,
                             mach_vm_address_t address,
                             vm_offset_t data,
                             mach_msg_type_number_t dataCnt);
-
 kern_return_t mach_vm_region(vm_map_read_t target_task,
                              mach_vm_address_t *address,
                              mach_vm_size_t *size,
@@ -43,7 +35,6 @@ kern_return_t mach_vm_region(vm_map_read_t target_task,
 // ---------------------------------------------------------------------------
 // Memory
 // ---------------------------------------------------------------------------
-
 void   SetTaskPort(task_t t);
 task_t GetTaskPort();
 bool   ReadMemory(uint64_t addr, void* buf, size_t size);
@@ -57,7 +48,6 @@ struct ReadableRange {
     int prot;
     bool readable, writable, executable;
 };
-
 void InvalidateReadableRangesCache();
 
 extern std::atomic<uint64_t> g_unityBase;
@@ -71,14 +61,12 @@ uint64_t GetCachedMatchGame();
 uint64_t GetCachedGameFacade();
 uint64_t GetCachedUnityBase();
 
-// Logging — exportado (ligação externa) para uso em hack.cpp e demais TUs.
 void SetLogFile(FILE* f);
 void Log(const char* fmt, ...);
 
 // ---------------------------------------------------------------------------
 // UI Config
 // ---------------------------------------------------------------------------
-
 struct Config {
     bool aimbot = false;
     bool esp_box = false;
@@ -94,7 +82,6 @@ void UpdateConfig(const Config& cfg);
 // ---------------------------------------------------------------------------
 // ESP State
 // ---------------------------------------------------------------------------
-
 struct EspEntity {
     uint64_t address;
     float screen_x, screen_y;
@@ -111,7 +98,6 @@ extern std::vector<EspEntity> g_EspEntities;
 // ---------------------------------------------------------------------------
 // Player State
 // ---------------------------------------------------------------------------
-
 struct PlayerData {
     uint64_t address;
     uint64_t transform;
@@ -124,10 +110,32 @@ struct PlayerData {
 extern std::mutex g_PlayerMutex;
 extern std::vector<PlayerData> g_PlayerList;
 
+extern std::atomic<uint64_t> g_localPlayerAddr;
+
+struct CameraState {
+    float x, y, z;
+    float pitch, yaw;
+    bool  valid;
+};
+extern std::mutex g_CamMutex;
+extern CameraState g_CameraState;
+
+// Bounds de tela, escritos por main.mm, lidos por esp.cpp
+extern std::atomic<float> g_ScreenW;
+extern std::atomic<float> g_ScreenH;
+
+// ---------------------------------------------------------------------------
+// Player-list walk
+// ---------------------------------------------------------------------------
+int WalkPlayerList();
+
+bool WorldToScreen(float wx, float wy, float wz,
+                   float screenW, float screenH,
+                   float& outX, float& outY);
+
 // ---------------------------------------------------------------------------
 // Debug Info
 // ---------------------------------------------------------------------------
-
 struct DebugInfo {
     uint64_t matchGame;
     uint64_t playerList;
@@ -140,6 +148,7 @@ extern DebugInfo g_DebugInfo;
 // ---------------------------------------------------------------------------
 // Threads
 // ---------------------------------------------------------------------------
+extern std::atomic<bool> g_stopThreads;
 
 void StartHackThreads();
 void StopHackThreads();
