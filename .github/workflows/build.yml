@@ -1,4 +1,4 @@
-name: Build FFExternal + FFOverlay
+name: Build FFExternal (Tweak Injetado)
 
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Verificar estrutura do repo
+      - name: Verificar estrutura
         run: |
           set -e
           for f in Makefile Tweak.xm GameReader.cpp GameReader.hpp offset.hpp mach_vm_shim.h; do
@@ -20,94 +20,80 @@ jobs:
           done
           echo "estrutura OK"
 
-      - name: Setup Theos + ldid + dpkg
+      - name: Setup Theos + ldid + dpkg + insert_dylib
         run: |
           set -e
           git clone --recursive https://github.com/theos/theos.git $HOME/theos
           echo "THEOS=$HOME/theos" >> $GITHUB_ENV
           brew install ldid libplist dpkg || true
+          # Baixa e compila o insert_dylib pra injetar o tweak no app
+          git clone https://github.com/tyilo/insert_dylib.git /tmp/insert_dylib
+          cd /tmp/insert_dylib
+          clang insert_dylib/main.c -o /usr/local/bin/insert_dylib
+          which insert_dylib
 
-      - name: Sanitize plists (app)
+      - name: Sanitize plists e line endings
         run: |
           set -e
-          [ -f Info.plist ]         && sed -i '' '/^# File:/d' Info.plist
+          # Corrige CRLF no control do tweak
+          sed -i '' 's/\r$//' tweak/control
+          # Sanitiza plists do app
+          [ -f Info.plist ] && sed -i '' '/^# File:/d' Info.plist
           [ -f Entitlements.plist ] && sed -i '' '/^# File:/d' Entitlements.plist
-          [ -f Info.plist ]         && plutil -lint Info.plist         || true
-          [ -f Entitlements.plist ] && plutil -lint Entitlements.plist || true
+          # Sanitiza plists do tweak
+          [ -f tweak/Entitlements.plist ] && sed -i '' '/^# File:/d' tweak/Entitlements.plist
+          plutil -lint Info.plist tweak/Entitlements.plist || true
 
-      - name: Sanitize plists (tweak)
+      - name: Build app .deb e tweak .deb
         run: |
           set -e
-          [ -f tweak/FFOverlay.plist ]     && sed -i '' '/^# File:/d' tweak/FFOverlay.plist
-          [ -f tweak/Entitlements.plist ]  && sed -i '' '/^# File:/d' tweak/Entitlements.plist
-          [ -f tweak/FFOverlay.plist ]     && plutil -lint tweak/FFOverlay.plist     || true
-          [ -f tweak/Entitlements.plist ]  && plutil -lint tweak/Entitlements.plist  || true
-
-      - name: Build app .deb
-        run: |
-          set -e
+          # 1. Compila app
           make clean package FINALPACKAGE=1
           DEB=$(find packages -maxdepth 1 -name "*.deb" | head -1)
-          [ -n "$DEB" ] || { echo "ERRO: nenhum .deb em packages/"; exit 1; }
           echo "APP_DEB=$DEB" >> $GITHUB_ENV
-
-      - name: Package .tipa (app)
-        run: |
-          set -e
-          WORK=/tmp/app_tipa
-          rm -rf "$WORK"; mkdir -p "$WORK/extract"
-          dpkg-deb -x "$APP_DEB" "$WORK/extract"
-          APP=$(find "$WORK/extract" -name "*.app" -maxdepth 8 -type d | head -1)
-          [ -n "$APP" ] || { echo "ERRO: sem .app"; exit 1; }
-
-          if [ -f Info.plist ]; then
-            sed '/^# File:/d' Info.plist > "$APP/Info.plist"
-          fi
-          if [ ! -f "$APP/Info.plist" ] || ! plutil -lint "$APP/Info.plist" >/dev/null 2>&1; then
-            printf '%s\n' \
-              '<?xml version="1.0" encoding="UTF-8"?>' \
-              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-              '<plist version="1.0"><dict>' \
-              '<key>CFBundleExecutable</key><string>FFExternal</string>' \
-              '<key>CFBundleIdentifier</key><string>com.ollie.ffexternal</string>' \
-              '<key>CFBundleName</key><string>FFExternal</string>' \
-              '<key>CFBundlePackageType</key><string>APPL</string>' \
-              '<key>CFBundleShortVersionString</key><string>1.0.0</string>' \
-              '<key>CFBundleVersion</key><string>1</string>' \
-              '<key>MinimumOSVersion</key><string>14.0</string>' \
-              '<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>' \
-              '<key>UIBackgroundModes</key><array><string>audio</string></array>' \
-              '</dict></plist>' > "$APP/Info.plist"
-          fi
-          plutil -lint "$APP/Info.plist"
-
-          BIN="$APP/FFExternal"
-          [ -f "$BIN" ] || BIN=$(find "$APP" -maxdepth 1 -type f -perm +111 | head -1)
-          [ -n "$BIN" ] || { echo "ERRO: sem binário"; exit 1; }
-
-          if [ -f Entitlements.plist ] && plutil -lint Entitlements.plist >/dev/null 2>&1; then
-            ldid -S"$PWD/Entitlements.plist" "$BIN" || true
-          fi
-
-          mkdir -p "$WORK/Payload"
-          cp -R "$APP" "$WORK/Payload/"
-          cd "$WORK"
-          zip -r -y "$GITHUB_WORKSPACE/FFExternal.tipa" Payload
-
-      - name: Build tweak .deb
-        run: |
-          set -e
-          [ -f tweak/Entitlements.plist ] && plutil -lint tweak/Entitlements.plist
+          
+          # 2. Compila tweak
           make -C tweak clean package FINALPACKAGE=1 THEOS=$THEOS
           TDEB=$(find tweak/packages -maxdepth 1 -name "*.deb" | head -1)
-          [ -n "$TDEB" ] || { echo "ERRO: tweak .deb não gerado"; exit 1; }
-          cp "$TDEB" "$GITHUB_WORKSPACE/FFOverlay.deb"
+          echo "TWEAK_DEB=$TDEB" >> $GITHUB_ENV
 
-      - name: Upload artifacts
+      - name: Injetar tweak e empacotar .tipa
+        run: |
+          set -e
+          WORK=/tmp/tipa_build
+          rm -rf "$WORK"; mkdir -p "$WORK/extract_app" "$WORK/extract_tweak" "$WORK/Payload"
+          
+          # Extrai o app e o tweak
+          dpkg-deb -x "$APP_DEB" "$WORK/extract_app"
+          dpkg-deb -x "$TWEAK_DEB" "$WORK/extract_tweak"
+          
+          APP=$(find "$WORK/extract_app" -name "*.app" -maxdepth 8 -type d | head -1)
+          APP_BIN="$APP/FFExternal"
+          DYLIB=$(find "$WORK/extract_tweak" -name "*.dylib" | head -1)
+          
+          echo "App: $APP"
+          echo "Dylib: $DYLIB"
+          
+          # Copia a dylib do tweak pra dentro do app
+          cp "$DYLIB" "$APP/FFOverlay.dylib"
+          
+          # Injeta o LC_LOAD_DYLIB no binário do app apontando pra @executable_path/FFOverlay.dylib
+          insert_dylib --inplace --strip-codesig --weak \
+            "@executable_path/FFOverlay.dylib" \
+            "$APP_BIN"
+          
+          # Assina o app (binário e dylib)
+          ldid -S"$PWD/Entitlements.plist" "$APP_BIN"
+          ldid -S"$PWD/Entitlements.plist" "$APP/FFOverlay.dylib"
+          
+          # Empacota no Payload (formato .tipa)
+          cp -R "$APP" "$WORK/Payload/"
+          cd "$WORK"
+          zip -r -y "$GITHUB_WORKSPACE/FFExternal_Tweak.tipa" Payload
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ff-artifacts
-          path: |
-            FFExternal.tipa
-            FFOverlay.deb
+          name: FFExternal_Tweak-tipa
+          path: FFExternal_Tweak.tipa
           if-no-files-found: error
