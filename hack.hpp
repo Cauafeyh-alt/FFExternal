@@ -1,4 +1,4 @@
-// hack.hpp — FFExternal V15.3.3
+// hack.hpp — FFExternal V15.3.5
 #pragma once
 
 #include <mach/mach.h>
@@ -10,7 +10,40 @@
 #include <string>
 #include <thread>
 
+// ---------------------------------------------------------------------------
+// mach_vm_* — declarados manualmente porque <mach/mach_vm.h> é bloqueado no
+// iOS SDK ("#error mach_vm.h unsupported"). As funções EXISTEM em libSystem,
+// só o header é que tem o guard.
+// ---------------------------------------------------------------------------
+
+typedef uint64_t mach_vm_address_t;
+typedef uint64_t mach_vm_size_t;
+
+extern "C" {
+kern_return_t mach_vm_read_overwrite(vm_map_read_t target_task,
+                                     mach_vm_address_t address,
+                                     mach_vm_size_t size,
+                                     mach_vm_address_t data,
+                                     mach_vm_size_t *outsize);
+
+kern_return_t mach_vm_write(vm_map_t target_task,
+                            mach_vm_address_t address,
+                            vm_offset_t data,
+                            mach_msg_type_number_t dataCnt);
+
+kern_return_t mach_vm_region(vm_map_read_t target_task,
+                             mach_vm_address_t *address,
+                             mach_vm_size_t *size,
+                             vm_region_flavor_t flavor,
+                             vm_region_info_t info,
+                             mach_msg_type_number_t *infoCnt,
+                             mach_port_t *object_name);
+}
+
+// ---------------------------------------------------------------------------
 // Memory
+// ---------------------------------------------------------------------------
+
 void   SetTaskPort(task_t t);
 task_t GetTaskPort();
 bool   ReadMemory(uint64_t addr, void* buf, size_t size);
@@ -39,7 +72,10 @@ uint64_t GetCachedGameFacade();
 uint64_t GetCachedUnityBase();
 void     SetLogFile(FILE* f);
 
+// ---------------------------------------------------------------------------
 // UI Config
+// ---------------------------------------------------------------------------
+
 struct Config {
     bool aimbot = false;
     bool esp_box = false;
@@ -52,7 +88,10 @@ struct Config {
 Config GetConfig();
 void UpdateConfig(const Config& cfg);
 
+// ---------------------------------------------------------------------------
 // ESP State
+// ---------------------------------------------------------------------------
+
 struct EspEntity {
     uint64_t address;
     float screen_x, screen_y;
@@ -66,7 +105,10 @@ struct EspEntity {
 extern std::mutex g_EspMutex;
 extern std::vector<EspEntity> g_EspEntities;
 
+// ---------------------------------------------------------------------------
 // Player State
+// ---------------------------------------------------------------------------
+
 struct PlayerData {
     uint64_t address;
     uint64_t transform;
@@ -79,7 +121,10 @@ struct PlayerData {
 extern std::mutex g_PlayerMutex;
 extern std::vector<PlayerData> g_PlayerList;
 
+// ---------------------------------------------------------------------------
 // Debug Info
+// ---------------------------------------------------------------------------
+
 struct DebugInfo {
     uint64_t matchGame;
     uint64_t playerList;
@@ -89,7 +134,10 @@ struct DebugInfo {
 };
 extern DebugInfo g_DebugInfo;
 
+// ---------------------------------------------------------------------------
 // Threads
+// ---------------------------------------------------------------------------
+
 void StartHackThreads();
 void StopHackThreads();
 void AimbotThread();
