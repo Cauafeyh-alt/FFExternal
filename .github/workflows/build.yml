@@ -6,7 +6,9 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    # GitHub aposentou o label macos-14 em 2026-11-02.
+    # macos-15 é arm64 nativo — o Theos cross-compila pro iPhone sem problema.
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
