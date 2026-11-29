@@ -70,7 +70,10 @@ bool     RevalidateMatchGame();
 uint64_t GetCachedMatchGame();
 uint64_t GetCachedGameFacade();
 uint64_t GetCachedUnityBase();
-void     SetLogFile(FILE* f);
+
+// Logging — exportado (ligação externa) para uso em hack.cpp e demais TUs.
+void SetLogFile(FILE* f);
+void Log(const char* fmt, ...);
 
 // ---------------------------------------------------------------------------
 // UI Config
