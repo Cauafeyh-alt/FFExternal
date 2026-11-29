@@ -16,6 +16,9 @@
 #include <memory>
 #include <algorithm>
 
+// Declaração C-global FORA do namespace pra casar com o Tweak.xm
+extern "C" void oll_screen_size(float& w, float& h);
+
 namespace oll {
 
 typedef uint64_t u64;
@@ -372,8 +375,7 @@ void GameReader::LoopThread() {
             local_.store(local);
             count_.store(n);
 
-            // bounds de tela vêm do UIScreen via Tweak.xm (fallback abaixo)
-            extern void oll_screen_size(float& w, float& h);
+            // bounds de tela vêm do UIScreen via Tweak.xm
             oll_screen_size(screenW, screenH);
             if (screenW < 1 || screenH < 1) { screenW = 390; screenH = 844; }
 
