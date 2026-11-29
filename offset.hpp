@@ -1,4 +1,3 @@
-// File: offset.hpp
 #pragma once
 #include <cstdint>
 
@@ -25,19 +24,6 @@ namespace Offsets {
     constexpr uintptr_t Transform_Position = 0x90;
     constexpr uintptr_t Transform_Rotation = 0xA0;
 
-    constexpr uintptr_t CameraControllerMgr_GameCamera = 0x20;
-    constexpr uintptr_t Entity_CachedTransform = 0x58;
-
     constexpr uintptr_t List_Data  = 0x10;
     constexpr uintptr_t List_Count = 0x18;
-}
-
-namespace RVAs {
-    constexpr uintptr_t Player_get_CurHP_RVA         = 0x56AA7C8;
-    constexpr uintptr_t Player_set_CurHP_RVA         = 0x565CE20;
-    constexpr uintptr_t Player_get_MaxHP_RVA         = 0x5613110;
-    constexpr uintptr_t Player_get_OriginalMaxHP_RVA = 0x561B600;
-
-    constexpr uintptr_t Camera_get_ViewMatrix_RVA       = 0x8CFE220;
-    constexpr uintptr_t Camera_get_ProjectionMatrix_RVA = 0x8CFE3C8;
 }
