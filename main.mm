@@ -1,307 +1,419 @@
-#import <UIKit/UIKit.h>
-#import <AVFoundation/AVFoundation.h>
-#import <QuartzCore/QuartzCore.h>
-#include <thread>
-#include <chrono>
-#include "hack.hpp"
-#include "probe.hpp"
+// main.mm — FFExternal V15.3.3 (UI + Overlay + Definições Globais)
+// Target: iOS 15.8.7 (arm64) — Theos application template
 
-extern "C" void set_log_path(const char* path);
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+
+#include "hack.hpp"
+
+#include <mutex>
+#include <vector>
+#include <atomic>
+#include <cstring>
+#include <chrono>
+
+// ---------------------------------------------------------------------------
+// Definições Globais (o que o linker tava caçando)
+// ---------------------------------------------------------------------------
+
+std::mutex g_EspMutex;
+std::vector<EspEntity> g_EspEntities;
+
+std::mutex g_PlayerMutex;
+std::vector<PlayerData> g_PlayerList;
+
+DebugInfo g_DebugInfo = {};
+
+static Config g_Config;
+static std::mutex g_ConfigMutex;
+
+Config GetConfig() {
+    std::lock_guard<std::mutex> lk(g_ConfigMutex);
+    return g_Config;
+}
+
+void UpdateConfig(const Config& cfg) {
+    std::lock_guard<std::mutex> lk(g_ConfigMutex);
+    g_Config = cfg;
+}
+
+// ---------------------------------------------------------------------------
+// Overlay — desenha ESP a 60fps via CADisplayLink
+// ---------------------------------------------------------------------------
 
 @interface OverlayView : UIView
+@property (nonatomic, strong) CADisplayLink *displayLink;
 @end
 
 @implementation OverlayView
+
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = [UIColor clearColor];
         self.userInteractionEnabled = NO;
         self.opaque = NO;
+
+        self.displayLink = [CADisplayLink displayLinkWithTarget:self
+                                                      selector:@selector(tick:)];
+        [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop]
+                               forMode:NSRunLoopCommonModes];
     }
     return self;
+}
+
+- (void)dealloc {
+    [self.displayLink invalidate];
+}
+
+- (void)tick:(CADisplayLink *)link {
+    [self setNeedsDisplay];
 }
 
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
 
-    float cx = rect.size.width / 2;
-    float cy = rect.size.height / 2;
-    
     Config cfg = GetConfig();
-
-    if (cfg.drawFOV) {
-        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.5);
-        CGContextSetLineWidth(ctx, 1.5);
-        CGContextAddArc(ctx, cx, cy, cfg.aimFOV, 0, 2 * M_PI, 0);
-        CGContextStrokePath(ctx);
+    if (!cfg.esp_box && !cfg.esp_line && !cfg.esp_health && !cfg.esp_name) {
+        // mesmo sem ESP ligado, desenha o debug header
     }
 
-    if (cfg.espEnabled) {
+    UIFont *font = [UIFont boldSystemFontOfSize:11];
+    NSDictionary *textAttrs = @{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: [UIColor colorWithRed:0.0 green:1.0 blue:0.6 alpha:1.0]
+    };
+
+    std::vector<EspEntity> snapshot;
+    {
         std::lock_guard<std::mutex> lk(g_EspMutex);
-        for (const auto& e : g_EspEntities) {
-            float x = e.headPos.x;
-            float y = e.headPos.y;
-            float w = 50.0f;
-            float h = e.footPos.y - y;
+        snapshot = g_EspEntities;
+    }
 
-            if (h > 0 && h < 1000) { 
-                if (cfg.espBox) {
-                    CGContextSetRGBStrokeColor(ctx, 1.0, 0.0, 0.0, 1.0);
-                    CGContextSetLineWidth(ctx, 2.0);
-                    CGContextStrokeRect(ctx, CGRectMake(x - (w/2), y, w, h));
-                }
+    for (const auto& e : snapshot) {
+        if (!e.is_visible) continue;
 
-                if (cfg.espHealth) {
-                    float hpWidth = 5.0f;
-                    float hpPercentage = e.health / 100.0f; 
-                    if (hpPercentage > 1.0f) hpPercentage = 1.0f;
-                    if (hpPercentage < 0.0f) hpPercentage = 0.0f;
-                    
-                    CGContextSetRGBFillColor(ctx, 0.0, 1.0, 0.0, 1.0);
-                    CGContextFillRect(ctx, CGRectMake(x - (w/2) - 10, y + (h * (1.0f - hpPercentage)), hpWidth, h * hpPercentage));
-                }
+        // Caixa (box)
+        if (cfg.esp_box) {
+            CGFloat x = e.head_x;
+            CGFloat y = e.head_y;
+            CGFloat w = e.screen_x - e.head_x;
+            CGFloat h = e.screen_y - e.head_y;
+            if (w < 2 || h < 2) continue;
+
+            UIColor *boxColor;
+            if (e.team == 0)       boxColor = [UIColor redColor];
+            else if (e.team == 1)  boxColor = [UIColor cyanColor];
+            else                   boxColor = [UIColor yellowColor];
+
+            CGContextSetStrokeColorWithColor(ctx, boxColor.CGColor);
+            CGContextSetLineWidth(ctx, 1.5);
+            CGContextStrokeRect(ctx, CGRectMake(x, y, w, h));
+
+            // HP bar à esquerda
+            if (cfg.esp_health && e.health >= 0.0f) {
+                CGFloat hpPct = MAX(0.0f, MIN(1.0f, e.health / 100.0f));
+                CGFloat barW = 3.0;
+                CGFloat barH = h * hpPct;
+                CGFloat barX = x - barW - 2;
+                CGFloat barY = y + (h - barH);
+
+                CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
+                CGContextFillRect(ctx, CGRectMake(barX, y, barW, h));
+
+                UIColor *hpColor = [UIColor colorWithRed:(1.0f - hpPct)
+                                                   green:hpPct
+                                                    blue:0.0
+                                                   alpha:1.0];
+                CGContextSetFillColorWithColor(ctx, hpColor.CGColor);
+                CGContextFillRect(ctx, CGRectMake(barX, barY, barW, barH));
+            }
+        }
+
+        // Skeleton line (simples: cabeça → base)
+        if (cfg.esp_line) {
+            CGContextSetStrokeColorWithColor(ctx,
+                [UIColor colorWithRed:1.0 green:0.0 blue:1.0 alpha:0.8].CGColor);
+            CGContextSetLineWidth(ctx, 1.0);
+            CGContextMoveToPoint(ctx, e.head_x, e.head_y);
+            CGContextAddLineToPoint(ctx, e.screen_x, e.screen_y);
+            CGContextStrokePath(ctx);
+        }
+
+        // Nome
+        if (cfg.esp_name && e.name[0]) {
+            NSString *nameStr = [NSString stringWithUTF8String:e.name];
+            if (nameStr) {
+                [nameStr drawAtPoint:CGPointMake(e.head_x, e.head_y - 14)
+                      withAttributes:textAttrs];
             }
         }
     }
+
+    // Debug header — status da sessão
+    {
+        NSString *status = [NSString stringWithFormat:
+            @"MG: 0x%llx | Players: %d | FPS: %.0f | %s",
+            g_DebugInfo.matchGame,
+            g_DebugInfo.playerCount,
+            g_DebugInfo.fps,
+            g_DebugInfo.status];
+
+        [status drawAtPoint:CGPointMake(10, 44)
+            withAttributes:@{
+                NSFontAttributeName: [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular],
+                NSForegroundColorAttributeName: [UIColor colorWithWhite:0.9 alpha:0.85]
+            }];
+    }
 }
+
 @end
 
+// ---------------------------------------------------------------------------
+// ViewController — painel de switches
+// ---------------------------------------------------------------------------
+
 @interface ViewController : UIViewController
-@property (nonatomic, strong) UILabel *debugLabel;
-@property (nonatomic, strong) UILabel *fovLabel;
+@property (nonatomic, strong) OverlayView *overlay;
+@property (nonatomic, strong) UILabel *statusLabel;
 @end
 
 @implementation ViewController
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithRed:0.05 green:0.05 blue:0.08 alpha:1.0];
-    
-    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
-    scroll.contentSize = CGSizeMake(self.view.bounds.size.width, 800);
+
+    self.view.backgroundColor = [UIColor colorWithWhite:0.05 alpha:1.0];
+
+    // Title
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 60, self.view.bounds.size.width, 30)];
+    title.text = @"FFExternal";
+    title.textAlignment = NSTextAlignmentCenter;
+    title.textColor = [UIColor colorWithRed:0.0 green:1.0 blue:0.6 alpha:1.0];
+    title.font = [UIFont boldSystemFontOfSize:24];
+    [self.view addSubview:title];
+
+    // Scroll para os switches
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 110,
+        self.view.bounds.size.width, self.view.bounds.size.height - 200)];
     [self.view addSubview:scroll];
 
-    float y = 50.0f;
-    float spacing = 45.0f;
+    CGFloat y = 10;
+    CGFloat rowH = 50;
+    CGFloat width = self.view.bounds.size.width;
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(20, y, 300, 40)];
-    title.text = @"FF EXTERNAL HUD";
-    title.textColor = [UIColor greenColor];
-    title.font = [UIFont boldSystemFontOfSize:24];
-    [scroll addSubview:title];
-    y += 50;
+    // Switches
+    UISwitch *aimbotSwitch = [self makeSwitchWithLabel:@"Aimbot" y:y width:width];
+    [aimbotSwitch addTarget:self action:@selector(onAimbotChanged:) forControlEvents:UIControlEventValueChanged];
+    [scroll addSubview:aimbotSwitch.superview];
+    y += rowH;
 
-    self.debugLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, 350, 40)];
-    self.debugLabel.text = @"Status: Iniciando...";
-    self.debugLabel.textColor = [UIColor yellowColor];
-    self.debugLabel.numberOfLines = 2;
-    self.debugLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
-    [scroll addSubview:self.debugLabel];
-    y += 50;
+    UISwitch *boxSwitch = [self makeSwitchWithLabel:@"ESP Box" y:y width:width];
+    [boxSwitch addTarget:self action:@selector(onBoxChanged:) forControlEvents:UIControlEventValueChanged];
+    [scroll addSubview:boxSwitch.superview];
+    y += rowH;
 
-    UILabel *aimTitle = [[UILabel alloc] initWithFrame:CGRectMake(20, y, 200, 30)];
-    aimTitle.text = @"--- Aimbot ---";
-    aimTitle.textColor = [UIColor cyanColor];
-    [scroll addSubview:aimTitle];
-    y += 35;
+    UISwitch *lineSwitch = [self makeSwitchWithLabel:@"ESP Line" y:y width:width];
+    [lineSwitch addTarget:self action:@selector(onLineChanged:) forControlEvents:UIControlEventValueChanged];
+    [scroll addSubview:lineSwitch.superview];
+    y += rowH;
 
-    Config cfg = GetConfig();
+    UISwitch *hpSwitch = [self makeSwitchWithLabel:@"ESP Health" y:y width:width];
+    [hpSwitch addTarget:self action:@selector(onHealthChanged:) forControlEvents:UIControlEventValueChanged];
+    [scroll addSubview:hpSwitch.superview];
+    y += rowH;
 
-    UISwitch *aimToggle = [[UISwitch alloc] initWithFrame:CGRectMake(20, y, 50, 30)];
-    aimToggle.on = cfg.aimbotEnabled;
-    [aimToggle addTarget:self action:@selector(toggleAimbot:) forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:aimToggle];
-    UILabel *l1 = [[UILabel alloc] initWithFrame:CGRectMake(80, y, 200, 30)];
-    l1.text = @"Ativar Aimbot"; l1.textColor = [UIColor whiteColor];
-    [scroll addSubview:l1];
-    y += spacing;
+    UISwitch *nameSwitch = [self makeSwitchWithLabel:@"ESP Name" y:y width:width];
+    [nameSwitch addTarget:self action:@selector(onNameChanged:) forControlEvents:UIControlEventValueChanged];
+    [scroll addSubview:nameSwitch.superview];
+    y += rowH;
 
-    UISwitch *headToggle = [[UISwitch alloc] initWithFrame:CGRectMake(40, y, 50, 30)];
-    headToggle.on = cfg.aimHead;
-    [headToggle addTarget:self action:@selector(toggleHead:) forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:headToggle];
-    UILabel *l2 = [[UILabel alloc] initWithFrame:CGRectMake(100, y, 200, 30)];
-    l2.text = @"Cabeca"; l2.textColor = [UIColor whiteColor];
-    [scroll addSubview:l2];
-    y += spacing;
+    // Sliders
+    [self addSliderToScroll:scroll
+                      label:@"Aimbot FOV"
+                          y:y width:width
+                        min:10.0f max:360.0f
+                   selector:@selector(onFovChanged:)
+                        tag:1001];
+    y += rowH;
 
-    UISwitch *neckToggle = [[UISwitch alloc] initWithFrame:CGRectMake(40, y, 50, 30)];
-    neckToggle.on = cfg.aimNeck;
-    [neckToggle addTarget:self action:@selector(toggleNeck:) forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:neckToggle];
-    UILabel *l3 = [[UILabel alloc] initWithFrame:CGRectMake(100, y, 200, 30)];
-    l3.text = @"Pescoco"; l3.textColor = [UIColor whiteColor];
-    [scroll addSubview:l3];
-    y += spacing;
+    [self addSliderToScroll:scroll
+                      label:@"Aimbot Smooth"
+                          y:y width:width
+                        min:1.0f max:10.0f
+                   selector:@selector(onSmoothChanged:)
+                        tag:1002];
+    y += rowH;
 
-    UISwitch *chestToggle = [[UISwitch alloc] initWithFrame:CGRectMake(40, y, 50, 30)];
-    chestToggle.on = cfg.aimChest;
-    [chestToggle addTarget:self action:@selector(toggleChest:) forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:chestToggle];
-    UILabel *l4 = [[UILabel alloc] initWithFrame:CGRectMake(100, y, 200, 30)];
-    l4.text = @"Peito"; l4.textColor = [UIColor whiteColor];
-    [scroll addSubview:l4];
-    y += spacing;
+    scroll.contentSize = CGSizeMake(width, y + 20);
 
-    self.fovLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, 300, 30)];
-    self.fovLabel.text = [NSString stringWithFormat:@"Aim FOV (0-360): %.0f", cfg.aimFOV];
-    self.fovLabel.textColor = [UIColor whiteColor];
-    [scroll addSubview:self.fovLabel];
-    y += 30;
+    // Status label no rodapé
+    self.statusLabel = [[UILabel alloc] initWithFrame:
+        CGRectMake(10, self.view.bounds.size.height - 70,
+                   self.view.bounds.size.width - 20, 60)];
+    self.statusLabel.text = @"Aguardando MatchGame...";
+    self.statusLabel.numberOfLines = 2;
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    self.statusLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
+    self.statusLabel.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
+    [self.view addSubview:self.statusLabel];
 
-    UISlider *fovSlider = [[UISlider alloc] initWithFrame:CGRectMake(20, y, 300, 30)];
-    fovSlider.minimumValue = 0; fovSlider.maximumValue = 360;
-    fovSlider.value = cfg.aimFOV;
-    [fovSlider addTarget:self action:@selector(fovChanged:) forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:fovSlider];
-    y += spacing;
+    // Inicia overlay em uma window separada (por cima do jogo)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self attachOverlayToKeyWindow];
+    });
 
-    UISwitch *fovCircleToggle = [[UISwitch alloc] initWithFrame:CGRectMake(20, y, 50, 30)];
-    fovCircleToggle.on = cfg.drawFOV;
-    [fovCircleToggle addTarget:self action:@selector(toggleFovCircle:) forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:fovCircleToggle];
-    UILabel *l6 = [[UILabel alloc] initWithFrame:CGRectMake(80, y, 200, 30)];
-    l6.text = @"Mostrar Circulo FOV"; l6.textColor = [UIColor whiteColor];
-    [scroll addSubview:l6];
-    y += spacing + 15;
+    // Atualiza status a cada 1s
+    [NSTimer scheduledTimerWithTimeInterval:1.0
+                                     target:self
+                                   selector:@selector(updateStatus)
+                                   userInfo:nil
+                                    repeats:YES];
 
-    UILabel *espTitle = [[UILabel alloc] initWithFrame:CGRectMake(20, y, 200, 30)];
-    espTitle.text = @"--- ESP ---";
-    espTitle.textColor = [UIColor cyanColor];
-    [scroll addSubview:espTitle];
-    y += 35;
+    // Inicia as threads do hack
+    StartHackThreads();
+}
 
-    UISwitch *espToggle = [[UISwitch alloc] initWithFrame:CGRectMake(20, y, 50, 30)];
-    espToggle.on = cfg.espEnabled;
-    [espToggle addTarget:self action:@selector(toggleESP:) forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:espToggle];
-    UILabel *l7 = [[UILabel alloc] initWithFrame:CGRectMake(80, y, 200, 30)];
-    l7.text = @"Ativar ESP"; l7.textColor = [UIColor whiteColor];
-    [scroll addSubview:l7];
-    y += spacing;
+- (UISwitch *)makeSwitchWithLabel:(NSString *)label y:(CGFloat)y width:(CGFloat)width {
+    UIView *row = [[UIView alloc] initWithFrame:CGRectMake(0, y, width, 44)];
 
-    UISwitch *espBoxToggle = [[UISwitch alloc] initWithFrame:CGRectMake(40, y, 50, 30)];
-    espBoxToggle.on = cfg.espBox;
-    [espBoxToggle addTarget:self action:@selector(toggleEspBox:) forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:espBoxToggle];
-    UILabel *l8 = [[UILabel alloc] initWithFrame:CGRectMake(100, y, 200, 30)];
-    l8.text = @"Caixa"; l8.textColor = [UIColor whiteColor];
-    [scroll addSubview:l8];
-    y += spacing;
+    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, width - 100, 44)];
+    lbl.text = label;
+    lbl.textColor = [UIColor whiteColor];
+    lbl.font = [UIFont systemFontOfSize:16];
+    [row addSubview:lbl];
 
-    UISwitch *espHealthToggle = [[UISwitch alloc] initWithFrame:CGRectMake(40, y, 50, 30)];
-    espHealthToggle.on = cfg.espHealth;
-    [espHealthToggle addTarget:self action:@selector(toggleEspHealth:) forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:espHealthToggle];
-    UILabel *l9 = [[UILabel alloc] initWithFrame:CGRectMake(100, y, 200, 30)];
-    l9.text = @"Vida"; l9.textColor = [UIColor whiteColor];
-    [scroll addSubview:l9];
+    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(width - 70, 6, 51, 31)];
+    sw.onTintColor = [UIColor colorWithRed:0.0 green:1.0 blue:0.6 alpha:1.0];
+    [row addSubview:sw];
 
-    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            std::string safeStr;
-            {
-                std::lock_guard<std::mutex> lk(g_PlayerMutex);
-                safeStr = g_DebugInfo;
+    return sw;
+}
+
+- (void)addSliderToScroll:(UIScrollView *)scroll
+                    label:(NSString *)label
+                        y:(CGFloat)y
+                      width:(CGFloat)width
+                      min:(float)minV
+                      max:(float)maxV
+                 selector:(SEL)sel
+                      tag:(NSInteger)tag {
+    UIView *row = [[UIView alloc] initWithFrame:CGRectMake(0, y, width, 60)];
+
+    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, width - 32, 24)];
+    lbl.text = label;
+    lbl.textColor = [UIColor whiteColor];
+    lbl.font = [UIFont systemFontOfSize:14];
+    [row addSubview:lbl];
+
+    UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(16, 28, width - 32, 28)];
+    slider.minimumValue = minV;
+    slider.maximumValue = maxV;
+    slider.value = (minV + maxV) / 2.0f;
+    slider.tag = tag;
+    slider.minimumTrackTintColor = [UIColor colorWithRed:0.0 green:1.0 blue:0.6 alpha:1.0];
+    [slider addTarget:self action:sel forControlEvents:UIControlEventValueChanged];
+    [row addSubview:slider];
+
+    [scroll addSubview:row];
+}
+
+- (void)attachOverlayToKeyWindow {
+    UIWindow *keyWindow = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                for (UIWindow *w in ws.windows) {
+                    if (w.isKeyWindow) { keyWindow = w; break; }
+                }
             }
-            self.debugLabel.text = [NSString stringWithUTF8String:safeStr.c_str()];
-        });
-    }];
+            if (keyWindow) break;
+        }
+    }
+    if (!keyWindow) {
+        keyWindow = [UIApplication sharedApplication].keyWindow;
+    }
+    if (!keyWindow) return;
+
+    self.overlay = [[OverlayView alloc] initWithFrame:keyWindow.bounds];
+    [keyWindow addSubview:self.overlay];
 }
 
-- (void)toggleAimbot:(UISwitch*)s { UpdateConfig([s](Config& c){ c.aimbotEnabled = s.isOn; }); }
-- (void)toggleHead:(UISwitch*)s { UpdateConfig([s](Config& c){ c.aimHead = s.isOn; }); }
-- (void)toggleNeck:(UISwitch*)s { UpdateConfig([s](Config& c){ c.aimNeck = s.isOn; }); }
-- (void)toggleChest:(UISwitch*)s { UpdateConfig([s](Config& c){ c.aimChest = s.isOn; }); }
-- (void)toggleESP:(UISwitch*)s { UpdateConfig([s](Config& c){ c.espEnabled = s.isOn; }); }
-- (void)toggleEspBox:(UISwitch*)s { UpdateConfig([s](Config& c){ c.espBox = s.isOn; }); }
-- (void)toggleEspHealth:(UISwitch*)s { UpdateConfig([s](Config& c){ c.espHealth = s.isOn; }); }
-- (void)toggleFovCircle:(UISwitch*)s { UpdateConfig([s](Config& c){ c.drawFOV = s.isOn; }); }
+- (void)updateStatus {
+    uint64_t mg = GetCachedMatchGame();
+    int count = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_PlayerMutex);
+        count = (int)g_PlayerList.size();
+    }
 
-- (void)fovChanged:(UISlider*)s {
-    UpdateConfig([s](Config& c){ c.aimFOV = s.value; });
-    self.fovLabel.text = [NSString stringWithFormat:@"Aim FOV (0-360): %.0f", s.value];
+    if (mg) {
+        self.statusLabel.text = [NSString stringWithFormat:
+            @"MatchGame: 0x%llx\nPlayers: %d", mg, count];
+        self.statusLabel.textColor = [UIColor colorWithRed:0.0 green:1.0 blue:0.6 alpha:1.0];
+    } else {
+        self.statusLabel.text = @"Aguardando MatchGame...\n(entre numa partida)";
+        self.statusLabel.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+- (void)onAimbotChanged:(UISwitch *)sw {
+    Config c = GetConfig(); c.aimbot = sw.isOn; UpdateConfig(c);
+}
+- (void)onBoxChanged:(UISwitch *)sw {
+    Config c = GetConfig(); c.esp_box = sw.isOn; UpdateConfig(c);
+}
+- (void)onLineChanged:(UISwitch *)sw {
+    Config c = GetConfig(); c.esp_line = sw.isOn; UpdateConfig(c);
+}
+- (void)onHealthChanged:(UISwitch *)sw {
+    Config c = GetConfig(); c.esp_health = sw.isOn; UpdateConfig(c);
+}
+- (void)onNameChanged:(UISwitch *)sw {
+    Config c = GetConfig(); c.esp_name = sw.isOn; UpdateConfig(c);
+}
+- (void)onFovChanged:(UISlider *)sl {
+    Config c = GetConfig(); c.aimbot_fov = sl.value; UpdateConfig(c);
+}
+- (void)onSmoothChanged:(UISlider *)sl {
+    Config c = GetConfig(); c.aimbot_smooth = sl.value; UpdateConfig(c);
+}
+
 @end
 
-@interface AppDelegate : UIResponder <UIApplicationDelegate> {
-    std::thread _hackThread;
-    std::thread _aimbotThread;
-    std::thread _espThread;
-}
-@property (strong, nonatomic) UIWindow *window;
-@property (strong, nonatomic) UIWindow *overlayWindow;
-@property (strong, nonatomic) CADisplayLink *displayLink;
+// ---------------------------------------------------------------------------
+// AppDelegate
+// ---------------------------------------------------------------------------
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@property (nonatomic, strong) UIWindow *window;
 @end
 
 @implementation AppDelegate
-- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    
-    CGSize screenSize = [UIScreen mainScreen].bounds.size;
-    g_ScreenWidth = (int)MAX(screenSize.width, screenSize.height);
-    g_ScreenHeight = (int)MIN(screenSize.width, screenSize.height);
 
-    self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+- (BOOL)application:(UIApplication *)app
+        didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     self.window.rootViewController = [[ViewController alloc] init];
     [self.window makeKeyAndVisible];
-    
-    self.overlayWindow = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
-    self.overlayWindow.windowLevel = UIWindowLevelAlert + 1;
-    self.overlayWindow.backgroundColor = [UIColor clearColor];
-    self.overlayWindow.rootViewController = [[UIViewController alloc] init];
-    self.overlayWindow.rootViewController.view.backgroundColor = [UIColor clearColor];
-    
-    OverlayView *overlay = [[OverlayView alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
-    [self.overlayWindow.rootViewController.view addSubview:overlay];
-    self.overlayWindow.hidden = NO;
-    self.overlayWindow.userInteractionEnabled = NO;
-
-    self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(updateOverlay:)];
-    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-
-    AVAudioSession *session = [AVAudioSession sharedInstance];
-    [session setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
-    [session setActive:YES error:nil];
-
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *documentsDirectory = [paths objectAtIndex:0];
-    
-    NSString *logPath = [NSString stringWithFormat:@"%@/ff_log.txt", documentsDirectory];
-    set_log_path([logPath UTF8String]);
-    probe::Start();
-
-    _hackThread = std::thread(HackLoop);
-    _aimbotThread = std::thread(AimbotThread);
-    _espThread = std::thread(EspThread);
-
     return YES;
 }
 
-- (void)applicationWillTerminate:(UIApplication *)application {
-    g_Running.store(false, std::memory_order_release);
-    probe::Stop();
-    
-    // Correção da captura: O Clang do Linux não aceita [this] no ObjC++.
-    // Pegamos os ponteiros diretos pras variáveis membro.
-    std::thread* h = &_hackThread;
-    std::thread* a = &_aimbotThread;
-    std::thread* e = &_espThread;
-    
-    std::thread([h, a, e]() {
-        if (h->joinable()) h->join();
-        if (a->joinable()) a->join();
-        if (e->joinable()) e->join();
-        Log("[+] Threads encerradas pelo coordenador.");
-    }).detach();
-}
-
-- (void)updateOverlay:(CADisplayLink *)displayLink {
-    [self.overlayWindow.rootViewController.view setNeedsDisplay];
-}
 @end
 
-int main(int argc, char * argv[]) {
+// ---------------------------------------------------------------------------
+// main()
+// ---------------------------------------------------------------------------
+
+int main(int argc, char *argv[]) {
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
