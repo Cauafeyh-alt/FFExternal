@@ -1,7 +1,4 @@
-// main.mm — FFExternal V15.3.4
-// Target: iOS 15.8.7 (arm64) — Theos application template
-// Fix: UIApplication.keyWindow removido (deprecated iOS 13, -Werror no UIKit)
-
+// File: main.mm
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -14,10 +11,6 @@
 #include <cstring>
 #include <chrono>
 
-// ---------------------------------------------------------------------------
-// Definições Globais
-// ---------------------------------------------------------------------------
-
 std::mutex g_EspMutex;
 std::vector<EspEntity> g_EspEntities;
 
@@ -25,23 +18,6 @@ std::mutex g_PlayerMutex;
 std::vector<PlayerData> g_PlayerList;
 
 DebugInfo g_DebugInfo = {};
-
-static Config g_Config;
-static std::mutex g_ConfigMutex;
-
-Config GetConfig() {
-    std::lock_guard<std::mutex> lk(g_ConfigMutex);
-    return g_Config;
-}
-
-void UpdateConfig(const Config& cfg) {
-    std::lock_guard<std::mutex> lk(g_ConfigMutex);
-    g_Config = cfg;
-}
-
-// ---------------------------------------------------------------------------
-// Overlay — desenha ESP a 60fps via CADisplayLink
-// ---------------------------------------------------------------------------
 
 @interface OverlayView : UIView
 @property (nonatomic, strong) CADisplayLink *displayLink;
@@ -164,10 +140,6 @@ void UpdateConfig(const Config& cfg) {
 
 @end
 
-// ---------------------------------------------------------------------------
-// ViewController
-// ---------------------------------------------------------------------------
-
 @interface ViewController : UIViewController
 @property (nonatomic, strong) OverlayView *overlay;
 @property (nonatomic, strong) UILabel *statusLabel;
@@ -220,20 +192,10 @@ void UpdateConfig(const Config& cfg) {
     [scroll addSubview:nameSwitch.superview];
     y += rowH;
 
-    [self addSliderToScroll:scroll
-                      label:@"Aimbot FOV"
-                          y:y width:width
-                        min:10.0f max:360.0f
-                   selector:@selector(onFovChanged:)
-                        tag:1001];
+    [self addSliderToScroll:scroll label:@"Aimbot FOV" y:y width:width min:10.0f max:360.0f selector:@selector(onFovChanged:) tag:1001];
     y += rowH;
 
-    [self addSliderToScroll:scroll
-                      label:@"Aimbot Smooth"
-                          y:y width:width
-                        min:1.0f max:10.0f
-                   selector:@selector(onSmoothChanged:)
-                        tag:1002];
+    [self addSliderToScroll:scroll label:@"Aimbot Smooth" y:y width:width min:1.0f max:10.0f selector:@selector(onSmoothChanged:) tag:1002];
     y += rowH;
 
     scroll.contentSize = CGSizeMake(width, y + 20);
@@ -248,6 +210,9 @@ void UpdateConfig(const Config& cfg) {
     self.statusLabel.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
     [self.view addSubview:self.statusLabel];
 
+    g_ScreenW.store((float)self.view.bounds.size.width);
+    g_ScreenH.store((float)self.view.bounds.size.height);
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [self attachOverlayToKeyWindow];
@@ -260,6 +225,15 @@ void UpdateConfig(const Config& cfg) {
                                     repeats:YES];
 
     StartHackThreads();
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    g_ScreenW.store((float)self.view.bounds.size.width);
+    g_ScreenH.store((float)self.view.bounds.size.height);
+    if (self.overlay) {
+        self.overlay.frame = self.view.bounds;
+    }
 }
 
 - (UISwitch *)makeSwitchWithLabel:(NSString *)label y:(CGFloat)y width:(CGFloat)width {
@@ -306,8 +280,6 @@ void UpdateConfig(const Config& cfg) {
     [scroll addSubview:row];
 }
 
-// CORRIGIDO: sem UIApplication.keyWindow (deprecated iOS 13).
-// Só percorre UIWindowScene. Se não achar nenhuma key window, não faz nada.
 - (void)attachOverlayToKeyWindow {
     UIWindow *keyWindow = nil;
 
@@ -345,37 +317,15 @@ void UpdateConfig(const Config& cfg) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Actions
-// ---------------------------------------------------------------------------
-
-- (void)onAimbotChanged:(UISwitch *)sw {
-    Config c = GetConfig(); c.aimbot = sw.isOn; UpdateConfig(c);
-}
-- (void)onBoxChanged:(UISwitch *)sw {
-    Config c = GetConfig(); c.esp_box = sw.isOn; UpdateConfig(c);
-}
-- (void)onLineChanged:(UISwitch *)sw {
-    Config c = GetConfig(); c.esp_line = sw.isOn; UpdateConfig(c);
-}
-- (void)onHealthChanged:(UISwitch *)sw {
-    Config c = GetConfig(); c.esp_health = sw.isOn; UpdateConfig(c);
-}
-- (void)onNameChanged:(UISwitch *)sw {
-    Config c = GetConfig(); c.esp_name = sw.isOn; UpdateConfig(c);
-}
-- (void)onFovChanged:(UISlider *)sl {
-    Config c = GetConfig(); c.aimbot_fov = sl.value; UpdateConfig(c);
-}
-- (void)onSmoothChanged:(UISlider *)sl {
-    Config c = GetConfig(); c.aimbot_smooth = sl.value; UpdateConfig(c);
-}
+- (void)onAimbotChanged:(UISwitch *)sw { Config c = GetConfig(); c.aimbot = sw.isOn; UpdateConfig(c); }
+- (void)onBoxChanged:(UISwitch *)sw   { Config c = GetConfig(); c.esp_box = sw.isOn; UpdateConfig(c); }
+- (void)onLineChanged:(UISwitch *)sw  { Config c = GetConfig(); c.esp_line = sw.isOn; UpdateConfig(c); }
+- (void)onHealthChanged:(UISwitch *)sw{ Config c = GetConfig(); c.esp_health = sw.isOn; UpdateConfig(c); }
+- (void)onNameChanged:(UISwitch *)sw  { Config c = GetConfig(); c.esp_name = sw.isOn; UpdateConfig(c); }
+- (void)onFovChanged:(UISlider *)sl   { Config c = GetConfig(); c.aimbot_fov = sl.value; UpdateConfig(c); }
+- (void)onSmoothChanged:(UISlider *)sl{ Config c = GetConfig(); c.aimbot_smooth = sl.value; UpdateConfig(c); }
 
 @end
-
-// ---------------------------------------------------------------------------
-// AppDelegate
-// ---------------------------------------------------------------------------
 
 @interface AppDelegate : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow *window;
@@ -391,11 +341,15 @@ void UpdateConfig(const Config& cfg) {
     return YES;
 }
 
-@end
+- (void)applicationDidEnterBackground:(UIApplication *)app {
+    StopHackThreads();
+}
 
-// ---------------------------------------------------------------------------
-// main()
-// ---------------------------------------------------------------------------
+- (void)applicationWillEnterForeground:(UIApplication *)app {
+    StartHackThreads();
+}
+
+@end
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
