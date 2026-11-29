@@ -1,15 +1,14 @@
-// hack.cpp — FFExternal V15.3.3
+// hack.cpp — FFExternal V15.3.5
 #include "hack.hpp"
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
 #include <thread>
 #include <chrono>
 #include <unistd.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <sys/sysctl.h>
-#import <Foundation/Foundation.h>
 
 static pid_t FindFreeFirePID() {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
@@ -37,14 +36,22 @@ static task_t GetTaskPortForPID(pid_t pid) {
     return task;
 }
 
+// Path do log: $HOME/Documents/ff_log.txt (getenv funciona no sandbox iOS)
+static std::string GetLogPath() {
+    const char *home = getenv("HOME");
+    if (!home) home = "/var/mobile";
+    std::string p = home;
+    p += "/Documents/ff_log.txt";
+    return p;
+}
+
 void HackLoop() {
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *documentsDirectory = [paths objectAtIndex:0];
-    NSString *logPath = [documentsDirectory strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"ff_log.txt"];
-    FILE *logFile = fopen([logPath UTF8String], "a");
+    std::string logPath = GetLogPath();
+    FILE *logFile = fopen(logPath.c_str(), "a");
     SetLogFile(logFile);
 
-    Log("[*] HackLoop iniciado. Procurando FreeFire...\n");
+    Log("[*] HackLoop iniciado. Log em: %s\n", logPath.c_str());
+    Log("[*] Procurando FreeFire...\n");
 
     while (true) {
         if (GetTaskPort() == MACH_PORT_NULL) {
@@ -54,7 +61,7 @@ void HackLoop() {
                 task_t task = GetTaskPortForPID(pid);
                 if (task != MACH_PORT_NULL) {
                     SetTaskPort(task);
-                    Log("[+] task_for_pid: task=0x%x\n", task);
+                    Log("[+] task_for_pid: task=0x%x\n", (unsigned)task);
                     InvalidateReadableRangesCache();
                 } else {
                     Log("[-] task_for_pid falhou (MACH_PORT_NULL). TrollStore instalou?\n");
