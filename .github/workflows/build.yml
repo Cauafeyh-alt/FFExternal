@@ -103,9 +103,9 @@ jobs:
           echo "BIN=$BIN" >> $GITHUB_ENV
           echo "Binário: $BIN"
 
-          # Garante que o Entitlements.plist existe antes do ldid
-          if [ ! -f Entitlements.plist ]; then
-            echo "AVISO: Entitlements.plist faltando no repo — gerando fallback"
+          # Garante que o Entitlements.plist existe e é um plist válido
+          if [ ! -f Entitlements.plist ] || ! plutil -lint Entitlements.plist > /dev/null 2>&1; then
+            echo "AVISO: Entitlements.plist faltando ou inválido — gerando fallback"
             printf '%s\n' \
               '<?xml version="1.0" encoding="UTF-8"?>' \
               '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -123,8 +123,13 @@ jobs:
               '</plist>' > Entitlements.plist
           fi
 
-          ldid -SEntitlements.plist "$BIN"
-          echo "--- entitlements ---"
+          echo "--- debug Entitlements.plist ---"
+          cat Entitlements.plist
+          plutil -lint Entitlements.plist
+
+          # Assina com caminho absoluto para evitar erro de diretório
+          ldid -S"$PWD/Entitlements.plist" "$BIN"
+          echo "--- entitlements no binário ---"
           ldid -e "$BIN" | head -40
 
           mkdir -p "$WORK/Payload"
