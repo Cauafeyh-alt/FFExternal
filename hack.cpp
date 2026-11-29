@@ -1,155 +1,81 @@
+// hack.cpp — FFExternal V15.3.3
 #include "hack.hpp"
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <thread>
 #include <chrono>
+#include <unistd.h>
+#include <cstdio>
+#include <cstring>
 #include <string>
+#include <sys/sysctl.h>
+#import <Foundation/Foundation.h>
 
-static bool s_teamDumpLogged = false;
+static pid_t FindFreeFirePID() {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) < 0) return -1;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(size);
+    if (!procs) return -1;
+    if (sysctl(mib, 4, procs, &size, NULL, 0) < 0) { free(procs); return -1; }
+    size_t count = size / sizeof(struct kinfo_proc);
+    pid_t pid = -1;
+    for (size_t i = 0; i < count; i++) {
+        if (strstr(procs[i].kp_proc.p_comm, "FreeFire") != NULL) {
+            pid = procs[i].kp_proc.p_pid;
+            break;
+        }
+    }
+    free(procs);
+    return pid;
+}
+
+static task_t GetTaskPortForPID(pid_t pid) {
+    task_t task = MACH_PORT_NULL;
+    kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
+    if (kr != KERN_SUCCESS) return MACH_PORT_NULL;
+    return task;
+}
 
 void HackLoop() {
-    Log("=== HackLoop Iniciado ===");
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *documentsDirectory = [paths objectAtIndex:0];
+    NSString *logPath = [documentsDirectory strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"ff_log.txt"];
+    FILE *logFile = fopen([logPath UTF8String], "a");
+    SetLogFile(logFile);
 
-    while (g_Running.load(std::memory_order_acquire)) {
-        // 1. Task Port
-        mach_port_t tp = GetTaskPort();
-        if (tp == MACH_PORT_NULL) {
-            { std::lock_guard<std::mutex> lk(g_PlayerMutex); g_DebugInfo = "Status: TaskPort NULL"; }
-            tp = get_task_port("FreeFire");
-            if (tp == MACH_PORT_NULL) {
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                continue;
-            }
-            SetTaskPort(tp);
-        }
+    Log("[*] HackLoop iniciado. Procurando FreeFire...\n");
 
-        // 2. Unity Base
-        uintptr_t ub = GetUnityBase();
-        if (ub == 0) {
-            { std::lock_guard<std::mutex> lk(g_PlayerMutex); g_DebugInfo = "Status: Procurando UnityBase..."; }
-            ub = FindUnityBase();
-            if (ub == 0) {
-                { std::lock_guard<std::mutex> lk(g_PlayerMutex); g_DebugInfo = "Status: UnityBase nao achado"; }
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                continue;
-            }
-            SetUnityBase(ub);
-        }
-
-        // 3. MatchGame: revalida por leituras remotas diretas (sem vm_region_64 walk).
-        // Mantemos 500 ms para detectar troca de objeto sem custo de snapshot completo.
-        uintptr_t matchGame = GetStaticMatchGame();
-        static auto lastMatchGameValidation = std::chrono::steady_clock::time_point{};
-        const auto now = std::chrono::steady_clock::now();
-        if (matchGame != 0 &&
-            (lastMatchGameValidation.time_since_epoch().count() == 0 ||
-             now - lastMatchGameValidation >= std::chrono::milliseconds(500))) {
-            lastMatchGameValidation = now;
-            if (!IsMatchGameObjectValid(matchGame)) {
-                Log("[CACHE] MatchGame de sessao invalido; buscando novamente");
-                SetStaticMatchGame(0);
-                matchGame = 0;
-            }
-        }
-
-        if (matchGame == 0) {
-            { std::lock_guard<std::mutex> lk(g_PlayerMutex); g_DebugInfo = "Status: Procurando MatchGame (Scan)..."; }
-            matchGame = FindStaticMatchGame();
-            if (matchGame == 0) {
-                { std::lock_guard<std::mutex> lk(g_PlayerMutex); g_DebugInfo = "Status: MatchGame nao achado"; }
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                continue;
-            }
-            SetStaticMatchGame(matchGame);
-            lastMatchGameValidation = now;
-        }
-
-        // 4. Camera (usa CameraControllerManager, offset 0xD8)
-        uintptr_t camMgr_field = 0;
-        uintptr_t camMgr = 0;
-        if (SafeAdd(matchGame, Offsets::MatchGame_CameraControllerManager, camMgr_field) &&
-            ReadMemory<uintptr_t>(camMgr_field, camMgr) && camMgr) {
-
-            uintptr_t cam_field = 0;
-            uintptr_t cam = 0;
-            if (SafeAdd(camMgr, Offsets::CameraControllerMgr_GameCamera, cam_field) &&
-                ReadMemory<uintptr_t>(cam_field, cam) && cam) {
-                SetGameCamera(cam);
-            }
-        }
-
-        // 5. Players
-        std::vector<uintptr_t> tempPlayers;
-        uintptr_t tempLocal = 0;
-
-        uintptr_t matchObj_field = 0;
-        uintptr_t matchObj = 0;
-
-        if (SafeAdd(matchGame, Offsets::MatchGame_M_Match, matchObj_field) &&
-            ReadMemory<uintptr_t>(matchObj_field, matchObj) && matchObj) {
-
-            uintptr_t playerList_field = 0;
-            uintptr_t playerList = 0;
-            if (SafeAdd(matchObj, Offsets::JM_PlayerList, playerList_field) &&
-                ReadMemory<uintptr_t>(playerList_field, playerList) && playerList) {
-
-                uintptr_t array_field = 0, count_field = 0;
-                uintptr_t playerArray = 0;
-                int playerCount = 0;
-
-                if (SafeAdd(playerList, 0x10, array_field) &&
-                    ReadMemory<uintptr_t>(array_field, playerArray) &&
-                    SafeAdd(playerList, 0x18, count_field) &&
-                    ReadMemory<int>(count_field, playerCount) &&
-                    playerArray && playerCount > 0 && playerCount < 100) {
-
-                    for (int i = 0; i < playerCount; i++) {
-                        uintptr_t offset = 0, entry = 0, player = 0;
-                        if (!SafeMul((uintptr_t)i, 0x8, offset)) continue;
-                        if (!SafeAdd(playerArray, 0x20, entry)) continue;
-                        if (!SafeAdd(entry, offset, entry)) continue;
-                        if (!ReadMemory<uintptr_t>(entry, player) || !player) continue;
-
-                        uintptr_t pKlass = 0;
-                        if (ReadMemory<uintptr_t>(player, pKlass) &&
-                            pKlass > 0x100000000ULL && pKlass < 0x7FFFFFFFFFFFULL) {
-                            tempPlayers.push_back(player);
-
-                            uintptr_t camTrans_field = 0, camTrans = 0;
-                            if (SafeAdd(player, Offsets::Player_MainCameraTransform, camTrans_field) &&
-                                ReadMemory<uintptr_t>(camTrans_field, camTrans) && camTrans != 0) {
-                                tempLocal = player;
-                            }
-                        }
-                    }
+    while (true) {
+        if (GetTaskPort() == MACH_PORT_NULL) {
+            pid_t pid = FindFreeFirePID();
+            if (pid != -1) {
+                Log("[+] FreeFire encontrado PID: %d\n", pid);
+                task_t task = GetTaskPortForPID(pid);
+                if (task != MACH_PORT_NULL) {
+                    SetTaskPort(task);
+                    Log("[+] task_for_pid: task=0x%x\n", task);
+                    InvalidateReadableRangesCache();
+                } else {
+                    Log("[-] task_for_pid falhou (MACH_PORT_NULL). TrollStore instalou?\n");
                 }
             }
         }
 
-        if (!s_teamDumpLogged && tempLocal != 0) {
-            uintptr_t teamField = 0;
-            if (SafeAdd(tempLocal, Offsets::Player_TeamModeID, teamField)) {
-                uint32_t team32 = 0;
-                ReadMemory<uint32_t>(teamField, team32);
-                char buf[256];
-                snprintf(buf, sizeof(buf), "[DUMP] TeamModeID @0x%llx: 32=0x%x",
-                         (unsigned long long)teamField, (unsigned)team32);
-                Log(buf);
-            }
-            s_teamDumpLogged = true;
+        if (GetTaskPort() != MACH_PORT_NULL) {
+            if (!RevalidateMatchGame()) FindStaticMatchGame();
+            g_DebugInfo.matchGame = GetCachedMatchGame();
         }
 
-        {
-            std::lock_guard<std::mutex> lk(g_PlayerMutex);
-            g_Players = std::move(tempPlayers);
-            SetLocalPlayer(tempLocal);
-
-            if (!g_Players.empty()) {
-                g_DebugInfo = "Players: " + std::to_string(g_Players.size()) +
-                              " | Local: " + std::to_string(GetLocalPlayer() != 0);
-            } else {
-                g_DebugInfo = "Players: 0";
-            }
-        }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
 }
+
+void StartHackThreads() {
+    std::thread(HackLoop).detach();
+    std::thread(AimbotThread).detach();
+    std::thread(EspThread).detach();
+    std::thread(ProbeThread).detach();
+}
+
+void StopHackThreads() {}
