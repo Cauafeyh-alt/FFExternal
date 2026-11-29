@@ -12,157 +12,96 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verificar estrutura do repo
+        run: |
+          set -e
+          for f in Makefile Tweak.xm GameReader.cpp GameReader.hpp offset.hpp mach_vm_shim.h; do
+            [ -f "tweak/$f" ] || { echo "ERRO: tweak/$f ausente"; exit 1; }
+          done
+          echo "estrutura OK"
+
       - name: Setup Theos + ldid + dpkg
         run: |
           set -e
           git clone --recursive https://github.com/theos/theos.git $HOME/theos
           echo "THEOS=$HOME/theos" >> $GITHUB_ENV
           brew install ldid libplist dpkg || true
-          echo "--- versões ---"
-          which ldid || true
-          which dpkg-deb || true
-          ldid -h 2>&1 | head -2 || true
 
-      - name: Sanitize plists
+      - name: Sanitize plists (app)
         run: |
           set -e
-          if [ -f Info.plist ]; then
-            sed -i '' '/^# File:/d' Info.plist
-          fi
-          if [ -f Entitlements.plist ]; then
-            sed -i '' '/^# File:/d' Entitlements.plist
-          fi
-          [ -f Info.plist ] && plutil -lint Info.plist || true
+          [ -f Info.plist ]         && sed -i '' '/^# File:/d' Info.plist
+          [ -f Entitlements.plist ] && sed -i '' '/^# File:/d' Entitlements.plist
+          [ -f Info.plist ]         && plutil -lint Info.plist         || true
           [ -f Entitlements.plist ] && plutil -lint Entitlements.plist || true
+
+      - name: Sanitize plists (tweak)
+        run: |
+          set -e
+          [ -f tweak/FFOverlay.plist ]     && sed -i '' '/^# File:/d' tweak/FFOverlay.plist
+          [ -f tweak/Entitlements.plist ]  && sed -i '' '/^# File:/d' tweak/Entitlements.plist
+          [ -f tweak/FFOverlay.plist ]     && plutil -lint tweak/FFOverlay.plist     || true
+          [ -f tweak/Entitlements.plist ]  && plutil -lint tweak/Entitlements.plist  || true
 
       - name: Build app .deb
         run: |
           set -e
           make clean package FINALPACKAGE=1
           DEB=$(find packages -maxdepth 1 -name "*.deb" | head -1)
-          if [ -z "$DEB" ]; then
-            echo "ERRO: nenhum .deb gerado em packages/"
-            ls -la packages/ 2>/dev/null || true
-            exit 1
-          fi
+          [ -n "$DEB" ] || { echo "ERRO: nenhum .deb em packages/"; exit 1; }
           echo "APP_DEB=$DEB" >> $GITHUB_ENV
-          echo "App deb: $DEB"
 
       - name: Package .tipa (app)
         run: |
           set -e
           WORK=/tmp/app_tipa
-          rm -rf "$WORK"
-          mkdir -p "$WORK/extract"
+          rm -rf "$WORK"; mkdir -p "$WORK/extract"
           dpkg-deb -x "$APP_DEB" "$WORK/extract"
-
           APP=$(find "$WORK/extract" -name "*.app" -maxdepth 8 -type d | head -1)
-          if [ -z "$APP" ]; then
-            echo "ERRO: nenhum .app dentro do .deb"
-            exit 1
-          fi
-          echo ".app encontrado: $APP"
+          [ -n "$APP" ] || { echo "ERRO: sem .app"; exit 1; }
 
           if [ -f Info.plist ]; then
             sed '/^# File:/d' Info.plist > "$APP/Info.plist"
           fi
           if [ ! -f "$APP/Info.plist" ] || ! plutil -lint "$APP/Info.plist" >/dev/null 2>&1; then
-            echo "AVISO: Info.plist ausente/inválido — gerando fallback"
             printf '%s\n' \
               '<?xml version="1.0" encoding="UTF-8"?>' \
               '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-              '<plist version="1.0">' \
-              '<dict>' \
-              '    <key>CFBundleExecutable</key><string>FFExternal</string>' \
-              '    <key>CFBundleIdentifier</key><string>com.ollie.ffexternal</string>' \
-              '    <key>CFBundleName</key><string>FFExternal</string>' \
-              '    <key>CFBundlePackageType</key><string>APPL</string>' \
-              '    <key>CFBundleShortVersionString</key><string>1.0.0</string>' \
-              '    <key>CFBundleVersion</key><string>1</string>' \
-              '    <key>MinimumOSVersion</key><string>14.0</string>' \
-              '    <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>' \
-              '    <key>UIBackgroundModes</key><array><string>audio</string></array>' \
-              '</dict>' \
-              '</plist>' > "$APP/Info.plist"
+              '<plist version="1.0"><dict>' \
+              '<key>CFBundleExecutable</key><string>FFExternal</string>' \
+              '<key>CFBundleIdentifier</key><string>com.ollie.ffexternal</string>' \
+              '<key>CFBundleName</key><string>FFExternal</string>' \
+              '<key>CFBundlePackageType</key><string>APPL</string>' \
+              '<key>CFBundleShortVersionString</key><string>1.0.0</string>' \
+              '<key>CFBundleVersion</key><string>1</string>' \
+              '<key>MinimumOSVersion</key><string>14.0</string>' \
+              '<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>' \
+              '<key>UIBackgroundModes</key><array><string>audio</string></array>' \
+              '</dict></plist>' > "$APP/Info.plist"
           fi
           plutil -lint "$APP/Info.plist"
 
           BIN="$APP/FFExternal"
-          if [ ! -f "$BIN" ]; then
-            BIN=$(find "$APP" -maxdepth 1 -type f -perm +111 | head -1)
-          fi
-          if [ -z "$BIN" ]; then
-            echo "ERRO: binário principal não encontrado"
-            exit 1
-          fi
-          echo "Binário: $BIN"
+          [ -f "$BIN" ] || BIN=$(find "$APP" -maxdepth 1 -type f -perm +111 | head -1)
+          [ -n "$BIN" ] || { echo "ERRO: sem binário"; exit 1; }
 
-          if [ ! -f Entitlements.plist ] || ! plutil -lint Entitlements.plist >/dev/null 2>&1; then
-            echo "AVISO: Entitlements.plist ausente/inválido — gerando fallback"
-            printf '%s\n' \
-              '<?xml version="1.0" encoding="UTF-8"?>' \
-              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-              '<plist version="1.0">' \
-              '<dict>' \
-              '    <key>get-task-allow</key><true/>' \
-              '    <key>task_for_pid-allow</key><true/>' \
-              '    <key>platform-application</key><true/>' \
-              '    <key>com.apple.private.security.no-sandbox</key><true/>' \
-              '    <key>com.apple.private.security.no-container</key><true/>' \
-              '    <key>com.apple.private.skip-library-validation</key><true/>' \
-              '    <key>proc_info-allow</key><true/>' \
-              '    <key>run-unsigned-code</key><true/>' \
-              '</dict>' \
-              '</plist>' > Entitlements.plist
+          if [ -f Entitlements.plist ] && plutil -lint Entitlements.plist >/dev/null 2>&1; then
+            ldid -S"$PWD/Entitlements.plist" "$BIN" || true
           fi
-
-          ldid -S"$PWD/Entitlements.plist" "$BIN" || true
 
           mkdir -p "$WORK/Payload"
           cp -R "$APP" "$WORK/Payload/"
-
           cd "$WORK"
           zip -r -y "$GITHUB_WORKSPACE/FFExternal.tipa" Payload
-
-      - name: Repack .tipa (verificação)
-        run: |
-          set -e
-          echo "--- conteúdo do .tipa ---"
-          unzip -l "$GITHUB_WORKSPACE/FFExternal.tipa"
 
       - name: Build tweak .deb
         run: |
           set -e
-          cd tweak
-          if [ ! -f Entitlements.plist ] || ! plutil -lint Entitlements.plist >/dev/null 2>&1; then
-            echo "AVISO: tweak/Entitlements.plist inválido — gerando fallback"
-            printf '%s\n' \
-              '<?xml version="1.0" encoding="UTF-8"?>' \
-              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-              '<plist version="1.0">' \
-              '<dict>' \
-              '    <key>get-task-allow</key><true/>' \
-              '    <key>task_for_pid-allow</key><true/>' \
-              '    <key>platform-application</key><true/>' \
-              '    <key>com.apple.private.security.no-sandbox</key><true/>' \
-              '    <key>com.apple.private.security.no-container</key><true/>' \
-              '    <key>com.apple.private.skip-library-validation</key><true/>' \
-              '    <key>proc_info-allow</key><true/>' \
-              '    <key>run-unsigned-code</key><true/>' \
-              '</dict>' \
-              '</plist>' > Entitlements.plist
-          fi
-          plutil -lint Entitlements.plist
-
-          make clean package FINALPACKAGE=1 THEOS=$THEOS
-          TDEB=$(find packages -maxdepth 1 -name "*.deb" | head -1)
-          if [ -z "$TDEB" ]; then
-            echo "ERRO: tweak .deb não gerado"
-            ls -la packages/ 2>/dev/null || true
-            exit 1
-          fi
+          [ -f tweak/Entitlements.plist ] && plutil -lint tweak/Entitlements.plist
+          make -C tweak clean package FINALPACKAGE=1 THEOS=$THEOS
+          TDEB=$(find tweak/packages -maxdepth 1 -name "*.deb" | head -1)
+          [ -n "$TDEB" ] || { echo "ERRO: tweak .deb não gerado"; exit 1; }
           cp "$TDEB" "$GITHUB_WORKSPACE/FFOverlay.deb"
-          echo "Tweak deb -> FFOverlay.deb"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

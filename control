@@ -1,9 +1,10 @@
-Package: com.ollie.ffoverlay
-Name: FFOverlay
+# File: control
+Package: com.ollie.ffexternal
+Name: FFExternal
 Version: 1.0.0
 Architecture: iphoneos-arm64
-Description: FreeFire external overlay HUD (SpringBoard)
+Description: external hud
 Maintainer: ollie
 Author: ollie
-Section: Tweaks
-Depends: firmware (>= 14.0), mobilesubstrate
+Section: Applications
+Depends: firmware (>= 14.0)

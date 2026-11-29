@@ -1,5 +1,6 @@
 #include "GameReader.hpp"
 #include "offset.hpp"
+#include "mach_vm_shim.h"
 
 #include <mach/mach.h>
 #include <mach/vm_region.h>
