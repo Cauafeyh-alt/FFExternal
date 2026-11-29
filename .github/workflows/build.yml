@@ -39,8 +39,6 @@ jobs:
           fi
           echo "DEB=$DEB" >> $GITHUB_ENV
           echo "Deb encontrado: $DEB"
-          echo "--- conteúdo do .deb ---"
-          dpkg-deb -c "$DEB"
 
       - name: Convert .deb -> .tipa
         run: |
@@ -53,59 +51,54 @@ jobs:
           APP=$(find "$WORK/extract" -name "*.app" -maxdepth 8 -type d | head -1)
           if [ -z "$APP" ]; then
             echo "ERRO: nenhum .app dentro do .deb"
-            find "$WORK/extract" -maxdepth 6
             exit 1
           fi
-          APP_NAME=$(basename "$APP")
-          echo "APP_NAME=$APP_NAME" >> $GITHUB_ENV
           echo ".app encontrado: $APP"
-          echo "--- conteúdo do .app ---"
-          ls -la "$APP"
 
-          if [ ! -f "$APP/Info.plist" ]; then
-            echo "AVISO: Info.plist faltando no .app — gerando fallback"
-            if [ -f Info.plist ]; then
-              cp Info.plist "$APP/Info.plist"
-            else
-              printf '%s\n' \
-                '<?xml version="1.0" encoding="UTF-8"?>' \
-                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-                '<plist version="1.0">' \
-                '<dict>' \
-                '    <key>CFBundleExecutable</key><string>FFExternal</string>' \
-                '    <key>CFBundleIdentifier</key><string>com.ollie.ffexternal</string>' \
-                '    <key>CFBundleName</key><string>FFExternal</string>' \
-                '    <key>CFBundlePackageType</key><string>APPL</string>' \
-                '    <key>CFBundleShortVersionString</key><string>1.0.0</string>' \
-                '    <key>CFBundleVersion</key><string>1</string>' \
-                '    <key>MinimumOSVersion</key><string>14.0</string>' \
-                '    <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>' \
-                '    <key>UIBackgroundModes</key><array><string>audio</string></array>' \
-                '</dict>' \
-                '</plist>' > "$APP/Info.plist"
-            fi
+          # --- SANITIZAÇÃO E VALIDAÇÃO DO INFO.PLIST ---
+          # Remove a linha "# File: Info.plist" se ela tiver vazado pro repo
+          if [ -f Info.plist ]; then
+            sed '/^# File:/d' Info.plist > "$APP/Info.plist"
           fi
 
-          if [ ! -f "$APP/Info.plist" ]; then
-            echo "ERRO: Info.plist não pôde ser colocado no .app"
-            exit 1
+          # Se não existir, ou se o plist resultante for inválido, gera o fallback na força
+          if [ ! -f "$APP/Info.plist" ] || ! plutil -lint "$APP/Info.plist" > /dev/null 2>&1; then
+            echo "AVISO: Info.plist ausente ou inválido — gerando fallback limpo"
+            printf '%s\n' \
+              '<?xml version="1.0" encoding="UTF-8"?>' \
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+              '<plist version="1.0">' \
+              '<dict>' \
+              '    <key>CFBundleExecutable</key><string>FFExternal</string>' \
+              '    <key>CFBundleIdentifier</key><string>com.ollie.ffexternal</string>' \
+              '    <key>CFBundleName</key><string>FFExternal</string>' \
+              '    <key>CFBundlePackageType</key><string>APPL</string>' \
+              '    <key>CFBundleShortVersionString</key><string>1.0.0</string>' \
+              '    <key>CFBundleVersion</key><string>1</string>' \
+              '    <key>MinimumOSVersion</key><string>14.0</string>' \
+              '    <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>' \
+              '    <key>UIBackgroundModes</key><array><string>audio</string></array>' \
+              '</dict>' \
+              '</plist>' > "$APP/Info.plist"
           fi
 
+          echo "--- Info.plist validado ---"
+          plutil -lint "$APP/Info.plist"
+
+          # --- BINÁRIO ---
           BIN="$APP/FFExternal"
           if [ ! -f "$BIN" ]; then
             BIN=$(find "$APP" -maxdepth 1 -type f -perm +111 | head -1)
           fi
-          if [ -z "$BIN" ] || [ ! -f "$BIN" ]; then
-            echo "ERRO: binário principal não encontrado em $APP"
-            ls -la "$APP"
+          if [ -z "$BIN" ]; then
+            echo "ERRO: binário principal não encontrado"
             exit 1
           fi
-          echo "BIN=$BIN" >> $GITHUB_ENV
           echo "Binário: $BIN"
 
-          # Garante que o Entitlements.plist existe e é um plist válido
+          # --- ENTITLEMENTS ---
           if [ ! -f Entitlements.plist ] || ! plutil -lint Entitlements.plist > /dev/null 2>&1; then
-            echo "AVISO: Entitlements.plist faltando ou inválido — gerando fallback"
+            echo "AVISO: Entitlements.plist ausente ou inválido — gerando fallback limpo"
             printf '%s\n' \
               '<?xml version="1.0" encoding="UTF-8"?>' \
               '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -123,14 +116,7 @@ jobs:
               '</plist>' > Entitlements.plist
           fi
 
-          echo "--- debug Entitlements.plist ---"
-          cat Entitlements.plist
-          plutil -lint Entitlements.plist
-
-          # Assina com caminho absoluto para evitar erro de diretório
           ldid -S"$PWD/Entitlements.plist" "$BIN"
-          echo "--- entitlements no binário ---"
-          ldid -e "$BIN" | head -40
 
           mkdir -p "$WORK/Payload"
           cp -R "$APP" "$WORK/Payload/"
@@ -141,8 +127,6 @@ jobs:
           WORK=/tmp/tipa_build
           cd "$WORK"
           zip -r -y "$GITHUB_WORKSPACE/FFExternal.tipa" Payload
-          echo "TIPAs gerados:"
-          ls -la "$GITHUB_WORKSPACE"/*.tipa
           echo "--- conteúdo do .tipa ---"
           unzip -l "$GITHUB_WORKSPACE/FFExternal.tipa"
 
