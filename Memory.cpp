@@ -1,4 +1,4 @@
-// Memory.cpp — FFExternal V15.3.5
+// File: Memory.cpp
 #include "hack.hpp"
 #include <mach/mach.h>
 #include <mach/task_info.h>
@@ -27,7 +27,6 @@ static std::mutex g_logMutex;
 
 void SetLogFile(FILE* f) { std::lock_guard<std::mutex> lk(g_logMutex); g_logFile = f; }
 
-// Ligação externa — declarada em hack.hpp, usada por hack.cpp e demais TUs.
 void Log(const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(g_logMutex);
     FILE* f = g_logFile ? g_logFile : stderr;
