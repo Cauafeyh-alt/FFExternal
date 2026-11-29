@@ -1,4 +1,5 @@
 name: Build FFExternal
+
 on:
   push:
     branches: [ main, master ]
@@ -13,44 +14,86 @@ jobs:
 
       - name: Setup Theos + ldid
         run: |
+          set -e
           git clone --recursive https://github.com/theos/theos.git $HOME/theos
           echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          brew install ldid || (brew install libplist && git clone https://github.com/ProcursusTeam/ldid.git /tmp/ldid && cd /tmp/ldid && make -j4 && sudo cp ldid /usr/local/bin/ldid)
-          ldid -h 2>&1 | head -3 || (echo "ldid não instalado" && exit 1)
+          brew install ldid || (
+            brew install libplist
+            git clone https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+            cd /tmp/ldid
+            make -j4
+            sudo cp ldid /usr/local/bin/ldid
+          )
+          # health-check sem quebrar o step (ldid -h sai 1 por padrão)
+          ldid -h 2>&1 | head -3 || true
+          which dpkg-deb || brew install dpkg
 
-      - name: Build .tipa
+      - name: Build .deb
         run: |
+          set -e
           make clean package FINALPACKAGE=1
-          TIPA=$(find .theos -name "*.tipa" | head -1)
-          if [ -z "$TIPA" ]; then
-            echo "ERRO: nenhum .tipa gerado"
-            find .theos -name "*.deb" -o -name "*.ipa" -o -name "*.tipa" || true
+          DEB=$(find packages -maxdepth 1 -name "*.deb" | head -1)
+          if [ -z "$DEB" ]; then
+            echo "ERRO: nenhum .deb gerado em packages/"
+            ls -la packages/ 2>/dev/null || true
             exit 1
           fi
-          echo "TIPA=$TIPA" >> $GITHUB_ENV
-          echo "TIPAs encontrados:" && find .theos -name "*.tipa"
+          echo "DEB=$DEB" >> $GITHUB_ENV
+          echo "Deb encontrado: $DEB"
 
-      - name: Sign with entitlements
+      - name: Convert .deb -> .tipa
         run: |
-          mkdir -p /tmp/x
-          unzip -o "$TIPA" -d /tmp/x
-          APP=$(find /tmp/x -name "*.app" -maxdepth 5 | head -1)
-          if [ -z "$APP" ]; then echo "ERRO: .app não encontrado"; exit 1; fi
-          BIN=$(find "$APP" -maxdepth 1 -type f -perm +111 | head -1)
-          if [ -z "$BIN" ]; then echo "ERRO: binário não encontrado"; exit 1; fi
-          echo "BIN=$BIN"
+          set -e
+          WORK=/tmp/tipa_build
+          rm -rf "$WORK"
+          mkdir -p "$WORK/extract"
+          dpkg-deb -x "$DEB" "$WORK/extract"
+
+          # localiza o .app dentro do .deb extraído
+          APP=$(find "$WORK/extract" -name "*.app" -maxdepth 6 -type d | head -1)
+          if [ -z "$APP" ]; then
+            echo "ERRO: nenhum .app dentro do .deb"
+            find "$WORK/extract" -maxdepth 4 -type d
+            exit 1
+          fi
+          APP_NAME=$(basename "$APP")
+          echo "APP_NAME=$APP_NAME" >> $GITHUB_ENV
+          echo ".app encontrado: $APP"
+
+          # localiza o binário principal
+          BIN="$APP/FFExternal"
+          if [ ! -f "$BIN" ]; then
+            BIN=$(find "$APP" -maxdepth 1 -type f -perm +111 | head -1)
+          fi
+          if [ -z "$BIN" ] || [ ! -f "$BIN" ]; then
+            echo "ERRO: binário principal não encontrado em $APP"
+            ls -la "$APP"
+            exit 1
+          fi
+          echo "BIN=$BIN" >> $GITHUB_ENV
+          echo "Binário: $BIN"
+
+          # assina com entitlements (necessário pra task_for_pid no TrollStore)
           ldid -SEntitlements.plist "$BIN"
-          echo "--- ldid -e ---"
+          echo "--- entitlements aplicadas ---"
           ldid -e "$BIN" | head -40
+
+          # monta o Payload/ do .tipa
+          mkdir -p "$WORK/Payload"
+          cp -R "$APP" "$WORK/Payload/"
 
       - name: Repack .tipa
         run: |
-          cd /tmp/x
-          zip -r /tmp/FFExternal-signed.tipa .
-          cp /tmp/FFExternal-signed.tipa $GITHUB_WORKSPACE/
+          set -e
+          WORK=/tmp/tipa_build
+          cd "$WORK"
+          zip -r -y "$GITHUB_WORKSPACE/FFExternal.tipa" Payload
+          echo "TIPAs gerados:"
+          ls -la "$GITHUB_WORKSPACE"/*.tipa
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: FFExternal-tipa
-          path: FFExternal-signed.tipa
+          path: FFExternal.tipa
+          if-no-files-found: error
