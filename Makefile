@@ -1,19 +1,20 @@
-# File: Makefile
 TARGET = iphone:clang:latest:14.0
-ARCHS = arm64
+ARCHS = arm64 arm64e
+INSTALL_TARGET_PROCESSES = SpringBoard
 
 include $(THEOS)/makefiles/common.mk
 
-APPLICATION_NAME = FFExternal
+TWEAK_NAME = FFOverlay
+FFOverlay_FILES = Tweak.xm GameReader.cpp
+FFOverlay_FRAMEWORKS = UIKit Foundation QuartzCore
+FFOverlay_CFLAGS     = -fno-common -O2 -fvisibility=hidden
+FFOverlay_CCFLAGS    = -std=c++17 -fno-exceptions -fno-rtti -O2 -fvisibility=hidden
+FFOverlay_OBJCFLAGS  = -fobjc-arc -O2 -fvisibility=hidden
+FFOverlay_OBJCCFLAGS = -std=c++17 -fobjc-arc -fno-exceptions -fno-rtti -O2 -fvisibility=hidden
+FFOverlay_LDFLAGS    = -Wl,-dead_strip
+FFOverlay_ENTITLEMENTS = Entitlements.plist
 
-FFExternal_FILES = main.mm hack.cpp aimbot.cpp esp.cpp Memory.cpp probe.cpp
-FFExternal_FRAMEWORKS = UIKit Foundation QuartzCore
-FFExternal_PRIVATE_FRAMEWORKS =
+include $(THEOS_MAKE_PATH)/tweak.mk
 
-FFExternal_CFLAGS     = -fno-common -O2 -fvisibility=hidden
-FFExternal_CCFLAGS    = -std=c++17 -fno-exceptions -fno-rtti -O2 -fvisibility=hidden
-FFExternal_OBJCFLAGS  = -fobjc-arc -O2 -fvisibility=hidden
-FFExternal_OBJCCFLAGS = -std=c++17 -fobjc-arc -fno-exceptions -fno-rtti -O2 -fvisibility=hidden
-FFExternal_LDFLAGS    = -Wl,-dead_strip
-
-include $(THEOS_MAKE_PATH)/application.mk
+after-install::
+	install.exec "killall -9 SpringBoard"
