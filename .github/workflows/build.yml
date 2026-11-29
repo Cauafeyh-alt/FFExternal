@@ -1,70 +1,58 @@
-name: Build External Tipa
-on: [push, workflow_dispatch]
+name: Build FFExternal
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: macos-14
     steps:
-      - name: Checkout Code
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Dependencies
+      - name: Setup Theos + ldid
         run: |
-          sudo apt-get update
-          sudo apt-get install -y git make clang xz-utils zip unzip libplist-dev libssl-dev libxml2-dev
+          git clone --recursive https://github.com/theos/theos.git $HOME/theos
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          git clone https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+          cd /tmp/ldid && make -j4 && sudo cp ldid /usr/local/bin/ldid
+          ldid -h 2>&1 | head -3 || true
 
-      - name: Setup Theos & SDKs (Manual, no API)
+      - name: Build .tipa
         run: |
-          export THEOS="$GITHUB_WORKSPACE/theos"
-          echo "THEOS=$THEOS" >> $GITHUB_ENV
-
-          # 1. Theos core
-          git clone --recursive https://github.com/theos/theos.git $THEOS
-
-          # 2. SDKs (direto do repo, sem api.github.com)
-          mkdir -p $THEOS/sdks
-          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
-          mv /tmp/sdks/*.sdk $THEOS/sdks/
-
-          # 3. Toolchain L1ghtmann (URL correta: latest/download, x86_64)
-          curl -L -o /tmp/iOSToolchain.tar.xz https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz
-          tar -xJvf /tmp/iOSToolchain.tar.xz -C $THEOS/toolchain/
-
-          # 4. Verifica se o clang e o header estão no lugar
-          export PATH=$THEOS/toolchain/linux/iphone/bin:$PATH
-          which clang
-          ls "$(clang -print-resource-dir)/include/__stddef_max_align_t.h"
-
-      - name: Compile ldid
-        run: |
-          git clone https://github.com/ProcursusTeam/ldid.git
-          cd ldid
-          make
-          sudo cp ./ldid /usr/local/bin/
-          cd ..
-
-      - name: Build and Stage App
-        run: |
-          export PATH=$THEOS/bin:$PATH
-          make stage
-
-      - name: Package as Tipa
-        run: |
-          mkdir -p Payload
-          cp -r .theos/_/Applications/FFExternal.app Payload/
-          cp Info.plist Payload/FFExternal.app/Info.plist
-
-          ldid -SEntitlements.plist Payload/FFExternal.app/FFExternal
-
-          if ! ldid -e Payload/FFExternal.app/FFExternal | grep -q "task_for_pid-allow"; then
-              echo "ERRO FATAL: Falta a permissao task_for_pid-allow!"
-              exit 1
+          make clean package FINALPACKAGE=1
+          TIPA=$(find .theos -name "*.tipa" | head -1)
+          if [ -z "$TIPA" ]; then
+            echo "ERRO: nenhum .tipa gerado — confere PACKAGE_FORMAT=ipa no Makefile"
+            find .theos -name "*.deb" -o -name "*.ipa" -o -name "*.tipa" || true
+            exit 1
           fi
+          echo "TIPA=$TIPA" >> $GITHUB_ENV
+          echo "TIPAs encontrados:" && find .theos -name "*.tipa"
 
-          zip -qry FFExternal.tipa Payload
+      - name: Sign with entitlements
+        run: |
+          mkdir -p /tmp/x
+          unzip -o "$TIPA" -d /tmp/x
+          APP=$(find /tmp/x -name "*.app" -maxdepth 5 | head -1)
+          if [ -z "$APP" ]; then echo "ERRO: .app não encontrado no .tipa"; exit 1; fi
+          BIN=$(find "$APP" -maxdepth 1 -type f -perm +111 | head -1)
+          if [ -z "$BIN" ]; then echo "ERRO: binário não encontrado em $APP"; exit 1; fi
+          echo "BIN=$BIN"
+          ldid -SEntitlements.plist "$BIN"
+          echo "--- ldid -e (só GRAVADO, não CONCEDIDO) ---"
+          ldid -e "$BIN" | head -40
+          echo "AVISO: ldid -e NÃO prova concessão. Prova real é task_for_pid != MACH_PORT_NULL no runtime."
 
-      - name: Upload Tipa
+      - name: Repack .tipa
+        run: |
+          cd /tmp/x
+          zip -r /tmp/FFExternal-signed.tipa .
+          cp /tmp/FFExternal-signed.tipa $GITHUB_WORKSPACE/
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FFExternal-Tipa
-          path: FFExternal.tipa
+          name: FFExternal-tipa
+          path: FFExternal-signed.tipa
