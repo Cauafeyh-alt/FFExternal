@@ -6,8 +6,6 @@ on:
 
 jobs:
   build:
-    # GitHub aposentou o label macos-14 em 2026-11-02.
-    # macos-15 é arm64 nativo — o Theos cross-compila pro iPhone sem problema.
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -17,16 +15,15 @@ jobs:
         run: |
           git clone --recursive https://github.com/theos/theos.git $HOME/theos
           echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          git clone https://github.com/ProcursusTeam/ldid.git /tmp/ldid
-          cd /tmp/ldid && make -j4 && sudo cp ldid /usr/local/bin/ldid
-          ldid -h 2>&1 | head -3 || true
+          brew install ldid || (brew install libplist && git clone https://github.com/ProcursusTeam/ldid.git /tmp/ldid && cd /tmp/ldid && make -j4 && sudo cp ldid /usr/local/bin/ldid)
+          ldid -h 2>&1 | head -3 || (echo "ldid não instalado" && exit 1)
 
       - name: Build .tipa
         run: |
           make clean package FINALPACKAGE=1
           TIPA=$(find .theos -name "*.tipa" | head -1)
           if [ -z "$TIPA" ]; then
-            echo "ERRO: nenhum .tipa gerado — confere PACKAGE_FORMAT=ipa no Makefile"
+            echo "ERRO: nenhum .tipa gerado"
             find .theos -name "*.deb" -o -name "*.ipa" -o -name "*.tipa" || true
             exit 1
           fi
@@ -38,14 +35,13 @@ jobs:
           mkdir -p /tmp/x
           unzip -o "$TIPA" -d /tmp/x
           APP=$(find /tmp/x -name "*.app" -maxdepth 5 | head -1)
-          if [ -z "$APP" ]; then echo "ERRO: .app não encontrado no .tipa"; exit 1; fi
+          if [ -z "$APP" ]; then echo "ERRO: .app não encontrado"; exit 1; fi
           BIN=$(find "$APP" -maxdepth 1 -type f -perm +111 | head -1)
-          if [ -z "$BIN" ]; then echo "ERRO: binário não encontrado em $APP"; exit 1; fi
+          if [ -z "$BIN" ]; then echo "ERRO: binário não encontrado"; exit 1; fi
           echo "BIN=$BIN"
           ldid -SEntitlements.plist "$BIN"
-          echo "--- ldid -e (só GRAVADO, não CONCEDIDO) ---"
+          echo "--- ldid -e ---"
           ldid -e "$BIN" | head -40
-          echo "AVISO: ldid -e NÃO prova concessão. Prova real é task_for_pid != MACH_PORT_NULL no runtime."
 
       - name: Repack .tipa
         run: |
