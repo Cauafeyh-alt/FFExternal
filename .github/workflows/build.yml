@@ -1,3 +1,4 @@
+# File: build.yml
 name: Build FFExternal
 
 on:
@@ -24,7 +25,6 @@ jobs:
             make -j4
             sudo cp ldid /usr/local/bin/ldid
           )
-          # health-check sem quebrar o step (ldid -h sai 1 por padrão)
           ldid -h 2>&1 | head -3 || true
           which dpkg-deb || brew install dpkg
 
@@ -40,6 +40,8 @@ jobs:
           fi
           echo "DEB=$DEB" >> $GITHUB_ENV
           echo "Deb encontrado: $DEB"
+          echo "--- conteúdo do .deb ---"
+          dpkg-deb -c "$DEB"
 
       - name: Convert .deb -> .tipa
         run: |
@@ -49,18 +51,48 @@ jobs:
           mkdir -p "$WORK/extract"
           dpkg-deb -x "$DEB" "$WORK/extract"
 
-          # localiza o .app dentro do .deb extraído
-          APP=$(find "$WORK/extract" -name "*.app" -maxdepth 6 -type d | head -1)
+          APP=$(find "$WORK/extract" -name "*.app" -maxdepth 8 -type d | head -1)
           if [ -z "$APP" ]; then
             echo "ERRO: nenhum .app dentro do .deb"
-            find "$WORK/extract" -maxdepth 4 -type d
+            find "$WORK/extract" -maxdepth 6
             exit 1
           fi
           APP_NAME=$(basename "$APP")
           echo "APP_NAME=$APP_NAME" >> $GITHUB_ENV
           echo ".app encontrado: $APP"
+          echo "--- conteúdo do .app ---"
+          ls -la "$APP"
 
-          # localiza o binário principal
+          if [ ! -f "$APP/Info.plist" ]; then
+            echo "AVISO: Info.plist faltando no .app — gerando fallback"
+            if [ -f Info.plist ]; then
+              cp Info.plist "$APP/Info.plist"
+            else
+              cat > "$APP/Info.plist" <<'PLIST_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>FFExternal</string>
+    <key>CFBundleIdentifier</key><string>com.ollie.ffexternal</string>
+    <key>CFBundleName</key><string>FFExternal</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>MinimumOSVersion</key><string>14.0</string>
+    <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+    <key>UIBackgroundModes</key><array><string>audio</string></array>
+</dict>
+</plist>
+PLIST_EOF
+            fi
+          fi
+
+          if [ ! -f "$APP/Info.plist" ]; then
+            echo "ERRO: Info.plist não pôde ser colocado no .app"
+            exit 1
+          fi
+
           BIN="$APP/FFExternal"
           if [ ! -f "$BIN" ]; then
             BIN=$(find "$APP" -maxdepth 1 -type f -perm +111 | head -1)
@@ -73,12 +105,10 @@ jobs:
           echo "BIN=$BIN" >> $GITHUB_ENV
           echo "Binário: $BIN"
 
-          # assina com entitlements (necessário pra task_for_pid no TrollStore)
           ldid -SEntitlements.plist "$BIN"
-          echo "--- entitlements aplicadas ---"
+          echo "--- entitlements ---"
           ldid -e "$BIN" | head -40
 
-          # monta o Payload/ do .tipa
           mkdir -p "$WORK/Payload"
           cp -R "$APP" "$WORK/Payload/"
 
@@ -90,6 +120,8 @@ jobs:
           zip -r -y "$GITHUB_WORKSPACE/FFExternal.tipa" Payload
           echo "TIPAs gerados:"
           ls -la "$GITHUB_WORKSPACE"/*.tipa
+          echo "--- conteúdo do .tipa ---"
+          unzip -l "$GITHUB_WORKSPACE/FFExternal.tipa"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
