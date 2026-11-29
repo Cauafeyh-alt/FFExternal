@@ -1,4 +1,3 @@
-// File: main.mm
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -18,6 +17,22 @@ std::mutex g_PlayerMutex;
 std::vector<PlayerData> g_PlayerList;
 
 DebugInfo g_DebugInfo = {};
+
+// ---------------------------------------------------------------------------
+// Config publish para o suite compartilhado com o tweak
+// ---------------------------------------------------------------------------
+static void FFPublishConfig(const Config& c) {
+    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:@"com.ollie.ffexternal.config"];
+    if (!d) return;
+    [d setBool:c.aimbot         forKey:@"aimbot"];
+    [d setBool:c.esp_box        forKey:@"esp_box"];
+    [d setBool:c.esp_line       forKey:@"esp_line"];
+    [d setBool:c.esp_health     forKey:@"esp_health"];
+    [d setBool:c.esp_name       forKey:@"esp_name"];
+    [d setFloat:c.aimbot_fov    forKey:@"aimbot_fov"];
+    [d setFloat:c.aimbot_smooth forKey:@"aimbot_smooth"];
+    [d synchronize];
+}
 
 @interface OverlayView : UIView
 @property (nonatomic, strong) CADisplayLink *displayLink;
@@ -213,6 +228,12 @@ DebugInfo g_DebugInfo = {};
     g_ScreenW.store((float)self.view.bounds.size.width);
     g_ScreenH.store((float)self.view.bounds.size.height);
 
+    // Empurra o estado inicial pro suite compartilhado com o tweak
+    {
+        Config c0 = GetConfig();
+        FFPublishConfig(c0);
+    }
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [self attachOverlayToKeyWindow];
@@ -317,13 +338,27 @@ DebugInfo g_DebugInfo = {};
     }
 }
 
-- (void)onAimbotChanged:(UISwitch *)sw { Config c = GetConfig(); c.aimbot = sw.isOn; UpdateConfig(c); }
-- (void)onBoxChanged:(UISwitch *)sw   { Config c = GetConfig(); c.esp_box = sw.isOn; UpdateConfig(c); }
-- (void)onLineChanged:(UISwitch *)sw  { Config c = GetConfig(); c.esp_line = sw.isOn; UpdateConfig(c); }
-- (void)onHealthChanged:(UISwitch *)sw{ Config c = GetConfig(); c.esp_health = sw.isOn; UpdateConfig(c); }
-- (void)onNameChanged:(UISwitch *)sw  { Config c = GetConfig(); c.esp_name = sw.isOn; UpdateConfig(c); }
-- (void)onFovChanged:(UISlider *)sl   { Config c = GetConfig(); c.aimbot_fov = sl.value; UpdateConfig(c); }
-- (void)onSmoothChanged:(UISlider *)sl{ Config c = GetConfig(); c.aimbot_smooth = sl.value; UpdateConfig(c); }
+- (void)onAimbotChanged:(UISwitch *)sw {
+    Config c = GetConfig(); c.aimbot = sw.isOn; UpdateConfig(c); FFPublishConfig(c);
+}
+- (void)onBoxChanged:(UISwitch *)sw {
+    Config c = GetConfig(); c.esp_box = sw.isOn; UpdateConfig(c); FFPublishConfig(c);
+}
+- (void)onLineChanged:(UISwitch *)sw {
+    Config c = GetConfig(); c.esp_line = sw.isOn; UpdateConfig(c); FFPublishConfig(c);
+}
+- (void)onHealthChanged:(UISwitch *)sw {
+    Config c = GetConfig(); c.esp_health = sw.isOn; UpdateConfig(c); FFPublishConfig(c);
+}
+- (void)onNameChanged:(UISwitch *)sw {
+    Config c = GetConfig(); c.esp_name = sw.isOn; UpdateConfig(c); FFPublishConfig(c);
+}
+- (void)onFovChanged:(UISlider *)sl {
+    Config c = GetConfig(); c.aimbot_fov = sl.value; UpdateConfig(c); FFPublishConfig(c);
+}
+- (void)onSmoothChanged:(UISlider *)sl {
+    Config c = GetConfig(); c.aimbot_smooth = sl.value; UpdateConfig(c); FFPublishConfig(c);
+}
 
 @end
 
