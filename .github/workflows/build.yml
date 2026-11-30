@@ -1,99 +1,99 @@
-name: build-tipa
+name: Build FFExternal TIPA
+
 on:
   push:
-    branches: [main, master]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Install ldid
-        run: brew install ldid 2>/dev/null || brew install --HEAD ldid
+      - name: Show environment
+        run: |
+          uname -a
+          xcodebuild -version
+          sw_vers
+          echo "SDK:" && xcrun --sdk iphoneos --show-sdk-path
+          echo "SDK VERSION:" && xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Prepare build dir
+      - name: Install ldid + insert_dylib
         run: |
           set -e
-          rm -rf build
-          mkdir -p build/Payload/FFExternal.app
-
-      - name: Build FFExternal (app)
-        run: |
-          set -e
-          xcrun --sdk iphoneos clang++ \
-            -arch arm64 \
-            -mios-version-min=14.0.0 \
-            -fobjc-arc -std=c++17 -O2 \
-            -framework UIKit -framework Foundation -framework QuartzCore \
-            -I. \
-            -lc++ \
-            -o build/Payload/FFExternal.app/FFExternal \
-            main.mm injector.mm
-          ldid -SEntitlements.plist build/Payload/FFExternal.app/FFExternal
-
-      - name: Build FFOverlay (dylib)
-        run: |
-          set -e
-          xcrun --sdk iphoneos clang++ \
-            -arch arm64 \
-            -mios-version-min=14.0.0 \
-            -dynamiclib -fobjc-arc \
-            -std=c++17 -fno-exceptions -fno-rtti -O2 \
-            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
-            -Itweak \
-            -lc++ \
-            -install_name @executable_path/FFOverlay.dylib \
-            -o build/Payload/FFExternal.app/FFOverlay.dylib \
-            tweak/Tweak.mm tweak/GameReader.cpp
-          ldid -SEntitlements.plist build/Payload/FFExternal.app/FFOverlay.dylib
-
-      - name: Inject LC_LOAD_DYLIB into FFExternal
-        run: |
-          set -e
-          git clone --depth 1 https://github.com/tyilo/insert_dylib.git /tmp/insert_dylib
+          brew install ldid
+          git clone https://github.com/Tyilo/insert_dylib.git /tmp/insert_dylib
           cd /tmp/insert_dylib
-          clang -O2 -framework Foundation insert_dylib/main.c -o insert_dylib_bin
-          cd -
-          APP=build/Payload/FFExternal.app/FFExternal
-          cp "$APP" "$APP.orig"
-          /tmp/insert_dylib/insert_dylib_bin --inplace --strip-codesig \
-            @executable_path/FFOverlay.dylib "$APP.orig" "$APP"
-          rm -f "$APP.orig"
-          ldid -SEntitlements.plist "$APP"
+          clang -O2 -o /usr/local/bin/insert_dylib insert_dylib/main.c
+          chmod +x /usr/local/bin/insert_dylib
+          which insert_dylib
 
-      - name: Copy Info.plist into bundle
+      - name: Build app (FFExternal.app)
         run: |
           set -e
-          cp Info.plist build/Payload/FFExternal.app/Info.plist
-          plutil -lint build/Payload/FFExternal.app/Info.plist
+          APP_DIR="build/FFExternal.app"
+          mkdir -p "$APP_DIR"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -fobjc-arc -fmodules -O2 -c main.mm -o build/main.o \
+            -I. -I./tweak
+          clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -fobjc-arc -fmodules -O2 -c injector.mm -o build/injector.o \
+            -I. -I./tweak
+          clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -fobjc-arc -fmodules -O2 \
+            build/main.o build/injector.o \
+            -framework UIKit -framework Foundation \
+            -o "$APP_DIR/FFExternal"
+          cp Info.plist "$APP_DIR/Info.plist"
+          ldid -SEntitlements.plist "$APP_DIR/FFExternal"
+          echo "app ok:" && ls -la "$APP_DIR"
 
-      - name: Copy FFOverlay.plist into bundle
+      - name: Build dylib (FFOverlay.dylib)
         run: |
           set -e
-          if [ -f tweak/FFOverlay.plist ]; then
-            cp tweak/FFOverlay.plist build/Payload/FFExternal.app/FFOverlay.plist
-            plutil -lint build/Payload/FFExternal.app/FFOverlay.plist
-          fi
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -fobjc-arc -fmodules -O2 -dynamiclib \
+            -install_name @executable_path/FFOverlay.dylib \
+            -I. -I./tweak \
+            tweak/Tweak.mm tweak/GameReader.cpp \
+            -framework UIKit -framework Foundation \
+            -framework OpenGLES \
+            -framework QuartzCore -framework CoreGraphics \
+            -o build/FFOverlay.dylib
+          ldid -SEntitlements.plist build/FFOverlay.dylib
+          echo "dylib ok:" && ls -la build/FFOverlay.dylib
+          file build/FFOverlay.dylib
+          otool -D build/FFOverlay.dylib
 
-      - name: Verify bundle contents
+      - name: Inject dylib into app
         run: |
           set -e
-          ls -la build/Payload/FFExternal.app/
-          test -f build/Payload/FFExternal.app/Info.plist
-          test -f build/Payload/FFExternal.app/FFExternal
-          test -f build/Payload/FFExternal.app/FFOverlay.dylib
-          otool -L build/Payload/FFExternal.app/FFExternal | grep -i overlay || true
+          APP_BIN="build/FFExternal.app/FFExternal"
+          insert_dylib --inplace --strip-codesig --all-yes \
+            "@executable_path/FFOverlay.dylib" "$APP_BIN"
+          cp build/FFOverlay.dylib build/FFExternal.app/FFOverlay.dylib
+          ldid -SEntitlements.plist "$APP_BIN"
+          otool -L "$APP_BIN" | grep -i overlay || (echo "LC_LOAD_DYLIB missing" && exit 1)
 
       - name: Package .tipa
         run: |
           set -e
           cd build
-          zip -r ../FFExternal.tipa Payload/
-          cd ..
+          mkdir -p Payload
+          cp -R FFExternal.app Payload/
+          zip -r FFExternal.tipa Payload
+          ls -la FFExternal.tipa
+          shasum -a 256 FFExternal.tipa
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
           name: FFExternal-tipa
-          path: FFExternal.tipa
+          path: build/FFExternal.tipa
+          if-no-files-found: error
