@@ -22,12 +22,14 @@ jobs:
       - name: Build FFExternal (app)
         run: |
           set -e
-          xcrun --sdk iphoneos clang \
+          # Trocado clang por clang++ e adicionado -lc++
+          xcrun --sdk iphoneos clang++ \
             -arch arm64 \
             -mios-version-min=15.0.0 \
             -fobjc-arc -O2 \
             -framework UIKit -framework Foundation -framework QuartzCore \
             -I. \
+            -lc++ \
             -o build/Payload/FFExternal.app/FFExternal \
             main.mm injector.mm
           ldid -SEntitlements.plist build/Payload/FFExternal.app/FFExternal
@@ -35,13 +37,15 @@ jobs:
       - name: Build FFOverlay (dylib)
         run: |
           set -e
-          xcrun --sdk iphoneos clang \
+          # Trocado clang por clang++ e adicionado -lc++
+          xcrun --sdk iphoneos clang++ \
             -arch arm64 \
             -mios-version-min=15.0.0 \
             -dynamiclib -fobjc-arc \
             -std=c++17 -fno-exceptions -fno-rtti -O2 \
             -framework UIKit -framework Foundation -framework QuartzCore \
             -Itweak \
+            -lc++ \
             -install_name @executable_path/FFOverlay.dylib \
             -o build/Payload/FFExternal.app/FFOverlay.dylib \
             tweak/Tweak.xm tweak/GameReader.cpp
@@ -51,6 +55,7 @@ jobs:
         run: |
           set -e
           git clone --depth 1 https://github.com/tyilo/insert_dylib.git /tmp/insert_dylib
+          # insert_dylib é C/Obj-C puro, aqui clang normal tá ok
           clang -O2 -framework Foundation /tmp/insert_dylib/insert_dylib/main.m \
             -o /tmp/insert_dylib/insert_dylib_bin
           APP=build/Payload/FFExternal.app/FFExternal
