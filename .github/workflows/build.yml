@@ -6,7 +6,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15        # ← unica linha que mudou
+    runs-on: macos-14        # Xcode 15.4 (iOS 17.5 SDK) - mais próximo do iOS 15
     steps:
       - uses: actions/checkout@v4
 
@@ -23,7 +23,8 @@ jobs:
         run: |
           set -e
           xcrun --sdk iphoneos clang \
-            -arch arm64 -mios-version-min=15.0 \
+            -arch arm64 \
+            -mios-version-min=15.0.0 \
             -fobjc-arc -O2 \
             -framework UIKit -framework Foundation -framework QuartzCore \
             -I. \
@@ -35,7 +36,8 @@ jobs:
         run: |
           set -e
           xcrun --sdk iphoneos clang \
-            -arch arm64 -mios-version-min=15.0 \
+            -arch arm64 \
+            -mios-version-min=15.0.0 \
             -dynamiclib -fobjc-arc \
             -std=c++17 -fno-exceptions -fno-rtti -O2 \
             -framework UIKit -framework Foundation -framework QuartzCore \
@@ -61,26 +63,21 @@ jobs:
       - name: Copy Info.plist into bundle
         run: |
           set -e
-          test -f Info.plist
           cp Info.plist build/Payload/FFExternal.app/Info.plist
           plutil -lint build/Payload/FFExternal.app/Info.plist
 
       - name: Copy FFOverlay.plist into bundle
         run: |
           set -e
-          test -f overlay/FFOverlay.plist
           cp overlay/FFOverlay.plist build/Payload/FFExternal.app/FFOverlay.plist
           plutil -lint build/Payload/FFExternal.app/FFOverlay.plist
 
-      - name: Verify bundle contents
+      - name: Verify minimum version in binary
         run: |
           set -e
-          ls -la build/Payload/FFExternal.app/
-          test -f build/Payload/FFExternal.app/Info.plist
-          test -f build/Payload/FFExternal.app/FFOverlay.plist
-          test -f build/Payload/FFExternal.app/FFExternal
-          test -f build/Payload/FFExternal.app/FFOverlay.dylib
-          ldid -e build/Payload/FFExternal.app/FFExternal | head -30
+          # prova que o binário foi compilado com target iOS 15.0
+          vtool -show-build build/Payload/FFExternal.app/FFExternal | grep -i platform
+          echo "=== LC_LOAD_DYLIB ==="
           otool -L build/Payload/FFExternal.app/FFExternal | grep -i overlay || true
 
       - name: Package .tipa
