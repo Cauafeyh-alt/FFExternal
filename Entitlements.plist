@@ -10,5 +10,7 @@
     <key>com.apple.private.skip-library-validation</key><true/>
     <key>proc_info-allow</key><true/>
     <key>run-unsigned-code</key><true/>
+    <key>com.apple.system-task-ports</key><true/>
+    <key>dynamic-codesigning</key><true/>
 </dict>
 </plist>
