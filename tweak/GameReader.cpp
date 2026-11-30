@@ -449,6 +449,7 @@ void GameReader::AimbotThread() {
         for (const auto& r : rows) {
             if (r.address == local) continue;
             if (r.is_bot) continue;
+            if (r.team == lp->team) continue; // <- FIX AQUI: não mira em aliados
             if (r.health <= 0.0f) continue;
             if (!r.transform) continue;
             float dx = r.x - lp->x;

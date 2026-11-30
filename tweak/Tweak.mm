@@ -98,15 +98,16 @@ extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_scree
 
 // ---------------- sync de config ----------------
 static void FFReadSharedConfig(oll::FFConfig& out) {
-    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:@"com.ollie.ffexternal.config"];
+    NSDictionary* d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/FFExternal.plist"];
     if (!d) return;
-    if ([d objectForKey:@"aimbot"])         out.aimbot       = [d boolForKey:@"aimbot"];
-    if ([d objectForKey:@"esp_box"])        out.esp_box      = [d boolForKey:@"esp_box"];
-    if ([d objectForKey:@"esp_line"])       out.esp_line     = [d boolForKey:@"esp_line"];
-    if ([d objectForKey:@"esp_health"])     out.esp_health   = [d boolForKey:@"esp_health"];
-    if ([d objectForKey:@"esp_name"])       out.esp_name     = [d boolForKey:@"esp_name"];
-    if ([d objectForKey:@"aimbot_fov"])     out.aimbot_fov   = [d floatForKey:@"aimbot_fov"];
-    if ([d objectForKey:@"aimbot_smooth"])  out.aimbot_smooth= [d floatForKey:@"aimbot_smooth"];
+
+    if (d[@"aimbot"])         out.aimbot       = [d[@"aimbot"] boolValue];
+    if (d[@"esp_box"])        out.esp_box      = [d[@"esp_box"] boolValue];
+    if (d[@"esp_line"])       out.esp_line     = [d[@"esp_line"] boolValue];
+    if (d[@"esp_health"])     out.esp_health   = [d[@"esp_health"] boolValue];
+    if (d[@"esp_name"])       out.esp_name     = [d[@"esp_name"] boolValue];
+    if (d[@"aimbot_fov"])     out.aimbot_fov   = [d[@"aimbot_fov"] floatValue];
+    if (d[@"aimbot_smooth"])  out.aimbot_smooth= [d[@"aimbot_smooth"] floatValue];
 }
 
 static void FFSyncConfigLoop(void) {
