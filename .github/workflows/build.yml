@@ -6,7 +6,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14        # Xcode 15.4 (iOS 17.5 SDK) - mais próximo do iOS 15
+    runs-on: macos-15        # <-- AQUI: de volta pro 15
     steps:
       - uses: actions/checkout@v4
 
@@ -75,7 +75,6 @@ jobs:
       - name: Verify minimum version in binary
         run: |
           set -e
-          # prova que o binário foi compilado com target iOS 15.0
           vtool -show-build build/Payload/FFExternal.app/FFExternal | grep -i platform
           echo "=== LC_LOAD_DYLIB ==="
           otool -L build/Payload/FFExternal.app/FFExternal | grep -i overlay || true
