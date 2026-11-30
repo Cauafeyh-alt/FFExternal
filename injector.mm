@@ -15,6 +15,7 @@ extern "C" {
     kern_return_t mach_vm_allocate(vm_map_t target, mach_vm_address_t *address, mach_vm_size_t size, int flags);
     kern_return_t mach_vm_write(vm_map_t target_task, mach_vm_address_t address, vm_offset_t data, mach_msg_type_number_t dataCnt);
     kern_return_t mach_vm_protect(vm_map_t target_task, mach_vm_address_t address, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection);
+    kern_return_t mach_vm_deallocate(vm_map_t target_task, mach_vm_address_t address, mach_vm_size_t size);
 }
 
 static pid_t find_pid(const char* name) {
@@ -43,6 +44,8 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
         return -2;
     }
 
+    // Pega o endereço do dlopen local. No iOS, a shared cache (libdyld) 
+    // tem o mesmo endereço base em todos os processos.
     mach_vm_address_t dlopen_addr = (mach_vm_address_t)(uintptr_t)&dlopen;
     if (!dlopen_addr) return -3;
 
@@ -52,15 +55,21 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (mach_vm_write(task, path_addr, (vm_offset_t)dylib_path, (mach_msg_type_number_t)path_len) != KERN_SUCCESS) return -5;
 
     uint32_t shellcode[] = {
-        0x58000090, // ldr x16, #16
-        0x10000080, // adr x0, #16
-        0xD2800041, // mov x1, #2
-        0xD63F0200, // blr x16
-        0xD65F03C0, // ret
-        0x00000000, // padding
-        0x00000000, // padding
-        (uint32_t)(dlopen_addr & 0xFFFFFFFF), (uint32_t)(dlopen_addr >> 32),
-        (uint32_t)(path_addr & 0xFFFFFFFF),   (uint32_t)(path_addr >> 32)
+        // x16 = dlopen_addr (MOVZ/MOVK)
+        (uint32_t)(0xD2800000 | ((dlopen_addr & 0xFFFF) << 5) | 16),
+        (uint32_t)(0xF2A00000 | (((dlopen_addr >> 16) & 0xFFFF) << 5) | 16),
+        (uint32_t)(0xF2C00000 | (((dlopen_addr >> 32) & 0xFFFF) << 5) | 16),
+        (uint32_t)(0xF2E00000 | (((dlopen_addr >> 48) & 0xFFFF) << 5) | 16),
+
+        // x0 = path_addr (MOVZ/MOVK)
+        (uint32_t)(0xD2800000 | ((path_addr & 0xFFFF) << 5) | 0),
+        (uint32_t)(0xF2A00000 | (((path_addr >> 16) & 0xFFFF) << 5) | 0),
+        (uint32_t)(0xF2C00000 | (((path_addr >> 32) & 0xFFFF) << 5) | 0),
+        (uint32_t)(0xF2E00000 | (((path_addr >> 48) & 0xFFFF) << 5) | 0),
+
+        0xD2800041, // mov x1, #2 (RTLD_NOW)
+        0xD63F0200, // blr x16 (chama dlopen)
+        0x14000000  // b . (loop infinito, estaciona a thread sem crashar)
     };
     size_t sc_len = sizeof(shellcode);
 
