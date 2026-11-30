@@ -41,7 +41,7 @@ jobs:
             -mios-version-min=14.0.0 \
             -dynamiclib -fobjc-arc \
             -std=c++17 -fno-exceptions -fno-rtti -O2 \
-            -framework UIKit -framework Foundation -framework QuartzCore \
+            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
             -Itweak \
             -lc++ \
             -install_name @executable_path/FFOverlay.dylib \
@@ -71,7 +71,6 @@ jobs:
       - name: Copy FFOverlay.plist into bundle
         run: |
           set -e
-          # Se tiver o FFOverlay.plist na tweak/, copia
           if [ -f tweak/FFOverlay.plist ]; then
             cp tweak/FFOverlay.plist build/Payload/FFExternal.app/FFOverlay.plist
             plutil -lint build/Payload/FFExternal.app/FFOverlay.plist
