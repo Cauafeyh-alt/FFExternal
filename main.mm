@@ -12,8 +12,18 @@ extern "C" int oll_inject(const char* target_proc, const char* dylib_path);
 static const char* kConfigPath = "/var/mobile/FFExternal.plist";
 static const char* kDylibDest  = "/var/mobile/FFOverlay.dylib";
 static const char* kTargetProc = "FreeFire";
+static const char* kTapLog     = "/var/mobile/onInject.log";
 
 static NSString *S(const char *c) { return c ? [NSString stringWithUTF8String:c] : @""; }
+
+// log síncrono, com flush — sobrevive a crash
+static void tapLog(const char *msg) {
+    FILE *f = fopen(kTapLog, "a");
+    if (!f) return;
+    fprintf(f, "%s\n", msg ? msg : "(null)");
+    fflush(f);
+    fclose(f);
+}
 
 static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errlen) {
     int fd = open(path, O_RDONLY);
@@ -64,11 +74,14 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    tapLog("--- app abriu, viewDidLoad rodou ---");
+
     self.view.backgroundColor = [UIColor colorWithWhite:0.06 alpha:1.0];
     self.title = @"FFExternal";
 
     UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
     scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    scroll.alwaysBounceVertical = YES;
     [self.view addSubview:scroll];
 
     UIStackView *stack = [[UIStackView alloc] init];
@@ -96,13 +109,17 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.swEspHealth = [self makeSwitchRow:@"ESP Health"    inStack:stack];
     self.swEspName   = [self makeSwitchRow:@"ESP Name"      inStack:stack];
 
+    // botão com altura explícita — sem depender de contentEdgeInsets
     self.btnInject = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.btnInject setTitle:@"INJETAR" forState:UIControlStateNormal];
     [self.btnInject setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     self.btnInject.titleLabel.font = [UIFont boldSystemFontOfSize:18];
     self.btnInject.backgroundColor = [UIColor colorWithRed:0.85 green:0.20 blue:0.35 alpha:1.0];
     self.btnInject.layer.cornerRadius = 10;
-    self.btnInject.contentEdgeInsets = UIEdgeInsetsMake(14, 0, 14, 0);
+    self.btnInject.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.btnInject.heightAnchor constraintEqualToConstant:56].active = YES;
+    self.btnInject.userInteractionEnabled = YES;
+    self.btnInject.enabled = YES;
     [self.btnInject addTarget:self action:@selector(onInject) forControlEvents:UIControlEventTouchUpInside];
     [stack addArrangedSubview:self.btnInject];
 
@@ -111,6 +128,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.lbStatus.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
     self.lbStatus.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
     self.lbStatus.text = @"status: aguardando";
+    self.lbStatus.userInteractionEnabled = NO;
     [stack addArrangedSubview:self.lbStatus];
 
     [self loadConfig];
@@ -289,29 +307,38 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 }
 
 - (void)onInject {
+    tapLog("onInject: handler disparou");
     self.btnInject.enabled = NO;
     self.lbStatus.text = @"copiando dylib...";
+    tapLog("onInject: label atualizado pra 'copiando dylib...'");
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        tapLog("onInject bg: thread background iniciou");
         NSString *log = @"";
         NSError *cpErr = nil;
         if (![self copyDylibToDest:&cpErr]) {
             NSString *msg = [NSString stringWithFormat:@"falha no pre-flight local: %@",
                              cpErr.localizedDescription ?: @"desconhecido"];
+            tapLog([msg UTF8String]);
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.lbStatus.text = msg;
                 self.btnInject.enabled = YES;
             });
             return;
         }
+        tapLog("onInject bg: preflight ok, chamando oll_inject");
         log = [log stringByAppendingString:@"pre-flight local ok (este app lê)\n"];
 
         int r = oll_inject(kTargetProc, kDylibDest);
+        char buf[128];
+        snprintf(buf, sizeof(buf), "onInject bg: oll_inject retornou %d", r);
+        tapLog(buf);
         log = [log stringByAppendingFormat:@"oll_inject = %d\n%@", r, [self describeCode:r]];
 
         dispatch_async(dispatch_get_main_queue(), ^{
             self.lbStatus.text = log;
             self.btnInject.enabled = YES;
+            tapLog("onInject: label final setado");
         });
     });
 }
@@ -324,6 +351,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 
 @implementation OllAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
+    tapLog("--- app delegate: didFinishLaunching ---");
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     OllViewController *vc = [[OllViewController alloc] init];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
