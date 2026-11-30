@@ -16,7 +16,6 @@
 #include <memory>
 #include <algorithm>
 
-// Declaração C-global FORA do namespace pra casar com o Tweak.xm
 extern "C" void oll_screen_size(float& w, float& h);
 
 namespace oll {
@@ -89,7 +88,6 @@ static bool AttachTask() {
 
 static task_t T() { std::lock_guard<std::mutex> lk(g_taskMu); return g_task; }
 
-// ------- varredura de string -------
 struct Range { u64 base, size; };
 
 static std::vector<Range> Regions(task_t t) {
@@ -220,9 +218,6 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     return mg;
 }
 
-// ------- lista de jogadores -------
-struct ListCand { u64 data; u64 count; };
-
 static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u64& countOut) {
     firstOut = 0; countOut = 0;
     if (!listAddr || listAddr < 0x100000000ULL) return false;
@@ -293,17 +288,26 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         pr.health = hp;
         out.push_back(pr);
     }
-    // local = não-bot cujo transform bate com a posição lida do próprio transform
-    float best = 1e18f;
+
+    // FIX: Identifica o jogador local pela CurrentAimRotation ativa
+    bool foundLocal = false;
     for (const auto& p : out) {
         if (p.is_bot || !p.transform) continue;
-        float tx, ty, tz;
-        if (!ReadVec3(t, p.transform + Offsets::Transform_Position, tx, ty, tz)) continue;
-        float dx = p.x-tx, dy = p.y-ty, dz = p.z-tz;
-        float d = dx*dx + dy*dy + dz*dz;
-        if (d < best) { best = d; localOut = p.address; }
+        float aim[2] = {0.0f, 0.0f};
+        if (Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) {
+            if ((aim[0] != 0.0f || aim[1] != 0.0f) && !std::isnan(aim[0]) && !std::isnan(aim[1])) {
+                localOut = p.address;
+                foundLocal = true;
+                break;
+            }
+        }
     }
-    if (!localOut) for (const auto& p : out) if (!p.is_bot) { localOut = p.address; break; }
+    // Fallback: pega o primeiro não-bot se não achar o local
+    if (!foundLocal) {
+        for (const auto& p : out) {
+            if (!p.is_bot) { localOut = p.address; break; }
+        }
+    }
     return (int)out.size();
 }
 
@@ -337,7 +341,6 @@ static bool W2S(float wx, float wy, float wz,
     return true;
 }
 
-// ------- singleton -------
 GameReader& GameReader::Instance() { static GameReader g; return g; }
 
 void GameReader::SetConfig(const FFConfig& c) { std::lock_guard<std::mutex> lk(mu_); cfg_ = c; }
@@ -375,7 +378,6 @@ void GameReader::LoopThread() {
             local_.store(local);
             count_.store(n);
 
-            // bounds de tela vêm do UIScreen via Tweak.xm
             oll_screen_size(screenW, screenH);
             if (screenW < 1 || screenH < 1) { screenW = 390; screenH = 844; }
 
@@ -449,7 +451,7 @@ void GameReader::AimbotThread() {
         for (const auto& r : rows) {
             if (r.address == local) continue;
             if (r.is_bot) continue;
-            if (r.team == lp->team) continue; // <- FIX AQUI: não mira em aliados
+            if (r.team == lp->team) continue; // FIX: não mira em aliados
             if (r.health <= 0.0f) continue;
             if (!r.transform) continue;
             float dx = r.x - lp->x;

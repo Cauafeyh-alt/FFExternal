@@ -45,11 +45,13 @@ extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_scree
         if (!e.visible) continue;
 
         if (cfg.esp_box) {
-            CGFloat x = e.head_x;
+            // FIX: Calcula altura (HeadY até FeetY) e deriva a largura (proporção 0.45)
+            CGFloat h = fabs(e.screen_y - e.head_y);
+            if (h < 2.0) continue;
+            CGFloat w = h * 0.45;
+            CGFloat x = e.head_x - (w / 2.0);
             CGFloat y = e.head_y;
-            CGFloat w = e.screen_x - e.head_x;
-            CGFloat h = e.screen_y - e.head_y;
-            if (w < 2 || h < 2) continue;
+            
             UIColor *bc = (e.team == 0) ? [UIColor redColor]
                          : (e.team == 1) ? [UIColor cyanColor]
                                          : [UIColor yellowColor];
@@ -120,7 +122,7 @@ static void FFSyncConfigLoop(void) {
     });
 }
 
-// ---------------- boot da overlay (substitui %hook SpringBoard) ----------------
+// ---------------- boot da overlay ----------------
 static void oll_boot_overlay(void) {
     CGRect sb = [UIScreen mainScreen].bounds;
     g_screenW = (float)sb.size.width;
@@ -140,7 +142,6 @@ static void oll_boot_overlay(void) {
 
 __attribute__((constructor))
 static void oll_overlay_init(void) {
-    // roda quando a dylib é carregada — funciona em qualquer host
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         oll_boot_overlay();
