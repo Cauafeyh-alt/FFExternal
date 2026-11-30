@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #include "injector.hpp"
 
 static NSString* const kSharedCfg = @"/var/mobile/FFExternal.plist";

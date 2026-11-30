@@ -6,7 +6,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15        # <-- AQUI: de volta pro 15
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -41,11 +41,11 @@ jobs:
             -dynamiclib -fobjc-arc \
             -std=c++17 -fno-exceptions -fno-rtti -O2 \
             -framework UIKit -framework Foundation -framework QuartzCore \
-            -Ioverlay \
+            -Itweak \
             -install_name @executable_path/FFOverlay.dylib \
             -o build/Payload/FFExternal.app/FFOverlay.dylib \
-            overlay/Tweak.xm overlay/GameReader.cpp
-          ldid -Soverlay/Entitlements.plist build/Payload/FFExternal.app/FFOverlay.dylib
+            tweak/Tweak.xm tweak/GameReader.cpp
+          ldid -Stweak/Entitlements.plist build/Payload/FFExternal.app/FFOverlay.dylib
 
       - name: Inject LC_LOAD_DYLIB into FFExternal
         run: |
@@ -69,14 +69,17 @@ jobs:
       - name: Copy FFOverlay.plist into bundle
         run: |
           set -e
-          cp overlay/FFOverlay.plist build/Payload/FFExternal.app/FFOverlay.plist
+          cp tweak/FFOverlay.plist build/Payload/FFExternal.app/FFOverlay.plist
           plutil -lint build/Payload/FFExternal.app/FFOverlay.plist
 
-      - name: Verify minimum version in binary
+      - name: Verify bundle contents
         run: |
           set -e
-          vtool -show-build build/Payload/FFExternal.app/FFExternal | grep -i platform
-          echo "=== LC_LOAD_DYLIB ==="
+          ls -la build/Payload/FFExternal.app/
+          test -f build/Payload/FFExternal.app/Info.plist
+          test -f build/Payload/FFExternal.app/FFOverlay.plist
+          test -f build/Payload/FFExternal.app/FFExternal
+          test -f build/Payload/FFExternal.app/FFOverlay.dylib
           otool -L build/Payload/FFExternal.app/FFExternal | grep -i overlay || true
 
       - name: Package .tipa
