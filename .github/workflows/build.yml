@@ -54,7 +54,9 @@ jobs:
           set -e
           git clone --depth 1 https://github.com/tyilo/insert_dylib.git /tmp/insert_dylib
           cd /tmp/insert_dylib
-          clang -O2 -framework Foundation main.m -o insert_dylib_bin
+          ls -la
+          ls -la insert_dylib || true
+          clang -O2 -framework Foundation insert_dylib/main.m -o insert_dylib_bin
           cd -
           APP=build/Payload/FFExternal.app/FFExternal
           cp "$APP" "$APP.orig"
