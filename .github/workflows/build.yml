@@ -47,7 +47,7 @@ jobs:
             -install_name @executable_path/FFOverlay.dylib \
             -o build/Payload/FFExternal.app/FFOverlay.dylib \
             tweak/Tweak.mm tweak/GameReader.cpp
-          ldid -Stweak/Entitlements.plist build/Payload/FFExternal.app/FFOverlay.dylib
+          ldid -SEntitlements.plist build/Payload/FFExternal.app/FFOverlay.dylib
 
       - name: Inject LC_LOAD_DYLIB into FFExternal
         run: |
