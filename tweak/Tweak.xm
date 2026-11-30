@@ -5,14 +5,11 @@
 #include "GameReader.hpp"
 
 static UIWindow *g_overlayWin = nil;
-static UILabel  *g_diagLabel  = nil;
-
-// ponte de screen size pra GameReader.cpp
 static float g_screenW = 390.0f;
 static float g_screenH = 844.0f;
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
 
-// ---------------- view do overlay ----------------
+// ---------------- overlay view ----------------
 @interface FFOverlayView : UIView
 @property (nonatomic, strong) CADisplayLink *link;
 @end
@@ -122,29 +119,29 @@ static void FFSyncConfigLoop(void) {
     });
 }
 
-// ---------------- hook do SpringBoard ----------------
-%hook SpringBoard
+// ---------------- boot da overlay (substitui %hook SpringBoard) ----------------
+static void oll_boot_overlay(void) {
+    CGRect sb = [UIScreen mainScreen].bounds;
+    g_screenW = (float)sb.size.width;
+    g_screenH = (float)sb.size.height;
 
-- (void)applicationDidFinishLaunching:(id)application {
-    %orig;
+    oll::GameReader::Instance().Start();
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        CGRect sb = [UIScreen mainScreen].bounds;
-        g_screenW = (float)sb.size.width;
-        g_screenH = (float)sb.size.height;
+    g_overlayWin = [[UIWindow alloc] initWithFrame:sb];
+    g_overlayWin.windowLevel = UIWindowLevelAlert + 1000;
+    g_overlayWin.backgroundColor = [UIColor clearColor];
+    g_overlayWin.rootViewController = [[FFOverlayVC alloc] init];
+    g_overlayWin.hidden = NO;
+    g_overlayWin.userInteractionEnabled = NO;
 
-        oll::GameReader::Instance().Start();
-
-        g_overlayWin = [[UIWindow alloc] initWithFrame:sb];
-        g_overlayWin.windowLevel = UIWindowLevelAlert + 1000;
-        g_overlayWin.backgroundColor = [UIColor clearColor];
-        g_overlayWin.rootViewController = [[FFOverlayVC alloc] init];
-        g_overlayWin.hidden = NO;
-        g_overlayWin.userInteractionEnabled = NO;
-
-        FFSyncConfigLoop();
-    });
+    FFSyncConfigLoop();
 }
 
-%end
+__attribute__((constructor))
+static void oll_overlay_init(void) {
+    // roda quando a dylib é carregada — funciona em qualquer host
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        oll_boot_overlay();
+    });
+}

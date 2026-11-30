@@ -1,99 +1,104 @@
-name: Build FFExternal (Tweak Injetado)
-
+name: build-tipa
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Verificar estrutura
+      - name: Install ldid
+        run: brew install ldid 2>/dev/null || brew install --HEAD ldid
+
+      - name: Prepare build dir
         run: |
           set -e
-          for f in Makefile Tweak.xm GameReader.cpp GameReader.hpp offset.hpp mach_vm_shim.h; do
-            [ -f "tweak/$f" ] || { echo "ERRO: tweak/$f ausente"; exit 1; }
-          done
-          echo "estrutura OK"
+          rm -rf build
+          mkdir -p build/Payload/FFExternal.app
 
-      - name: Setup Theos + ldid + dpkg + insert_dylib
+      - name: Build FFExternal (app)
         run: |
           set -e
-          git clone --recursive https://github.com/theos/theos.git $HOME/theos
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          brew install ldid libplist dpkg || true
-          # Baixa e compila o insert_dylib pra injetar o tweak no app
-          git clone https://github.com/tyilo/insert_dylib.git /tmp/insert_dylib
-          cd /tmp/insert_dylib
-          clang insert_dylib/main.c -o /usr/local/bin/insert_dylib
-          which insert_dylib
+          xcrun --sdk iphoneos clang \
+            -arch arm64 -mios-version-min=15.0 \
+            -fobjc-arc -O2 \
+            -framework UIKit -framework Foundation -framework QuartzCore \
+            -I. \
+            -o build/Payload/FFExternal.app/FFExternal \
+            main.mm injector.mm
+          ldid -SEntitlements.plist build/Payload/FFExternal.app/FFExternal
 
-      - name: Sanitize plists e line endings
+      - name: Build FFOverlay (dylib)
         run: |
           set -e
-          # Corrige CRLF no control do tweak
-          sed -i '' 's/\r$//' tweak/control
-          # Sanitiza plists do app
-          [ -f Info.plist ] && sed -i '' '/^# File:/d' Info.plist
-          [ -f Entitlements.plist ] && sed -i '' '/^# File:/d' Entitlements.plist
-          # Sanitiza plists do tweak
-          [ -f tweak/Entitlements.plist ] && sed -i '' '/^# File:/d' tweak/Entitlements.plist
-          plutil -lint Info.plist tweak/Entitlements.plist || true
+          xcrun --sdk iphoneos clang \
+            -arch arm64 -mios-version-min=15.0 \
+            -dynamiclib -fobjc-arc \
+            -std=c++17 -fno-exceptions -fno-rtti -O2 \
+            -framework UIKit -framework Foundation -framework QuartzCore \
+            -Ioverlay \
+            -install_name @executable_path/FFOverlay.dylib \
+            -o build/Payload/FFExternal.app/FFOverlay.dylib \
+            overlay/Tweak.xm overlay/GameReader.cpp
+          ldid -Soverlay/Entitlements.plist build/Payload/FFExternal.app/FFOverlay.dylib
 
-      - name: Build app .deb e tweak .deb
+      - name: Inject LC_LOAD_DYLIB into FFExternal
         run: |
           set -e
-          # 1. Compila app
-          make clean package FINALPACKAGE=1
-          DEB=$(find packages -maxdepth 1 -name "*.deb" | head -1)
-          echo "APP_DEB=$DEB" >> $GITHUB_ENV
-          
-          # 2. Compila tweak
-          make -C tweak clean package FINALPACKAGE=1 THEOS=$THEOS
-          TDEB=$(find tweak/packages -maxdepth 1 -name "*.deb" | head -1)
-          echo "TWEAK_DEB=$TDEB" >> $GITHUB_ENV
+          # insert_dylib: garante que o app carrega FFOverlay.dylib
+          git clone --depth 1 https://github.com/tyilo/insert_dylib.git /tmp/insert_dylib
+          clang -O2 -framework Foundation /tmp/insert_dylib/insert_dylib/main.m \
+            -o /tmp/insert_dylib/insert_dylib_bin
+          APP=build/Payload/FFExternal.app/FFExternal
+          cp "$APP" "$APP.orig"
+          /tmp/insert_dylib_bin --inplace --strip-codesig \
+            @executable_path/FFOverlay.dylib "$APP.orig" "$APP"
+          rm -f "$APP.orig"
+          # re-assina depois da injeção
+          ldid -SEntitlements.plist "$APP"
 
-      - name: Injetar tweak e empacotar .tipa
+      # ---- FURO 1: Info.plist DENTRO do bundle ----
+      - name: Copy Info.plist into bundle
         run: |
           set -e
-          WORK=/tmp/tipa_build
-          rm -rf "$WORK"; mkdir -p "$WORK/extract_app" "$WORK/extract_tweak" "$WORK/Payload"
-          
-          # Extrai o app e o tweak
-          dpkg-deb -x "$APP_DEB" "$WORK/extract_app"
-          dpkg-deb -x "$TWEAK_DEB" "$WORK/extract_tweak"
-          
-          APP=$(find "$WORK/extract_app" -name "*.app" -maxdepth 8 -type d | head -1)
-          APP_BIN="$APP/FFExternal"
-          DYLIB=$(find "$WORK/extract_tweak" -name "*.dylib" | head -1)
-          
-          echo "App: $APP"
-          echo "Dylib: $DYLIB"
-          
-          # Copia a dylib do tweak pra dentro do app
-          cp "$DYLIB" "$APP/FFOverlay.dylib"
-          
-          # Injeta o LC_LOAD_DYLIB no binário do app apontando pra @executable_path/FFOverlay.dylib
-          insert_dylib --inplace --strip-codesig --weak \
-            "@executable_path/FFOverlay.dylib" \
-            "$APP_BIN"
-          
-          # Assina o app (binário e dylib)
-          ldid -S"$PWD/Entitlements.plist" "$APP_BIN"
-          ldid -S"$PWD/Entitlements.plist" "$APP/FFOverlay.dylib"
-          
-          # Empacota no Payload (formato .tipa)
-          cp -R "$APP" "$WORK/Payload/"
-          cd "$WORK"
-          zip -r -y "$GITHUB_WORKSPACE/FFExternal_Tweak.tipa" Payload
+          test -f Info.plist
+          cp Info.plist build/Payload/FFExternal.app/Info.plist
+          plutil -lint build/Payload/FFExternal.app/Info.plist
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      # ---- FURO 2: FFOverlay.plist DENTRO do bundle ----
+      - name: Copy FFOverlay.plist into bundle
+        run: |
+          set -e
+          test -f overlay/FFOverlay.plist
+          cp overlay/FFOverlay.plist build/Payload/FFExternal.app/FFOverlay.plist
+          plutil -lint build/Payload/FFExternal.app/FFOverlay.plist
+
+      - name: Verify bundle contents
+        run: |
+          set -e
+          echo "=== bundle listing ==="
+          ls -la build/Payload/FFExternal.app/
+          echo "=== mandatory files ==="
+          test -f build/Payload/FFExternal.app/Info.plist
+          test -f build/Payload/FFExternal.app/FFOverlay.plist
+          test -f build/Payload/FFExternal.app/FFExternal
+          test -f build/Payload/FFExternal.app/FFOverlay.dylib
+          echo "=== ldid entitlements (app) ==="
+          ldid -e build/Payload/FFExternal.app/FFExternal | head -30
+          echo "=== LC_LOAD_DYLIB ==="
+          otool -L build/Payload/FFExternal.app/FFExternal | grep -i overlay || true
+
+      - name: Package .tipa
+        run: |
+          set -e
+          cd build
+          zip -r ../FFExternal.tipa Payload/
+          cd ..
+
+      - uses: actions/upload-artifact@v4
         with:
-          name: FFExternal_Tweak-tipa
-          path: FFExternal_Tweak.tipa
-          if-no-files-found: error
+          name: FFExternal-tipa
+          path: FFExternal.tipa
