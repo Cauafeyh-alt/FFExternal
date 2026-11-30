@@ -153,13 +153,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 out:
     if (thread != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), thread);
 
-    // cleanup — 3 caminhos, agora cobrindo o early-exit também:
-    //  (A) thread == MACH_PORT_NULL: nunca houve thread; libera tudo, sem risco.
-    //      cobre -1..-13 e qualquer bail antes do thread_create_running.
-    //  (B) thread_confirmed_dead: matou parkeada, ninguém usa, libera tudo.
-    //  (C) dlopen_ran mas thread viva: path e slot já consumidos, libera os dois;
-    //      sc e stack FICAM (thread viva parkeada dentro).
-    //  (D) dlopen_ran == 0 e thread viva: thread pode estar em dlopen, NÃO libera.
     if (task != MACH_PORT_NULL) {
         if (thread == MACH_PORT_NULL || thread_confirmed_dead) {
             free_region(task, rPath);

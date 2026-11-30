@@ -49,7 +49,7 @@ jobs:
           ldid -SEntitlements.plist "$APP_DIR/FFExternal"
           echo "app ok:" && ls -la "$APP_DIR"
 
-      - name: Build dylib (FFOverlay.dylib)
+      - name: Build probe dylib (teste de injeção)
         run: |
           set -e
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -57,13 +57,11 @@ jobs:
             -fobjc-arc -fmodules -O2 -dynamiclib \
             -install_name @executable_path/FFOverlay.dylib \
             -I. -I./tweak \
-            tweak/Tweak.mm tweak/GameReader.cpp \
-            -framework UIKit -framework Foundation \
-            -framework OpenGLES \
-            -framework QuartzCore -framework CoreGraphics \
+            tweak/FFProbe.mm \
+            -framework Foundation \
             -o build/FFOverlay.dylib
           ldid -SEntitlements.plist build/FFOverlay.dylib
-          echo "dylib ok:" && ls -la build/FFOverlay.dylib
+          echo "probe dylib ok:" && ls -la build/FFOverlay.dylib
           file build/FFOverlay.dylib
 
       - name: Bundle dylib into app (sem insert_dylib)
