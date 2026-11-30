@@ -53,11 +53,12 @@ jobs:
         run: |
           set -e
           git clone --depth 1 https://github.com/tyilo/insert_dylib.git /tmp/insert_dylib
-          clang -O2 -framework Foundation /tmp/insert_dylib/insert_dylib/main.m \
-            -o /tmp/insert_dylib/insert_dylib_bin
+          cd /tmp/insert_dylib
+          clang -O2 -framework Foundation main.m -o insert_dylib_bin
+          cd -
           APP=build/Payload/FFExternal.app/FFExternal
           cp "$APP" "$APP.orig"
-          /tmp/insert_dylib_bin --inplace --strip-codesig \
+          /tmp/insert_dylib/insert_dylib_bin --inplace --strip-codesig \
             @executable_path/FFOverlay.dylib "$APP.orig" "$APP"
           rm -f "$APP.orig"
           ldid -SEntitlements.plist "$APP"
