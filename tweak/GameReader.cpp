@@ -289,23 +289,25 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         out.push_back(pr);
     }
 
-    // FIX: Identifica o jogador local pela CurrentAimRotation ativa
+    // FIX: Identifica o local com validação dupla (Não é bot, tem vida > 0, e mira não é 0 nem NaN)
     bool foundLocal = false;
     for (const auto& p : out) {
-        if (p.is_bot || !p.transform) continue;
+        if (p.is_bot || !p.transform || p.health <= 0.0f) continue;
         float aim[2] = {0.0f, 0.0f};
         if (Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) {
-            if ((aim[0] != 0.0f || aim[1] != 0.0f) && !std::isnan(aim[0]) && !std::isnan(aim[1])) {
+            if (!std::isnan(aim[0]) && !std::isnan(aim[1]) && 
+                !(aim[0] == 0.0f && aim[1] == 0.0f)) {
                 localOut = p.address;
                 foundLocal = true;
                 break;
             }
         }
     }
-    // Fallback: pega o primeiro não-bot se não achar o local
+    
+    // Fallback: se não achou, pega o primeiro não-bot com vida cheia
     if (!foundLocal) {
         for (const auto& p : out) {
-            if (!p.is_bot) { localOut = p.address; break; }
+            if (!p.is_bot && p.health > 0.0f) { localOut = p.address; break; }
         }
     }
     return (int)out.size();
