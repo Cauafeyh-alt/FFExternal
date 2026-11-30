@@ -1,21 +1,12 @@
-#include <cstdint>
+#ifndef GAMEREADER_HPP
+#define GAMEREADER_HPP
+
+#include <vector>
 #include <atomic>
 #include <mutex>
-#include <vector>
-#include <string>
+#include <cstdint>
 
 namespace oll {
-
-struct FFEntity {
-    uint64_t address;
-    float screen_x, screen_y;
-    float head_x, head_y;
-    float distance;
-    float health;
-    int team;
-    char name[24];
-    bool visible;
-};
 
 struct FFConfig {
     bool aimbot = false;
@@ -27,39 +18,44 @@ struct FFConfig {
     float aimbot_smooth = 2.0f;
 };
 
+struct FFEntity {
+    uint64_t address = 0;
+    float screen_x = 0, screen_y = 0;
+    float head_x = 0, head_y = 0;
+    float distance = 0;
+    float health = 0;
+    int team = 0;
+    bool visible = false;
+    char name[32] = {0};
+};
+
 class GameReader {
 public:
     static GameReader& Instance();
-
     void Start();
     void Stop();
-
-    void SetConfig(const FFConfig& cfg);
+    void SetConfig(const FFConfig& c);
     FFConfig GetConfig() const;
-
     std::vector<FFEntity> GetSnapshot() const;
-
-    // diagnóstico
     uint64_t MatchGameAddr() const;
-    int      PlayerCount() const;
-    bool     HaveTaskPort() const;
+    int PlayerCount() const;
+    bool HaveTaskPort() const;
 
 private:
     GameReader() = default;
-    ~GameReader() = default;
-
     void LoopThread();
     void AimbotThread();
 
-    mutable std::mutex mu_;
-    std::vector<FFEntity> entities_;
-    FFConfig cfg_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> taskOk_{false};
     std::atomic<uint64_t> mg_{0};
     std::atomic<uint64_t> gf_{0};
     std::atomic<uint64_t> local_{0};
     std::atomic<int> count_{0};
-    std::atomic<bool> taskOk_{false};
+    mutable std::mutex mu_;
+    FFConfig cfg_;
+    std::vector<FFEntity> entities_;
 };
 
-} // namespace oll
+}
+#endif

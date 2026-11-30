@@ -1,8 +1,6 @@
-#pragma once
-#ifdef __cplusplus
-extern "C" {
-#endif
-int oll_inject(const char* process_name, const char* dylib_path);
-#ifdef __cplusplus
-}
+#ifndef INJECTOR_HPP
+#define INJECTOR_HPP
+
+int oll_inject(const char* target_proc, const char* dylib_path);
+
 #endif

@@ -9,7 +9,6 @@ static float g_screenW = 390.0f;
 static float g_screenH = 844.0f;
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
 
-// ---------------- overlay view ----------------
 @interface FFOverlayView : UIView
 @property (nonatomic, strong) CADisplayLink *link;
 @end
@@ -45,7 +44,6 @@ extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_scree
         if (!e.visible) continue;
 
         if (cfg.esp_box) {
-            // FIX: Calcula altura (HeadY até FeetY) e deriva a largura (proporção 0.45)
             CGFloat h = fabs(e.screen_y - e.head_y);
             if (h < 2.0) continue;
             CGFloat w = h * 0.45;
@@ -86,7 +84,6 @@ extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_scree
 }
 @end
 
-// ---------------- VC pass-through ----------------
 @interface FFOverlayVC : UIViewController
 @end
 @implementation FFOverlayVC
@@ -98,7 +95,6 @@ extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_scree
 }
 @end
 
-// ---------------- sync de config ----------------
 static void FFReadSharedConfig(oll::FFConfig& out) {
     NSDictionary* d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/FFExternal.plist"];
     if (!d) return;
@@ -122,7 +118,6 @@ static void FFSyncConfigLoop(void) {
     });
 }
 
-// ---------------- boot da overlay ----------------
 static void oll_boot_overlay(void) {
     CGRect sb = [UIScreen mainScreen].bounds;
     g_screenW = (float)sb.size.width;

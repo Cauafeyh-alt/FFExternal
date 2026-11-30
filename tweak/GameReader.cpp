@@ -289,7 +289,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         out.push_back(pr);
     }
 
-    // FIX: Identifica o local com validação dupla (Não é bot, tem vida > 0, e mira não é 0 nem NaN)
     bool foundLocal = false;
     for (const auto& p : out) {
         if (p.is_bot || !p.transform || p.health <= 0.0f) continue;
@@ -304,7 +303,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         }
     }
     
-    // Fallback: se não achou, pega o primeiro não-bot com vida cheia
     if (!foundLocal) {
         for (const auto& p : out) {
             if (!p.is_bot && p.health > 0.0f) { localOut = p.address; break; }
@@ -453,7 +451,7 @@ void GameReader::AimbotThread() {
         for (const auto& r : rows) {
             if (r.address == local) continue;
             if (r.is_bot) continue;
-            if (r.team == lp->team) continue; // FIX: não mira em aliados
+            if (r.team == lp->team) continue;
             if (r.health <= 0.0f) continue;
             if (!r.transform) continue;
             float dx = r.x - lp->x;
