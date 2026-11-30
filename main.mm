@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <errno.h>
 
-extern int oll_inject(const char* target_proc, const char* dylib_path);
+extern "C" int oll_inject(const char* target_proc, const char* dylib_path);
 
 static const char* kConfigPath = "/var/mobile/FFExternal.plist";
 static const char* kDylibDest  = "/var/mobile/FFOverlay.dylib";
