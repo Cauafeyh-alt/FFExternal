@@ -8,7 +8,7 @@
 
 __attribute__((constructor))
 static void ffprobe_ctor(void) {
-    // 1) Tenta no /var/mobile/Library/Preferences (vai falhar se não tiver entitlement)
+    // 1) Tenta no /var/mobile/Library/Preferences
     FILE *f = fopen("/var/mobile/Library/Preferences/FFProbe_ok.txt", "w");
     if (f) {
         fprintf(f, "FFProbe constructor rodou (Preferences)\n");
@@ -17,16 +17,18 @@ static void ffprobe_ctor(void) {
         chmod("/var/mobile/Library/Preferences/FFProbe_ok.txt", 0644);
     }
     
-    // 2) Tenta no Documents do app alvo (SEMPRE funciona, pois é o sandbox do Free Fire)
-    NSString *docDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    if (docDir) {
-        NSString *path = [docDir strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"FFProbe_ok.txt"];
-        FILE *f2 = fopen([path UTF8String], "w");
+    // 2) Tenta no Documents do app alvo usando C puro (evita NSString e erros de digitação)
+    const char *home = getenv("HOME");
+    if (home) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/Documents/FFProbe_ok.txt", home);
+        
+        FILE *f2 = fopen(path, "w");
         if (f2) {
             fprintf(f2, "FFProbe constructor rodou (Container)\n");
             fprintf(f2, "pid alvo: %d\n", (int)getpid());
             fclose(f2);
-            chmod([path UTF8String], 0644);
+            chmod(path, 0644);
         }
     }
 }
