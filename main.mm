@@ -55,14 +55,14 @@ static BOOL probeExistsInTargetContainer(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString*> *uuids = [fm contentsOfDirectoryAtPath:base error:nil];
     for (NSString *u in uuids) {
-        NSString *dir  = [base strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:u];
-        NSString *meta = [dir  strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@".com.apple.mobile_container_manager.metadata.plist"];
+        NSString *dir  = [NSString stringWithFormat:@"%@/%@", base, u];
+        NSString *meta = [NSString stringWithFormat:@"%@/.com.apple.mobile_container_manager.metadata.plist", dir];
         NSDictionary *m = [NSDictionary dictionaryWithContentsOfFile:meta];
         if (!m) continue;
         NSString *ident = m[@"MCMMetadataIdentifier"];
         if (![ident isEqualToString:S(kFFBundleID)]) continue;
 
-        NSString *probe = [dir strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"Documents/FFProbe_ok.txt"];
+        NSString *probe = [NSString stringWithFormat:@"%@/Documents/FFProbe_ok.txt", dir];
         if (access([probe UTF8String], F_OK) == 0) {
             tapLog("probe: achado no container do FF");
             return YES;
