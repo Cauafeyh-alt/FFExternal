@@ -23,6 +23,11 @@ static const uint64_t kSlotSentinel = 0xDEADBEEFDEADBEEFULL;
 
 struct Region { mach_vm_address_t addr; mach_vm_size_t size; bool live; };
 
+static void injectLog(const char *msg) {
+    FILE *f = fopen("/var/mobile/onInject.log", "a");
+    if (f) { fprintf(f, "%s\n", msg); fclose(f); }
+}
+
 static pid_t find_pid(const char* name) {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t size = 0;
@@ -75,6 +80,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     mach_msg_type_number_t tc = 0;
     kern_return_t kr = KERN_SUCCESS;
     kern_return_t tkr = KERN_FAILURE;
+    char buf[256];
 
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
     if (dylib_path[0] != '/')       { ret = -1; goto out; }
@@ -87,7 +93,11 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
         task = MACH_PORT_NULL; ret = -2; goto out;
     }
 
-    dlopen_addr = (mach_vm_address_t)(uintptr_t)&dlopen;
+    // FIX: dlsym resolve o endereço REAL de dlopen na shared cache.
+    // &dlopen devolve o slot __got/__la_symbol_ptr do FFExternal, inválido no alvo.
+    dlopen_addr = (mach_vm_address_t)(uintptr_t)dlsym(RTLD_DEFAULT, "dlopen");
+    snprintf(buf, sizeof(buf), "injector: dlopen_addr = 0x%llx", (unsigned long long)dlopen_addr);
+    injectLog(buf);
     if (!dlopen_addr) { ret = -3; goto out; }
 
     path_len = strlen(dylib_path) + 1;
