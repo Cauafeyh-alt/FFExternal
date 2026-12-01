@@ -1,39 +1,12 @@
-name: Build FFExternal TIPA
-
-on:
-  push:
-    branches: [ main, master ]
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: macos-15-intel
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Show environment
-        run: |
-          uname -a
-          xcodebuild -version
-          sw_vers
-          echo "SDK:" && xcrun --sdk iphoneos --show-sdk-path
-          echo "SDK VERSION:" && xcrun --sdk iphoneos --show-sdk-version
-
-      - name: Install ldid
-        run: |
-          set -e
-          brew install ldid
-          which ldid
-
       - name: Build app (FFExternal.app)
         run: |
           set -e
           APP_DIR="build/FFExternal.app"
           mkdir -p "$APP_DIR"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          # compila o stub .S como objeto
+          clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -c injector_stub.S -o build/injector_stub.o
           clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -fobjc-arc -fmodules -O2 -c main.mm -o build/main.o \
             -I. -I./tweak
@@ -42,12 +15,16 @@ jobs:
             -I. -I./tweak
           clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -fobjc-arc -fmodules -O2 \
-            build/main.o build/injector.o \
+            build/main.o build/injector.o build/injector_stub.o \
             -framework UIKit -framework Foundation \
             -o "$APP_DIR/FFExternal"
           cp Info.plist "$APP_DIR/Info.plist"
           ldid -SEntitlements.plist "$APP_DIR/FFExternal"
           echo "app ok:" && ls -la "$APP_DIR"
+          otool -L "$APP_DIR/FFExternal" | head
+          # verifica que oll_pthread_bootstrap está linkado
+          nm "$APP_DIR/FFExternal" | grep -i pthread_bootstrap || \
+            (echo "ERRO: stub não linkou"; exit 1)
 
       - name: Build probe dylib (teste de injeção)
         run: |
@@ -63,32 +40,5 @@ jobs:
           ldid -SEntitlements.plist build/FFOverlay.dylib
           echo "probe dylib ok:" && ls -la build/FFOverlay.dylib
           file build/FFOverlay.dylib
-
-      - name: Bundle dylib into app (sem insert_dylib)
-        run: |
-          set -e
-          APP_DIR="build/FFExternal.app"
-          cp build/FFOverlay.dylib "$APP_DIR/FFOverlay.dylib"
-          echo "bundled:" && ls -la "$APP_DIR/FFOverlay.dylib"
-          if otool -L "$APP_DIR/FFExternal" | grep -qi overlay; then
-            echo "ERRO: FFExternal está linkado ao overlay — insert_dylib rodou por engano"
-            exit 1
-          fi
-          echo "ok: FFExternal não linka o overlay, dylib só como resource"
-
-      - name: Package .tipa
-        run: |
-          set -e
-          cd build
-          mkdir -p Payload
-          cp -R FFExternal.app Payload/
-          zip -r FFExternal.tipa Payload
-          ls -la FFExternal.tipa
-          shasum -a 256 FFExternal.tipa
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: FFExternal-tipa
-          path: build/FFExternal.tipa
-          if-no-files-found: error
+          # confirma os símbolos da probe
+          nm build/FFOverlay.dylib | grep -i ffprobe || true
