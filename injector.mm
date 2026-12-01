@@ -41,16 +41,8 @@ static pid_t find_pid(const char* name) {
     return pid;
 }
 
-// Retornos:
-//    0   thread criada, dlopen executou (arquivo do probe é a confirmação real)
-//   -1   parâmetro / pid / path
-//   -2   task_for_pid
-//   -3   dlsym(dlopen) ou dlsym(pthread_exit) falhou
-//   -4   alloc path
-//   -5   write path
-//   -6   alloc stack
-//   -7   thread_create_running
 int oll_inject(const char* target_proc, const char* dylib_path) {
+    // ==== TODAS AS VARIÁVEIS AQUI, ANTES DE QUALQUER goto ====
     pid_t pid = -1;
     task_t task = MACH_PORT_NULL;
     mach_vm_address_t dlopen_addr = 0;
@@ -63,6 +55,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     kern_return_t kr = KERN_SUCCESS;
     int ret = 0;
     char buf[256];
+    arm_thread_state64_t state = {0}; // movida pro topo
 
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
     if (dylib_path[0] != '/')       { ret = -1; goto out; }
@@ -75,7 +68,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
         task = MACH_PORT_NULL; ret = -2; goto out;
     }
 
-    // dlsym resolve o endereço REAL na shared cache. &dlopen daria o slot GOT do app.
     dlopen_addr = (mach_vm_address_t)(uintptr_t)dlsym(RTLD_DEFAULT, "dlopen");
     pthread_exit_addr = (mach_vm_address_t)(uintptr_t)dlsym(RTLD_DEFAULT, "pthread_exit");
     snprintf(buf, sizeof(buf), "injector: dlopen=0x%llx pthread_exit=0x%llx",
@@ -92,10 +84,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (mach_vm_protect(task, stack_addr, stack_size, false, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) { ret = -6; goto out; }
 
     // Setup: PC = dlopen, x0 = path, x1 = RTLD_NOW, LR = pthread_exit.
-    // Sem shellcode próprio. Sem mach_vm_protect(RX) em região nova.
-    // Tudo que executa está em libdyld/libsystem (signed, shared cache).
-    // Sem crash do alvo por CODESIGNING.
-    arm_thread_state64_t state = {0};
     state.__pc = dlopen_addr;
     state.__x[0] = path_addr;
     state.__x[1] = 2; // RTLD_NOW
