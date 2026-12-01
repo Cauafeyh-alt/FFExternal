@@ -5,6 +5,7 @@
 #include <mach/thread_act.h>
 #include <mach/arm/thread_status.h>
 #include <sys/sysctl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -109,9 +110,9 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (mach_vm_write(task, stub_remote, (vm_offset_t)(uintptr_t)&oll_pthread_bootstrap, (mach_msg_type_number_t)stub_size) != KERN_SUCCESS) { ret = -12; goto out; }
     if (mach_vm_protect(task, stub_remote, stub_size, false, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) { ret = -13; goto out; }
 
-    // 5. thread setup (CORRIGIDO: x0 = pthread_struct_addr, não o slot)
+    // 5. thread setup
     state.__pc = (uint64_t)stub_remote;
-    state.__x[0] = (uint64_t)pthread_struct_addr; // <--- O PONTEIRO CERTO
+    state.__x[0] = (uint64_t)pthread_struct_addr;
     state.__x[1] = (uint64_t)path_addr;
     state.__x[2] = (uint64_t)(uintptr_t)set_self;
     state.__x[3] = (uint64_t)dlopen_addr;
@@ -135,7 +136,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     }
     
     injectLog("injector: Free Fire sobreviveu ao dlopen (pthread_t n/ monitorado)");
-    // Agora quem monitora se o cheat subiu é o FFOverlay_ok.txt no main.mm.
 
 out:
     if (stub_remote) mach_vm_deallocate(task, stub_remote, stub_size);
