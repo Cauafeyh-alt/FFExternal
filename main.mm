@@ -45,7 +45,6 @@ static pid_t find_pid_named(const char* name) {
     return pid;
 }
 
-// Acha a pasta do sandbox do Free Fire
 static NSString *findFFContainer(void) {
     NSString *base = @"/var/mobile/Containers/Data/Application";
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -103,6 +102,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 @property (nonatomic, strong) UISlider *slFov, *slSmooth;
 @property (nonatomic, strong) UILabel *lbStatus;
 @property (nonatomic, strong) UIButton *btnInject;
+@property (nonatomic, strong) UIScrollView *scroll;
 @end
 
 @implementation OllViewController
@@ -113,16 +113,22 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.view.backgroundColor = [UIColor colorWithWhite:0.06 alpha:1.0];
     self.title = @"FFExternal";
 
+    self.scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    self.scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.scroll];
+
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:stack];
+    [self.scroll addSubview:stack];
 
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:24],
-        [stack.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20],
-        [stack.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20],
+        [stack.topAnchor constraintEqualToAnchor:self.scroll.topAnchor constant:24],
+        [stack.leadingAnchor constraintEqualToAnchor:self.scroll.leadingAnchor constant:20],
+        [stack.trailingAnchor constraintEqualToAnchor:self.scroll.trailingAnchor constant:-20],
+        [stack.bottomAnchor constraintEqualToAnchor:self.scroll.bottomAnchor constant:-24],
+        [stack.widthAnchor constraintEqualToAnchor:self.scroll.widthAnchor constant:-40],
     ]];
 
     self.btnInject = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -143,6 +149,19 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     [stack addArrangedSubview:self.lbStatus];
 }
 
+- (NSString *)readInjectLog {
+    NSString *content = [NSString stringWithContentsOfFile:S(kTapLog) encoding:NSUTF8StringEncoding error:nil];
+    if (!content) return @"(log vazio)";
+    NSArray *lines = [content componentsSeparatedByString:@"\n"];
+    NSUInteger count = lines.count;
+    NSUInteger start = count > 10 ? count - 10 : 0;
+    NSMutableString *last = [NSMutableString string];
+    for (NSUInteger i = start; i < count; i++) {
+        if ([lines[i] length] > 0) [last appendFormat:@"%@\n", lines[i]];
+    }
+    return last;
+}
+
 - (void)onInject {
     tapLog("onInject: handler disparou");
     self.btnInject.enabled = NO;
@@ -156,7 +175,6 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
             return;
         }
 
-        // Cria pasta tmp no FF e copia a dylib pra lá
         NSString *tmpDir = [NSString stringWithFormat:@"%@/tmp", ffDir];
         NSString *destPath = [NSString stringWithFormat:@"%@/FFOverlay.dylib", tmpDir];
         
@@ -170,16 +188,13 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
             [self updateStatus:msg];
             return;
         }
-        chmod([destPath UTF8String], 0755); // Permissão total
+        chmod([destPath UTF8String], 0755);
         
         [self updateStatus:@"dylib no container do FF. Injetando..."];
         tapLog([[NSString stringWithFormat:@"main: dylib copiada pra %@", destPath] UTF8String]);
 
         int r = oll_inject(kTargetProc, [destPath UTF8String]);
-        char buf[128];
-        snprintf(buf, sizeof(buf), "onInject bg: oll_inject retornou %d", r);
-        tapLog(buf);
-
+        
         BOOL loaded = NO;
         for (int i = 0; i < 50; ++i) {
             if (overlayExists()) { loaded = YES; break; }
@@ -190,12 +205,16 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
         if (loaded) {
             final = @"OVERLAY CARREGOU!";
         } else if (r == -15) {
-            final = @"FALHOU: dlopen recusou (dyld bloqueou a dylib)";
+            final = @"FALHOU: dlopen recusou (olhar log abaixo)";
+        } else if (r == -14) {
+            final = @"FALHOU: timeout da thread (olhar log abaixo)";
         } else {
             final = [NSString stringWithFormat:@"FALHOU\noll_inject = %d", r];
         }
         
-        [self updateStatus:final];
+        NSString *logs = [self readInjectLog];
+        NSString *output = [NSString stringWithFormat:@"%@\n\n--- LOG ---\n%@", final, logs];
+        [self updateStatus:output];
     });
 }
 
@@ -214,6 +233,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 
 @implementation OllAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
+    tapLog("--- didFinishLaunching ---");
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     self.window.rootViewController = [[OllViewController alloc] init];
     [self.window makeKeyAndVisible];
