@@ -3,6 +3,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "GameReader.hpp"
 
@@ -11,20 +12,27 @@ static float g_screenW = 390.0f;
 static float g_screenH = 844.0f;
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
 
-// --- NOVO: escreve o marcador de sucesso da overlay ---
+// --- Escreve o marcador de sucesso da overlay ---
 static void oll_write_ok(void) {
     FILE *f = fopen("/var/mobile/Library/Preferences/FFOverlay_ok.txt", "w");
-    if (f) { fprintf(f, "FFOverlay carregou\n"); fclose(f); chmod("/var/mobile/Library/Preferences/FFOverlay_ok.txt", 0644); }
+    if (f) { 
+        fprintf(f, "FFOverlay carregou\n"); 
+        fclose(f); 
+        chmod("/var/mobile/Library/Preferences/FFOverlay_ok.txt", 0644); 
+    }
     
     const char *home = getenv("HOME");
     if (home) {
         char path[512];
         snprintf(path, sizeof(path), "%s/Documents/FFOverlay_ok.txt", home);
         FILE *f2 = fopen(path, "w");
-        if (f2) { fprintf(f2, "FFOverlay carregou\n"); fclose(f2); chmod(path, 0644); }
+        if (f2) { 
+            fprintf(f2, "FFOverlay carregou\n"); 
+            fclose(f2); 
+            chmod(path, 0644); 
+        }
     }
 }
-// --------------------------------------------------------
 
 @interface FFOverlayView : UIView
 @property (nonatomic, strong) CADisplayLink *link;
