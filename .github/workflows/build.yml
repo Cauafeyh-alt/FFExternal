@@ -70,7 +70,7 @@ jobs:
             -I. -I./tweak \
             tweak/Tweak.mm \
             tweak/GameReader.cpp \
-            -framework UIKit -framework Foundation -framework QuartzCore \
+            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
             -o build/FFOverlay.dylib
           ldid -SEntitlements.plist build/FFOverlay.dylib
           echo "overlay dylib ok:" && ls -la build/FFOverlay.dylib
