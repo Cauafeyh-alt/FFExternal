@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <string.h>
 
 #include "GameReader.hpp"
 
@@ -12,13 +14,16 @@ static float g_screenW = 390.0f;
 static float g_screenH = 844.0f;
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
 
-// --- Escreve o marcador de sucesso da overlay ---
+// --- Escreve o marcador de sucesso da overlay com log de erro ---
 static void oll_write_ok(void) {
     FILE *f = fopen("/var/mobile/Library/Preferences/FFOverlay_ok.txt", "w");
     if (f) { 
         fprintf(f, "FFOverlay carregou\n"); 
         fclose(f); 
         chmod("/var/mobile/Library/Preferences/FFOverlay_ok.txt", 0644); 
+    } else {
+        FILE *log = fopen("/var/mobile/onInject.log", "a");
+        if (log) { fprintf(log, "overlay: falha ao escrever em Preferences (errno=%d: %s)\n", errno, strerror(errno)); fclose(log); }
     }
     
     const char *home = getenv("HOME");
@@ -30,6 +35,9 @@ static void oll_write_ok(void) {
             fprintf(f2, "FFOverlay carregou\n"); 
             fclose(f2); 
             chmod(path, 0644); 
+        } else {
+            FILE *log = fopen("/var/mobile/onInject.log", "a");
+            if (log) { fprintf(log, "overlay: falha ao escrever no container (errno=%d: %s)\n", errno, strerror(errno)); fclose(log); }
         }
     }
 }
