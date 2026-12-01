@@ -1,4 +1,5 @@
 #include "injector.hpp"
+#include "mach_vm_shim.h"
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <mach/thread_act.h>
@@ -47,21 +48,25 @@ static void* resolve_pthread_set_self(void) {
 int oll_inject(const char* target_proc, const char* dylib_path) {
     pid_t pid = -1;
     task_t task = MACH_PORT_NULL;
+    
+    // Usando os tipos exatos que o shim espera
     mach_vm_address_t dlopen_addr = 0;
     mach_vm_address_t pause_addr = 0;
     mach_vm_address_t path_addr = 0;
     mach_vm_address_t pthread_struct_addr = 0;
     mach_vm_address_t stack_addr = 0;
     mach_vm_address_t pthread_t_slot = 0;
+    
     size_t path_len = 0;
-    size_t stack_size = 0x100000;
+    mach_vm_size_t stack_size = 0x100000; // tipo exato pra mach_vm_allocate
+    
     thread_act_t thread = MACH_PORT_NULL;
     kern_return_t kr = KERN_SUCCESS;
     int ret = 0;
     char buf[512];
     arm_thread_state64_t state = {0};
 
-    // Variáveis fora do escopo dos goto e com os tipos exatos do mach_vm
+    // Variáveis no topo (para o goto não pular inicialização no C++)
     void* set_self = NULL;
     uint64_t v = 0;
     mach_vm_size_t got = 0;
@@ -93,7 +98,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     // ---- 1. path da dylib no target ----
     path_len = strlen(dylib_path) + 1;
-    if (mach_vm_allocate(task, &path_addr, path_len, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+    if (mach_vm_allocate(task, &path_addr, (mach_vm_size_t)path_len, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         ret = -4; goto out;
     }
     if (mach_vm_write(task, path_addr, (vm_offset_t)dylib_path,
@@ -142,7 +147,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     // ---- 6. espera o slot do pthread_t mudar (max 10s) ----
     for (int i = 0; i < 100; ++i) {
         usleep(100000);
-        got = 0; // reseta o mach_vm_size_t
+        got = 0;
         if (mach_vm_read_overwrite(task, pthread_t_slot, 8,
                                    (mach_vm_address_t)&v, &got) == KERN_SUCCESS
             && got == 8 && v != 0) {
