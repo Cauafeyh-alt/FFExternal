@@ -36,7 +36,8 @@ static void oll_write_ok(void) {
             return;
         }
 
-        NSString *marker = [documents strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"FFOverlay_ok.txt"];
+        // Usando stringWithFormat para evitar a substituição bugada do editor
+        NSString *marker = [NSString stringWithFormat:@"%@/FFOverlay_ok.txt", documents];
         NSString *contents = @"FFOverlay carregou\n";
         if (![contents writeToFile:marker
                         atomically:YES
