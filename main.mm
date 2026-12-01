@@ -334,7 +334,6 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     tapLog("onInject: handler disparou");
     self.btnInject.enabled = NO;
 
-    // limpa o arquivo antigo do probe pra saber se apareceu um NOVO
     unlink(kProbeOk);
     unlink(kProbeTmp);
 
@@ -358,7 +357,6 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
         snprintf(buf, sizeof(buf), "onInject bg: oll_inject retornou %d", r);
         tapLog(buf);
 
-        // polling do arquivo de prova por até 10s
         BOOL loaded = NO;
         for (int i = 0; i < 100; ++i) {
             if (probeExists()) { loaded = YES; break; }
