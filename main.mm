@@ -12,7 +12,7 @@
 extern "C" int oll_inject(const char* target_proc, const char* dylib_path);
 
 static const char* kConfigPath = "/var/mobile/FFExternal.plist";
-static const char* kDylibDest  = "/var/mobile/FFOverlay_probe.dylib"; // PROBE!
+static const char* kDylibDest  = "/var/mobile/FFOverlay.dylib";
 static const char* kTargetProc = "FreeFire";
 static const char* kTapLog     = "/var/mobile/onInject.log";
 static const char* kOverlayOk  = "/var/mobile/Library/Preferences/FFOverlay_ok.txt";
@@ -47,7 +47,7 @@ static pid_t find_pid_named(const char* name) {
     return pid;
 }
 
-static BOOL probeExistsInTargetContainer(void) {
+static BOOL dylibExistsInTargetContainer(void) {
     if (find_pid_named(kTargetProc) <= 0) return NO;
 
     NSString *base = @"/var/mobile/Containers/Data/Application";
@@ -63,11 +63,6 @@ static BOOL probeExistsInTargetContainer(void) {
         NSString *ident = m[@"MCMMetadataIdentifier"];
         if (![ident isEqualToString:S(kFFBundleID)]) continue;
 
-        NSString *probe = [NSString stringWithFormat:@"%@/Documents/FFProbe_ok.txt", dir];
-        if (access([probe UTF8String], F_OK) == 0) {
-            tapLog("probe: achada no container do FF");
-            return YES;
-        }
         NSString *overlay = [NSString stringWithFormat:@"%@/Documents/FFOverlay_ok.txt", dir];
         if (access([overlay UTF8String], F_OK) == 0) {
             tapLog("overlay: achada no container do FF");
@@ -78,16 +73,12 @@ static BOOL probeExistsInTargetContainer(void) {
 }
 
 static BOOL checkLoaded(void) {
-    if (access(kProbeOk, F_OK) == 0) {
-        tapLog("probe: achada em Preferences");
-        return YES;
-    }
     if (access(kOverlayOk, F_OK) == 0) {
         tapLog("overlay: achada em Preferences");
         return YES;
     }
-    if (probeExistsInTargetContainer()) return YES;
-    tapLog("dylib: NÃO achada em nenhum caminho");
+    if (dylibExistsInTargetContainer()) return YES;
+    tapLog("overlay: NÃO achada em nenhum caminho");
     return NO;
 }
 
@@ -164,7 +155,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.swEspName   = [self makeSwitchRow:@"ESP Name"      inStack:stack];
 
     self.btnInject = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.btnInject setTitle:@"INJETAR PROBE" forState:UIControlStateNormal];
+    [self.btnInject setTitle:@"INJETAR OVERLAY" forState:UIControlStateNormal];
     [self.btnInject setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     self.btnInject.titleLabel.font = [UIFont boldSystemFontOfSize:18];
     self.btnInject.backgroundColor = [UIColor colorWithRed:0.85 green:0.20 blue:0.35 alpha:1.0];
@@ -310,10 +301,10 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 }
 
 - (BOOL)copyDylibToDest:(NSError **)err {
-    NSString *src = [[NSBundle mainBundle] pathForResource:@"FFOverlay_probe" ofType:@"dylib"];
+    NSString *src = [[NSBundle mainBundle] pathForResource:@"FFOverlay" ofType:@"dylib"];
     if (!src) {
         if (err) *err = [NSError errorWithDomain:@"FF" code:100
-                                        userInfo:@{NSLocalizedDescriptionKey: @"FFOverlay_probe.dylib ausente do bundle"}];
+                                        userInfo:@{NSLocalizedDescriptionKey: @"FFOverlay.dylib ausente do bundle"}];
         return NO;
     }
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -341,9 +332,8 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.btnInject.enabled = NO;
 
     unlink(kOverlayOk);
-    unlink(kProbeOk);
 
-    [self setStatus:@"copiando probe dylib..."];
+    [self setStatus:@"copiando dylib..."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         tapLog("onInject bg: iniciou");
@@ -373,10 +363,12 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 
         NSString *final;
         if (loaded) {
-            final = [NSString stringWithFormat:@"DYLIB CARREGOU (probe ok)\noll_inject = %d", r];
+            final = [NSString stringWithFormat:@"OVERLAY CARREGOU\noll_inject = %d", r];
         } else {
             if (r == 0) {
                 final = @"thread criada, mas dylib não escreveu em 10s\n(olhar crash log)";
+            } else if (r == -14) {
+                final = @"bootstrap NÃO completou em 10s (-14)\n(look at crash log)";
             } else {
                 final = [NSString stringWithFormat:@"FALHOU\noll_inject = %d", r];
             }

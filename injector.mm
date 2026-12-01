@@ -13,7 +13,15 @@
 
 extern "C" void oll_pthread_bootstrap(void*, void*, void*, void*, void*);
 
-static const char* kCanonicalDylibPath = "/var/mobile/FFOverlay.dylib";
+// Agora aceita tanto a dylib real quanto a probe
+static const char* kCanonicalDylibPath      = "/var/mobile/FFOverlay.dylib";
+static const char* kCanonicalProbePath      = "/var/mobile/FFOverlay_probe.dylib";
+
+static bool IsAllowedPath(const char* p) {
+    if (!p) return false;
+    return strcmp(p, kCanonicalDylibPath) == 0
+        || strcmp(p, kCanonicalProbePath) == 0;
+}
 
 static void injectLog(const char *msg) {
     FILE *f = fopen("/var/mobile/onInject.log", "a");
@@ -49,7 +57,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     pid_t pid = -1;
     task_t task = MACH_PORT_NULL;
     
-    // Usando os tipos exatos que o shim espera
     mach_vm_address_t dlopen_addr = 0;
     mach_vm_address_t pause_addr = 0;
     mach_vm_address_t path_addr = 0;
@@ -58,7 +65,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     mach_vm_address_t pthread_t_slot = 0;
     
     size_t path_len = 0;
-    mach_vm_size_t stack_size = 0x100000; // tipo exato pra mach_vm_allocate
+    mach_vm_size_t stack_size = 0x100000;
     
     thread_act_t thread = MACH_PORT_NULL;
     kern_return_t kr = KERN_SUCCESS;
@@ -66,14 +73,16 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     char buf[512];
     arm_thread_state64_t state = {0};
 
-    // Variáveis no topo (para o goto não pular inicialização no C++)
     void* set_self = NULL;
     uint64_t v = 0;
     mach_vm_size_t got = 0;
 
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
     if (dylib_path[0] != '/')       { ret = -1; goto out; }
-    if (strcmp(dylib_path, kCanonicalDylibPath) != 0) { ret = -1; goto out; }
+    if (!IsAllowedPath(dylib_path)) {
+        injectLog("injector: path rejeitado (esperado FFOverlay.dylib ou FFOverlay_probe.dylib)");
+        ret = -1; goto out;
+    }
 
     pid = find_pid(target_proc);
     if (pid <= 0 || pid == getpid()) { ret = -1; goto out; }
@@ -96,7 +105,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     if (!dlopen_addr || !pause_addr || !set_self) { ret = -3; goto out; }
 
-    // ---- 1. path da dylib no target ----
+    // 1. path da dylib no target
     path_len = strlen(dylib_path) + 1;
     if (mach_vm_allocate(task, &path_addr, (mach_vm_size_t)path_len, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         ret = -4; goto out;
@@ -106,17 +115,17 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
         ret = -5; goto out;
     }
 
-    // ---- 2. _pthread struct zeroed no target ----
+    // 2. _pthread struct zeroed no target
     if (mach_vm_allocate(task, &pthread_struct_addr, 0x800, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         ret = -6; goto out;
     }
 
-    // ---- 3. slot para o pthread_t devolvido ----
+    // 3. slot para o pthread_t devolvido
     if (mach_vm_allocate(task, &pthread_t_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         ret = -7; goto out;
     }
 
-    // ---- 4. stack da thread ----
+    // 4. stack da thread
     if (mach_vm_allocate(task, &stack_addr, stack_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         ret = -8; goto out;
     }
@@ -125,7 +134,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
         ret = -9; goto out;
     }
 
-    // ---- 5. cria thread crua em cima do stub ----
+    // 5. cria thread crua no stub
     state.__pc = (uint64_t)(uintptr_t)&oll_pthread_bootstrap;
     state.__x[0] = (uint64_t)path_addr;
     state.__x[1] = (uint64_t)pthread_t_slot;
@@ -144,7 +153,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     injectLog("injector: thread criada — stub chamando _pthread_set_self + dlopen");
 
-    // ---- 6. espera o slot do pthread_t mudar (max 10s) ----
+    // 6. espera o slot do pthread_t mudar (max 10s)
     for (int i = 0; i < 100; ++i) {
         usleep(100000);
         got = 0;
@@ -159,7 +168,9 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
         }
     }
     if (v == 0) {
-        injectLog("injector: AVISO — pthread_t nao setado em 10s (probe pode nao ter carregado)");
+        injectLog("injector: AVISO — pthread_t nao setado em 10s");
+        ret = -14;
+        goto out;
     }
 
 out:
