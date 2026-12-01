@@ -1,5 +1,4 @@
 #include "injector.hpp"
-#include "mach_vm_shim.h"
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <mach/thread_act.h>
@@ -62,9 +61,10 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     char buf[512];
     arm_thread_state64_t state = {0};
 
-    // --- VARIAVEIS NO TOPO PRA NAO QUEBRAR O GOTO ---
+    // Variáveis fora do escopo dos goto e com os tipos exatos do mach_vm
     void* set_self = NULL;
     uint64_t v = 0;
+    mach_vm_size_t got = 0;
 
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
     if (dylib_path[0] != '/')       { ret = -1; goto out; }
@@ -142,7 +142,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     // ---- 6. espera o slot do pthread_t mudar (max 10s) ----
     for (int i = 0; i < 100; ++i) {
         usleep(100000);
-        vm_size_t got = 0;
+        got = 0; // reseta o mach_vm_size_t
         if (mach_vm_read_overwrite(task, pthread_t_slot, 8,
                                    (mach_vm_address_t)&v, &got) == KERN_SUCCESS
             && got == 8 && v != 0) {
