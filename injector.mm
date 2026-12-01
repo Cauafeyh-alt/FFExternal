@@ -68,6 +68,9 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     size_t path_len = 0;
     mach_vm_size_t stack_size = 0x100000;
     
+    // Variavel do stub_size movida pro topo para o C++ nao chiar do goto
+    mach_vm_size_t stub_size = (mach_vm_size_t)oll_pthread_bootstrap_size; 
+    
     thread_act_t thread = MACH_PORT_NULL;
     kern_return_t kr = KERN_SUCCESS;
     int ret = 0;
@@ -103,7 +106,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (mach_vm_allocate(task, &path_addr, (mach_vm_size_t)path_len, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -4; goto out; }
     if (mach_vm_write(task, path_addr, (vm_offset_t)dylib_path, (mach_msg_type_number_t)path_len) != KERN_SUCCESS) { ret = -5; goto out; }
 
-    // 2. _pthread struct zeroed (nao usado mas mantido para futura ref)
+    // 2. _pthread struct zeroed
     if (mach_vm_allocate(task, &pthread_struct_addr, 0x800, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
 
     // 3. slot para o pthread_t
@@ -114,7 +117,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (mach_vm_protect(task, stack_addr, stack_size, false, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) { ret = -9; goto out; }
 
     // 5. copia do shellcode para o target
-    mach_vm_size_t stub_size = (mach_vm_size_t)oll_pthread_bootstrap_size;
     if (mach_vm_allocate(task, &stub_remote, stub_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -11; goto out; }
     if (mach_vm_write(task, stub_remote, (vm_offset_t)(uintptr_t)&oll_pthread_bootstrap, (mach_msg_type_number_t)stub_size) != KERN_SUCCESS) { ret = -12; goto out; }
     if (mach_vm_protect(task, stub_remote, stub_size, false, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) { ret = -13; goto out; }
@@ -154,7 +156,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     }
 
 out:
-    if (stub_remote) mach_vm_deallocate(task, stub_remote, (mach_vm_size_t)oll_pthread_bootstrap_size);
+    if (stub_remote) mach_vm_deallocate(task, stub_remote, stub_size);
     if (stack_addr) mach_vm_deallocate(task, stack_addr, stack_size);
     if (pthread_t_slot) mach_vm_deallocate(task, pthread_t_slot, 8);
     if (pthread_struct_addr) mach_vm_deallocate(task, pthread_struct_addr, 0x800);

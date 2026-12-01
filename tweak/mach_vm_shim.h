@@ -49,6 +49,13 @@ kern_return_t mach_vm_region(
     mach_port_t *object_name
 );
 
+// NOVO: declaração do deallocate para o linker não reclamar
+kern_return_t mach_vm_deallocate(
+    vm_map_t target,
+    mach_vm_address_t address,
+    mach_vm_size_t size
+);
+
 #ifdef __cplusplus
 }
 #endif

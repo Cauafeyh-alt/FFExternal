@@ -14,31 +14,40 @@ static float g_screenW = 390.0f;
 static float g_screenH = 844.0f;
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
 
-// --- Escreve o marcador de sucesso da overlay com log de erro ---
+// --- Salva o marcador no Documents do app que carregou a overlay ---
 static void oll_write_ok(void) {
-    FILE *f = fopen("/var/mobile/Library/Preferences/FFOverlay_ok.txt", "w");
-    if (f) { 
-        fprintf(f, "FFOverlay carregou\n"); 
-        fclose(f); 
-        chmod("/var/mobile/Library/Preferences/FFOverlay_ok.txt", 0644); 
-    } else {
-        FILE *log = fopen("/var/mobile/onInject.log", "a");
-        if (log) { fprintf(log, "overlay: falha ao escrever em Preferences (errno=%d: %s)\n", errno, strerror(errno)); fclose(log); }
-    }
-    
-    const char *home = getenv("HOME");
-    if (home) {
-        char path[512];
-        snprintf(path, sizeof(path), "%s/Documents/FFOverlay_ok.txt", home);
-        FILE *f2 = fopen(path, "w");
-        if (f2) { 
-            fprintf(f2, "FFOverlay carregou\n"); 
-            fclose(f2); 
-            chmod(path, 0644); 
-        } else {
-            FILE *log = fopen("/var/mobile/onInject.log", "a");
-            if (log) { fprintf(log, "overlay: falha ao escrever no container (errno=%d: %s)\n", errno, strerror(errno)); fclose(log); }
+    @autoreleasepool {
+        NSArray<NSString *> *documentDirs =
+            NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString *documents = documentDirs.firstObject;
+
+        if (documents.length == 0) {
+            NSLog(@"FFOverlay: diretório Documents indisponível");
+            return;
         }
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSError *error = nil;
+        if (![fm createDirectoryAtPath:documents
+           withIntermediateDirectories:YES
+                            attributes:nil
+                                 error:&error]) {
+            NSLog(@"FFOverlay: não foi possível criar Documents: %@", error);
+            return;
+        }
+
+        NSString *marker = [documents strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"FFOverlay_ok.txt"];
+        NSString *contents = @"FFOverlay carregou\n";
+        if (![contents writeToFile:marker
+                        atomically:YES
+                          encoding:NSUTF8StringEncoding
+                             error:&error]) {
+            NSLog(@"FFOverlay: falha ao gravar %@: %@", marker, error);
+            return;
+        }
+
+        chmod(marker.fileSystemRepresentation, 0644);
+        NSLog(@"FFOverlay: marcador salvo em %@", marker);
     }
 }
 
