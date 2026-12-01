@@ -13,10 +13,11 @@ static const char* kConfigPath = "/var/mobile/FFExternal.plist";
 static const char* kDylibDest  = "/var/mobile/FFOverlay.dylib";
 static const char* kTargetProc = "FreeFire";
 static const char* kTapLog     = "/var/mobile/onInject.log";
+static const char* kProbeOk    = "/var/mobile/Library/Preferences/FFProbe_ok.txt";
+static const char* kProbeTmp   = "/tmp/FFProbe_ok.txt";
 
 static NSString *S(const char *c) { return c ? [NSString stringWithUTF8String:c] : @""; }
 
-// log síncrono, com flush — sobrevive a crash
 static void tapLog(const char *msg) {
     FILE *f = fopen(kTapLog, "a");
     if (!f) return;
@@ -27,10 +28,7 @@ static void tapLog(const char *msg) {
 
 static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errlen) {
     int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        snprintf(errbuf, errlen, "open falhou: %s", strerror(errno));
-        return -1;
-    }
+    if (fd < 0) { snprintf(errbuf, errlen, "open falhou: %s", strerror(errno)); return -1; }
     uint32_t magic = 0;
     size_t got = 0;
     uint8_t *p = (uint8_t *)&magic;
@@ -47,20 +45,14 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
         got += (size_t)n;
     }
     close(fd);
-    if (got < sizeof(magic)) {
-        snprintf(errbuf, errlen, "header incompleto: %zu/%zu bytes (arquivo curto?)",
-                 got, sizeof(magic));
-        return -3;
-    }
-    if (magic != 0xFEEDFACFu) {
-        snprintf(errbuf, errlen, "magic não é Mach-O 64LE: 0x%08x", magic);
-        return -4;
-    }
-    if (access(path, R_OK) != 0) {
-        snprintf(errbuf, errlen, "access R_OK negou: %s", strerror(errno));
-        return -5;
-    }
+    if (got < sizeof(magic)) { snprintf(errbuf, errlen, "header incompleto"); return -3; }
+    if (magic != 0xFEEDFACFu) { snprintf(errbuf, errlen, "magic inválido"); return -4; }
+    if (access(path, R_OK) != 0) { snprintf(errbuf, errlen, "access R_OK negou"); return -5; }
     return 0;
+}
+
+static BOOL probeExists(void) {
+    return access(kProbeOk, F_OK) == 0 || access(kProbeTmp, F_OK) == 0;
 }
 
 @interface OllViewController : UIViewController
@@ -68,6 +60,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 @property (nonatomic, strong) UISlider *slFov, *slSmooth;
 @property (nonatomic, strong) UILabel *lbFovVal, *lbSmoothVal, *lbStatus;
 @property (nonatomic, strong) UIButton *btnInject;
+@property (nonatomic, strong) UIScrollView *scroll;
 @end
 
 @implementation OllViewController
@@ -79,24 +72,24 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.view.backgroundColor = [UIColor colorWithWhite:0.06 alpha:1.0];
     self.title = @"FFExternal";
 
-    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
-    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    scroll.alwaysBounceVertical = YES;
-    [self.view addSubview:scroll];
+    self.scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    self.scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.scroll.alwaysBounceVertical = YES;
+    [self.view addSubview:self.scroll];
 
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12;
     stack.alignment = UIStackViewAlignmentFill;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [scroll addSubview:stack];
+    [self.scroll addSubview:stack];
 
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:scroll.topAnchor constant:24],
-        [stack.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor constant:20],
-        [stack.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor constant:-20],
-        [stack.bottomAnchor constraintEqualToAnchor:scroll.bottomAnchor constant:-24],
-        [stack.widthAnchor constraintEqualToAnchor:scroll.widthAnchor constant:-40],
+        [stack.topAnchor constraintEqualToAnchor:self.scroll.topAnchor constant:24],
+        [stack.leadingAnchor constraintEqualToAnchor:self.scroll.leadingAnchor constant:20],
+        [stack.trailingAnchor constraintEqualToAnchor:self.scroll.trailingAnchor constant:-20],
+        [stack.bottomAnchor constraintEqualToAnchor:self.scroll.bottomAnchor constant:-24],
+        [stack.widthAnchor constraintEqualToAnchor:self.scroll.widthAnchor constant:-40],
     ]];
 
     self.swAimbot    = [self makeSwitchRow:@"Aimbot"        inStack:stack];
@@ -109,7 +102,6 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.swEspHealth = [self makeSwitchRow:@"ESP Health"    inStack:stack];
     self.swEspName   = [self makeSwitchRow:@"ESP Name"      inStack:stack];
 
-    // botão com altura explícita — sem depender de contentEdgeInsets
     self.btnInject = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.btnInject setTitle:@"INJETAR" forState:UIControlStateNormal];
     [self.btnInject setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -118,8 +110,6 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.btnInject.layer.cornerRadius = 10;
     self.btnInject.translatesAutoresizingMaskIntoConstraints = NO;
     [self.btnInject.heightAnchor constraintEqualToConstant:56].active = YES;
-    self.btnInject.userInteractionEnabled = YES;
-    self.btnInject.enabled = YES;
     [self.btnInject addTarget:self action:@selector(onInject) forControlEvents:UIControlEventTouchUpInside];
     [stack addArrangedSubview:self.btnInject];
 
@@ -128,7 +118,6 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.lbStatus.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
     self.lbStatus.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
     self.lbStatus.text = @"status: aguardando";
-    self.lbStatus.userInteractionEnabled = NO;
     [stack addArrangedSubview:self.lbStatus];
 
     [self loadConfig];
@@ -241,38 +230,22 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
         @"aimbot_fov":    @(self.slFov.value),
         @"aimbot_smooth": @(self.slSmooth.value),
     };
-    BOOL ok = [d writeToFile:S(kConfigPath) atomically:YES];
-    if (!ok) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.lbStatus.text = [NSString stringWithFormat:
-                @"falha ao salvar %@ (permissão? space? plist inválido?)",
-                S(kConfigPath)];
-        });
-    }
-    return ok;
+    return [d writeToFile:S(kConfigPath) atomically:YES];
 }
 
-- (NSString *)describeCode:(int)code {
-    switch (code) {
-        case 0:   return @"0 ok — dylib carregada";
-        case -1:  return @"-1 parâmetro inválido ou processo não achado";
-        case -2:  return @"-2 task_for_pid negou (entitlement ou hardened)";
-        case -3:  return @"-3 dlopen addr zero";
-        case -4:  return @"-4 alloc path falhou";
-        case -5:  return @"-5 write path falhou";
-        case -6:  return @"-6 alloc slot falhou";
-        case -7:  return @"-7 write slot falhou";
-        case -8:  return @"-8 alloc shellcode falhou";
-        case -9:  return @"-9 write shellcode falhou";
-        case -10: return @"-10 protect RX shellcode falhou";
-        case -11: return @"-11 alloc stack falhou";
-        case -12: return @"-12 protect RW stack falhou";
-        case -13: return @"-13 thread_create_running falhou";
-        case -14: return @"-14 slot não mudou em 10s (thread não escreveu)";
-        case -15: return @"-15 dlopen executou e retornou NULL (path/codesig/arch)";
-        case -16: return @"-16 dylib carregou, mas thread não morreu confirmada";
-        default:  return [NSString stringWithFormat:@"código desconhecido: %d", code];
-    }
+- (void)scrollToBottom {
+    [self.scroll layoutIfNeeded];
+    CGSize sz = self.scroll.contentSize;
+    CGFloat maxY = sz.height - self.scroll.bounds.size.height;
+    if (maxY < 0) maxY = 0;
+    [self.scroll setContentOffset:CGPointMake(0, maxY) animated:YES];
+}
+
+- (void)setStatus:(NSString *)text {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.lbStatus.text = text;
+        [self scrollToBottom];
+    });
 }
 
 - (BOOL)copyDylibToDest:(NSError **)err {
@@ -286,14 +259,10 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     NSString *dst = S(kDylibDest);
     [fm removeItemAtPath:dst error:nil];
     NSError *e = nil;
-    if (![fm copyItemAtPath:src toPath:dst error:&e]) {
-        if (err) *err = e;
-        return NO;
-    }
+    if (![fm copyItemAtPath:src toPath:dst error:&e]) { if (err) *err = e; return NO; }
     if (chmod(kDylibDest, 0644) != 0) {
         if (err) *err = [NSError errorWithDomain:@"FF" code:101
-                                        userInfo:@{NSLocalizedDescriptionKey:
-                                            [NSString stringWithFormat:@"chmod falhou: %s", strerror(errno)]}];
+                                        userInfo:@{NSLocalizedDescriptionKey: @"chmod falhou"}];
         return NO;
     }
     char eb[256] = {0};
@@ -309,37 +278,52 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 - (void)onInject {
     tapLog("onInject: handler disparou");
     self.btnInject.enabled = NO;
-    self.lbStatus.text = @"copiando dylib...";
-    tapLog("onInject: label atualizado pra 'copiando dylib...'");
+
+    // limpa o arquivo antigo do probe pra saber se apareceu um NOVO
+    unlink(kProbeOk);
+    unlink(kProbeTmp);
+
+    [self setStatus:@"copiando dylib..."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        tapLog("onInject bg: thread background iniciou");
-        NSString *log = @"";
+        tapLog("onInject bg: iniciou");
         NSError *cpErr = nil;
         if (![self copyDylibToDest:&cpErr]) {
-            NSString *msg = [NSString stringWithFormat:@"falha no pre-flight local: %@",
+            NSString *msg = [NSString stringWithFormat:@"preflight falhou: %@",
                              cpErr.localizedDescription ?: @"desconhecido"];
             tapLog([msg UTF8String]);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.lbStatus.text = msg;
-                self.btnInject.enabled = YES;
-            });
+            [self setStatus:msg];
+            dispatch_async(dispatch_get_main_queue(), ^{ self.btnInject.enabled = YES; });
             return;
         }
         tapLog("onInject bg: preflight ok, chamando oll_inject");
-        log = [log stringByAppendingString:@"pre-flight local ok (este app lê)\n"];
 
         int r = oll_inject(kTargetProc, kDylibDest);
         char buf[128];
         snprintf(buf, sizeof(buf), "onInject bg: oll_inject retornou %d", r);
         tapLog(buf);
-        log = [log stringByAppendingFormat:@"oll_inject = %d\n%@", r, [self describeCode:r]];
 
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.lbStatus.text = log;
-            self.btnInject.enabled = YES;
-            tapLog("onInject: label final setado");
-        });
+        // polling do arquivo de prova por até 10s
+        BOOL loaded = NO;
+        for (int i = 0; i < 100; ++i) {
+            if (probeExists()) { loaded = YES; break; }
+            usleep(100000);
+        }
+        snprintf(buf, sizeof(buf), "onInject bg: probe existe = %d", loaded);
+        tapLog(buf);
+
+        NSString *final;
+        if (loaded) {
+            final = [NSString stringWithFormat:@"DYLIB CARREGOU (probe ok)\noll_inject = %d", r];
+        } else {
+            if (r == 0) {
+                final = @"thread criada, mas probe não escreveu em 10s\n(olhar crash log)";
+            } else {
+                final = [NSString stringWithFormat:@"FALHOU\noll_inject = %d", r];
+            }
+        }
+        [self setStatus:final];
+        dispatch_async(dispatch_get_main_queue(), ^{ self.btnInject.enabled = YES; });
     });
 }
 
@@ -351,7 +335,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 
 @implementation OllAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
-    tapLog("--- app delegate: didFinishLaunching ---");
+    tapLog("--- didFinishLaunching ---");
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     OllViewController *vc = [[OllViewController alloc] init];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
