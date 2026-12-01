@@ -15,8 +15,7 @@ static const char* kConfigPath = "/var/mobile/FFExternal.plist";
 static const char* kDylibDest  = "/var/mobile/FFOverlay.dylib";
 static const char* kTargetProc = "FreeFire";
 static const char* kTapLog     = "/var/mobile/onInject.log";
-static const char* kProbeOk    = "/var/mobile/Library/Preferences/FFProbe_ok.txt";
-static const char* kProbeTmp   = "/tmp/FFProbe_ok.txt";
+static const char* kOverlayOk  = "/var/mobile/Library/Preferences/FFOverlay_ok.txt";
 static const char* kFFBundleID = "com.dts.freefireth";
 
 static NSString *S(const char *c) { return c ? [NSString stringWithUTF8String:c] : @""; }
@@ -48,40 +47,36 @@ static pid_t find_pid_named(const char* name) {
     return pid;
 }
 
-static BOOL probeExistsInTargetContainer(void) {
+static BOOL overlayExistsInTargetContainer(void) {
     if (find_pid_named(kTargetProc) <= 0) return NO;
 
     NSString *base = @"/var/mobile/Containers/Data/Application";
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString*> *uuids = [fm contentsOfDirectoryAtPath:base error:nil];
     for (NSString *u in uuids) {
-        NSString *dir  = [NSString stringWithFormat:@"%@/%@", base, u];
-        NSString *meta = [NSString stringWithFormat:@"%@/.com.apple.mobile_container_manager.metadata.plist", dir];
+        NSString *dir  = [base strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:u];
+        NSString *meta = [dir  strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@".com.apple.mobile_container_manager.metadata.plist"];
         NSDictionary *m = [NSDictionary dictionaryWithContentsOfFile:meta];
         if (!m) continue;
         NSString *ident = m[@"MCMMetadataIdentifier"];
         if (![ident isEqualToString:S(kFFBundleID)]) continue;
 
-        NSString *probe = [NSString stringWithFormat:@"%@/Documents/FFProbe_ok.txt", dir];
+        NSString *probe = [dir strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"Documents/FFOverlay_ok.txt"];
         if (access([probe UTF8String], F_OK) == 0) {
-            tapLog("probe: achado no container do FF");
+            tapLog("overlay: achada no container do FF");
             return YES;
         }
     }
     return NO;
 }
 
-static BOOL probeExists(void) {
-    if (access(kProbeOk,  F_OK) == 0) {
-        tapLog("probe: achado em kProbeOk");
+static BOOL overlayExists(void) {
+    if (access(kOverlayOk, F_OK) == 0) {
+        tapLog("overlay: achada em Preferences");
         return YES;
     }
-    if (access(kProbeTmp, F_OK) == 0) {
-        tapLog("probe: achado em kProbeTmp");
-        return YES;
-    }
-    if (probeExistsInTargetContainer()) return YES;
-    tapLog("probe: NÃO achado em nenhum caminho");
+    if (overlayExistsInTargetContainer()) return YES;
+    tapLog("overlay: NÃO achada em nenhum caminho");
     return NO;
 }
 
@@ -334,8 +329,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     tapLog("onInject: handler disparou");
     self.btnInject.enabled = NO;
 
-    unlink(kProbeOk);
-    unlink(kProbeTmp);
+    unlink(kOverlayOk);
 
     [self setStatus:@"copiando dylib..."];
 
@@ -359,18 +353,18 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 
         BOOL loaded = NO;
         for (int i = 0; i < 100; ++i) {
-            if (probeExists()) { loaded = YES; break; }
+            if (overlayExists()) { loaded = YES; break; }
             usleep(100000);
         }
-        snprintf(buf, sizeof(buf), "onInject bg: probe existe = %d", loaded);
+        snprintf(buf, sizeof(buf), "onInject bg: overlay existe = %d", loaded);
         tapLog(buf);
 
         NSString *final;
         if (loaded) {
-            final = [NSString stringWithFormat:@"DYLIB CARREGOU (probe ok)\noll_inject = %d", r];
+            final = [NSString stringWithFormat:@"OVERLAY CARREGOU (sucesso)\noll_inject = %d", r];
         } else {
             if (r == 0) {
-                final = @"thread criada, mas probe não escreveu em 10s\n(olhar crash log)";
+                final = @"thread criada, mas overlay não escreveu em 10s\n(olhar crash log)";
             } else {
                 final = [NSString stringWithFormat:@"FALHOU\noll_inject = %d", r];
             }
