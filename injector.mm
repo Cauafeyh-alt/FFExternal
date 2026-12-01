@@ -1,8 +1,5 @@
-// injector.mm — Mach thread + dlopen remoto com TSD inicializado.
-// Correção 1: thread crua passa por _pthread_set_self antes de dlopen.
-// Correção 3: registra dylib carregada para polling pós-injeção.
-
 #include "injector.hpp"
+#include "mach_vm_shim.h"
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <mach/thread_act.h>
@@ -14,18 +11,7 @@
 #include <unistd.h>
 #include <dlfcn.h>
 
-extern "C" {
-    kern_return_t mach_vm_allocate(vm_map_t, mach_vm_address_t*, mach_vm_size_t, int);
-    kern_return_t mach_vm_write(vm_map_t, mach_vm_address_t, vm_offset_t, mach_msg_type_number_t);
-    kern_return_t mach_vm_protect(vm_map_t, mach_vm_address_t, mach_vm_size_t, boolean_t, vm_prot_t);
-    kern_return_t mach_vm_deallocate(vm_map_t, mach_vm_address_t, mach_vm_size_t);
-    void oll_pthread_bootstrap(void*, void*, void*, void*, void*);
-}
-
-// Endereço do stub, resolvido em runtime pelo dlsym do próprio injetor.
-static void* stub_addr(void) {
-    return (void*)&oll_pthread_bootstrap;
-}
+extern "C" void oll_pthread_bootstrap(void*, void*, void*, void*, void*);
 
 static const char* kCanonicalDylibPath = "/var/mobile/FFOverlay.dylib";
 
@@ -51,7 +37,6 @@ static pid_t find_pid(const char* name) {
     return pid;
 }
 
-// _pthread_set_self é privado; resolver via dlopen no libsystem_pthread.
 static void* resolve_pthread_set_self(void) {
     void *h = dlopen("/usr/lib/system/libsystem_pthread.dylib", RTLD_NOW);
     if (!h) return NULL;
@@ -77,6 +62,10 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     char buf[512];
     arm_thread_state64_t state = {0};
 
+    // --- VARIAVEIS NO TOPO PRA NAO QUEBRAR O GOTO ---
+    void* set_self = NULL;
+    uint64_t v = 0;
+
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
     if (dylib_path[0] != '/')       { ret = -1; goto out; }
     if (strcmp(dylib_path, kCanonicalDylibPath) != 0) { ret = -1; goto out; }
@@ -90,14 +79,14 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     dlopen_addr = (mach_vm_address_t)(uintptr_t)dlsym(RTLD_DEFAULT, "dlopen");
     pause_addr  = (mach_vm_address_t)(uintptr_t)dlsym(RTLD_DEFAULT, "pause");
-    void* set_self = resolve_pthread_set_self();
+    set_self    = resolve_pthread_set_self();
 
     snprintf(buf, sizeof(buf),
              "injector: dlopen=0x%llx pause=0x%llx set_self=0x%llx stub=0x%llx",
              (unsigned long long)dlopen_addr,
              (unsigned long long)pause_addr,
              (unsigned long long)(uintptr_t)set_self,
-             (unsigned long long)(uintptr_t)stub_addr());
+             (unsigned long long)(uintptr_t)&oll_pthread_bootstrap);
     injectLog(buf);
 
     if (!dlopen_addr || !pause_addr || !set_self) { ret = -3; goto out; }
@@ -113,8 +102,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     }
 
     // ---- 2. _pthread struct zeroed no target ----
-    // iOS 15 _pthread é ~0x700 bytes; 0x800 cobre com folga.
-    // VM_ALLOCATE entrega página zeroed — memset implícito.
     if (mach_vm_allocate(task, &pthread_struct_addr, 0x800, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         ret = -6; goto out;
     }
@@ -134,14 +121,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     }
 
     // ---- 5. cria thread crua em cima do stub ----
-    // x0 = path          (arg 1: path da dylib)
-    // x1 = pthread_t_slot(arg 2: &pthread_t)
-    // x2 = set_self      (arg 3: _pthread_set_self)
-    // x3 = dlopen_addr   (arg 4: dlopen)
-    // x4 = pause_addr    (arg 5: pause)
-    // sp = topo do stack
-    // lr = pause_addr    (fallback caso o stub retorne — não deve)
-    state.__pc = (uint64_t)(uintptr_t)stub_addr();
+    state.__pc = (uint64_t)(uintptr_t)&oll_pthread_bootstrap;
     state.__x[0] = (uint64_t)path_addr;
     state.__x[1] = (uint64_t)pthread_t_slot;
     state.__x[2] = (uint64_t)(uintptr_t)set_self;
@@ -160,26 +140,21 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     injectLog("injector: thread criada — stub chamando _pthread_set_self + dlopen");
 
     // ---- 6. espera o slot do pthread_t mudar (max 10s) ----
-    // Se _pthread_set_self rodou, o slot vira != 0.
-    // Se o ctor da dylib rodou, FFProbe_ok aparece — polling extra no chamador.
-    {
-        uint64_t v = 0;
-        for (int i = 0; i < 100; ++i) {
-            usleep(100000);
-            vm_size_t got = 0;
-            if (mach_vm_read_overwrite(task, pthread_t_slot, 8,
-                                       (mach_vm_address_t)&v, &got) == KERN_SUCCESS
-                && got == 8 && v != 0) {
-                snprintf(buf, sizeof(buf),
-                         "injector: pthread_t setado (0x%llx) — bootstrap OK",
-                         (unsigned long long)v);
-                injectLog(buf);
-                break;
-            }
+    for (int i = 0; i < 100; ++i) {
+        usleep(100000);
+        vm_size_t got = 0;
+        if (mach_vm_read_overwrite(task, pthread_t_slot, 8,
+                                   (mach_vm_address_t)&v, &got) == KERN_SUCCESS
+            && got == 8 && v != 0) {
+            snprintf(buf, sizeof(buf),
+                     "injector: pthread_t setado (0x%llx) — bootstrap OK",
+                     (unsigned long long)v);
+            injectLog(buf);
+            break;
         }
-        if (v == 0) {
-            injectLog("injector: AVISO — pthread_t não setado em 10s (probe pode não ter carregado)");
-        }
+    }
+    if (v == 0) {
+        injectLog("injector: AVISO — pthread_t nao setado em 10s (probe pode nao ter carregado)");
     }
 
 out:
