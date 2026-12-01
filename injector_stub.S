@@ -13,13 +13,12 @@ _oll_pthread_bootstrap:
     stp     x19, x20, [sp, #-16]!
     stp     x21, x22, [sp, #-16]!
 
-    mov     x19, x0                 // path
-    mov     x20, x1                 // pthread_t_ptr
+    mov     x19, x1                 // path
     mov     x21, x3                 // dlopen
     mov     x22, x4                 // pause
 
-    mov     x0, x20
-    blr     x2                      // _pthread_set_self(pthread_t_ptr)
+    // x0 JÁ CONTÉM a _pthread struct de 0x800 bytes (vindo do injetor)
+    blr     x2                      // _pthread_set_self(pthread_struct_addr)
 
     mov     x0, x19
     mov     w1, #2                  // RTLD_NOW
