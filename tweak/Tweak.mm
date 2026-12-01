@@ -14,41 +14,22 @@ static float g_screenW = 390.0f;
 static float g_screenH = 844.0f;
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
 
-// --- Salva o marcador no Documents do app que carregou a overlay ---
 static void oll_write_ok(void) {
+    FILE *f = fopen("/var/mobile/Library/Preferences/FFOverlay_ok.txt", "w");
+    if (f) {
+        fprintf(f, "FFOverlay carregou\n");
+        fclose(f);
+        chmod("/var/mobile/Library/Preferences/FFOverlay_ok.txt", 0644);
+    }
+    
     @autoreleasepool {
-        NSArray<NSString *> *documentDirs =
-            NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSArray<NSString *> *documentDirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         NSString *documents = documentDirs.firstObject;
-
-        if (documents.length == 0) {
-            NSLog(@"FFOverlay: diretório Documents indisponível");
-            return;
+        if (documents.length > 0) {
+            NSString *marker = [NSString stringWithFormat:@"%@/FFOverlay_ok.txt", documents];
+            [@"FFOverlay carregou\n" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            chmod([marker UTF8String], 0644);
         }
-
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSError *error = nil;
-        if (![fm createDirectoryAtPath:documents
-           withIntermediateDirectories:YES
-                            attributes:nil
-                                 error:&error]) {
-            NSLog(@"FFOverlay: não foi possível criar Documents: %@", error);
-            return;
-        }
-
-        // Usando stringWithFormat para evitar a substituição bugada do editor
-        NSString *marker = [NSString stringWithFormat:@"%@/FFOverlay_ok.txt", documents];
-        NSString *contents = @"FFOverlay carregou\n";
-        if (![contents writeToFile:marker
-                        atomically:YES
-                          encoding:NSUTF8StringEncoding
-                             error:&error]) {
-            NSLog(@"FFOverlay: falha ao gravar %@: %@", marker, error);
-            return;
-        }
-
-        chmod(marker.fileSystemRepresentation, 0644);
-        NSLog(@"FFOverlay: marcador salvo em %@", marker);
     }
 }
 
@@ -177,7 +158,6 @@ static void oll_boot_overlay(void) {
 
     FFSyncConfigLoop();
     
-    // Avisa o app que a overlay real subiu
     oll_write_ok();
 }
 

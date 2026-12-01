@@ -100,7 +100,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 @interface OllViewController : UIViewController
 @property (nonatomic, strong) UISwitch *swAimbot, *swEspBox, *swEspLine, *swEspHealth, *swEspName;
 @property (nonatomic, strong) UISlider *slFov, *slSmooth;
-@property (nonatomic, strong) UILabel *lbStatus;
+@property (nonatomic, strong) UILabel *lbFovVal, *lbSmoothVal, *lbStatus;
 @property (nonatomic, strong) UIButton *btnInject;
 @property (nonatomic, strong) UIScrollView *scroll;
 @end
@@ -131,12 +131,23 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
         [stack.widthAnchor constraintEqualToAnchor:self.scroll.widthAnchor constant:-40],
     ]];
 
+    self.swAimbot    = [self makeSwitchRow:@"Aimbot"        inStack:stack];
+    self.slFov       = [self makeSliderRow:@"Aimbot FOV"    inStack:stack min:10 max:360 value:150];
+    self.lbFovVal    = [self lastValueLabelForSlider:self.slFov];
+    self.slSmooth    = [self makeSliderRow:@"Aimbot Smooth" inStack:stack min:1  max:20  value:2];
+    self.lbSmoothVal = [self lastValueLabelForSlider:self.slSmooth];
+    self.swEspBox    = [self makeSwitchRow:@"ESP Box"       inStack:stack];
+    self.swEspLine   = [self makeSwitchRow:@"ESP Line"      inStack:stack];
+    self.swEspHealth = [self makeSwitchRow:@"ESP Health"    inStack:stack];
+    self.swEspName   = [self makeSwitchRow:@"ESP Name"      inStack:stack];
+
     self.btnInject = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.btnInject setTitle:@"INJETAR OVERLAY" forState:UIControlStateNormal];
     [self.btnInject setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     self.btnInject.titleLabel.font = [UIFont boldSystemFontOfSize:18];
     self.btnInject.backgroundColor = [UIColor colorWithRed:0.85 green:0.20 blue:0.35 alpha:1.0];
     self.btnInject.layer.cornerRadius = 10;
+    self.btnInject.translatesAutoresizingMaskIntoConstraints = NO;
     [self.btnInject.heightAnchor constraintEqualToConstant:56].active = YES;
     [self.btnInject addTarget:self action:@selector(onInject) forControlEvents:UIControlEventTouchUpInside];
     [stack addArrangedSubview:self.btnInject];
@@ -147,6 +158,118 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.lbStatus.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
     self.lbStatus.text = @"status: aguardando";
     [stack addArrangedSubview:self.lbStatus];
+
+    [self loadConfig];
+    [self hookControls];
+}
+
+- (UISwitch *)makeSwitchRow:(NSString *)title inStack:(UIStackView *)stack {
+    UIView *row = [[UIView alloc] init];
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.text = title;
+    lbl.textColor = [UIColor whiteColor];
+    lbl.font = [UIFont systemFontOfSize:16];
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:lbl];
+    [row addSubview:sw];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.heightAnchor constraintEqualToConstant:36],
+        [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [lbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [sw.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+    ]];
+    [stack addArrangedSubview:row];
+    return sw;
+}
+
+- (UISlider *)makeSliderRow:(NSString *)title inStack:(UIStackView *)stack
+                        min:(float)mn max:(float)mx value:(float)v {
+    UIView *row = [[UIView alloc] init];
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.text = title;
+    lbl.textColor = [UIColor whiteColor];
+    lbl.font = [UIFont systemFontOfSize:16];
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *val = [[UILabel alloc] init];
+    val.text = [NSString stringWithFormat:@"%.0f", v];
+    val.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
+    val.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+    val.tag = 0xFEED;
+    val.textAlignment = NSTextAlignmentRight;
+    val.translatesAutoresizingMaskIntoConstraints = NO;
+    UISlider *sl = [[UISlider alloc] init];
+    sl.minimumValue = mn; sl.maximumValue = mx; sl.value = v;
+    sl.translatesAutoresizingMaskIntoConstraints = NO;
+    [sl addTarget:self action:@selector(onSliderChange:) forControlEvents:UIControlEventValueChanged];
+    [row addSubview:lbl]; [row addSubview:val]; [row addSubview:sl];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.heightAnchor constraintEqualToConstant:64],
+        [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [lbl.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [val.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [val.centerYAnchor constraintEqualToAnchor:lbl.centerYAnchor],
+        [val.widthAnchor constraintEqualToConstant:60],
+        [sl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [sl.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [sl.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+    ]];
+    [stack addArrangedSubview:row];
+    return sl;
+}
+
+- (UILabel *)lastValueLabelForSlider:(UISlider *)sl {
+    UIView *row = sl.superview;
+    for (UIView *v in row.subviews) if (v.tag == 0xFEED) return (UILabel *)v;
+    return nil;
+}
+
+- (void)onSliderChange:(UISlider *)sl {
+    UIView *row = sl.superview;
+    for (UIView *v in row.subviews) {
+        if (v.tag == 0xFEED) {
+            ((UILabel *)v).text = [NSString stringWithFormat:@"%.0f", sl.value];
+            break;
+        }
+    }
+    [self saveConfig];
+}
+
+- (void)hookControls {
+    for (UISwitch *sw in @[self.swAimbot, self.swEspBox, self.swEspLine, self.swEspHealth, self.swEspName]) {
+        [sw addTarget:self action:@selector(onToggle) forControlEvents:UIControlEventValueChanged];
+    }
+}
+
+- (void)onToggle { [self saveConfig]; }
+
+- (void)loadConfig {
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:S(kConfigPath)];
+    if (!d) return;
+    self.swAimbot.on    = [d[@"aimbot"]     boolValue];
+    self.swEspBox.on    = [d[@"esp_box"]    boolValue];
+    self.swEspLine.on   = [d[@"esp_line"]   boolValue];
+    self.swEspHealth.on = [d[@"esp_health"] boolValue];
+    self.swEspName.on   = [d[@"esp_name"]   boolValue];
+    if (d[@"aimbot_fov"])    self.slFov.value    = [d[@"aimbot_fov"]    floatValue];
+    if (d[@"aimbot_smooth"]) self.slSmooth.value = [d[@"aimbot_smooth"] floatValue];
+    self.lbFovVal.text    = [NSString stringWithFormat:@"%.0f", self.slFov.value];
+    self.lbSmoothVal.text = [NSString stringWithFormat:@"%.0f", self.slSmooth.value];
+}
+
+- (BOOL)saveConfig {
+    NSDictionary *d = @{
+        @"aimbot":        @(self.swAimbot.on),
+        @"esp_box":       @(self.swEspBox.on),
+        @"esp_line":      @(self.swEspLine.on),
+        @"esp_health":    @(self.swEspHealth.on),
+        @"esp_name":      @(self.swEspName.on),
+        @"aimbot_fov":    @(self.slFov.value),
+        @"aimbot_smooth": @(self.slSmooth.value),
+    };
+    return [d writeToFile:S(kConfigPath) atomically:YES];
 }
 
 - (NSString *)readInjectLog {
@@ -166,7 +289,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     tapLog("onInject: handler disparou");
     self.btnInject.enabled = NO;
     unlink(kOverlayOk);
-    self.lbStatus.text = @"copiando dylib pro container do FF...";
+    [self updateStatus:@"copiando dylib pro container do FF..."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *ffDir = findFFContainer();
