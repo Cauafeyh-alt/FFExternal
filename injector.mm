@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include <dlfcn.h>
 
-extern "C" void oll_pthread_bootstrap(void*, void*, void*, void*, void*);
+extern "C" void oll_pthread_bootstrap(void*, void*, void*, void*, void*, void*);
 extern "C" uint64_t oll_pthread_bootstrap_size;
 
 static const char* kCanonicalDylibPath = "/var/mobile/FFOverlay.dylib";
@@ -63,6 +63,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     mach_vm_address_t pthread_struct_addr = 0;
     mach_vm_address_t stack_addr = 0;
     mach_vm_address_t stub_remote = 0;
+    mach_vm_address_t dlopen_slot = 0;
     
     size_t path_len = 0;
     mach_vm_size_t stack_size = 0x100000;
@@ -75,6 +76,8 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     arm_thread_state64_t state = {0};
 
     void* set_self = NULL;
+    uint64_t v = 0;
+    mach_vm_size_t got = 0;
 
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
     if (dylib_path[0] != '/')       { ret = -1; goto out; }
@@ -110,38 +113,46 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (mach_vm_write(task, stub_remote, (vm_offset_t)(uintptr_t)&oll_pthread_bootstrap, (mach_msg_type_number_t)stub_size) != KERN_SUCCESS) { ret = -12; goto out; }
     if (mach_vm_protect(task, stub_remote, stub_size, false, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) { ret = -13; goto out; }
 
-    // 5. thread setup
+    // 5. slot para o dlopen
+    if (mach_vm_allocate(task, &dlopen_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
+
+    // 6. thread setup (x5 agora é o dlopen_slot)
     state.__pc = (uint64_t)stub_remote;
     state.__x[0] = (uint64_t)pthread_struct_addr;
     state.__x[1] = (uint64_t)path_addr;
     state.__x[2] = (uint64_t)(uintptr_t)set_self;
     state.__x[3] = (uint64_t)dlopen_addr;
     state.__x[4] = (uint64_t)pause_addr;
+    state.__x[5] = (uint64_t)dlopen_slot;
     state.__sp = (uint64_t)(stack_addr + stack_size - 64);
     state.__lr = (uint64_t)pause_addr;
 
     kr = thread_create_running(task, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT, &thread);
     if (kr != KERN_SUCCESS || thread == MACH_PORT_NULL) { thread = MACH_PORT_NULL; ret = -10; goto out; }
 
-    injectLog("injector: thread criada — corrigido ponteiro _pthread_set_self");
+    injectLog("injector: thread criada — aguardando dlopen...");
 
-    // 6. Pausa de 1s pra ver se a thread não crashou o app
-    sleep(1); 
-    
-    // Testa se o processo ainda está vivo
-    if (kill(pid, 0) != 0) {
-        injectLog("injector: AVISO — Free Fire morreu (kill(pid) falhou)");
-        ret = -14;
-        goto out;
+    // 7. polling do dlopen_result
+    for (int i = 0; i < 50; ++i) { // 5 segundos
+        usleep(100000);
+        got = 0;
+        if (mach_vm_read_overwrite(task, dlopen_slot, 8, (mach_vm_address_t)&v, &got) == KERN_SUCCESS && got == 8 && v != 0) {
+            snprintf(buf, sizeof(buf), "injector: dlopen retornou handle 0x%llx", (unsigned long long)v);
+            injectLog(buf);
+            ret = 0;
+            goto out;
+        }
     }
-    
-    injectLog("injector: Free Fire sobreviveu ao dlopen (pthread_t n/ monitorado)");
+
+    injectLog("injector: dlopen falhou ou deu timeout");
+    ret = -15;
 
 out:
     if (stub_remote) mach_vm_deallocate(task, stub_remote, stub_size);
     if (stack_addr) mach_vm_deallocate(task, stack_addr, stack_size);
     if (pthread_struct_addr) mach_vm_deallocate(task, pthread_struct_addr, 0x800);
     if (path_addr) mach_vm_deallocate(task, path_addr, (mach_vm_size_t)path_len);
+    if (dlopen_slot) mach_vm_deallocate(task, dlopen_slot, 8);
 
     if (thread != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), thread);
     if (task != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), task);
