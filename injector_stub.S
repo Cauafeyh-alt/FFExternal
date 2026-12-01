@@ -2,11 +2,14 @@
     .align 4
     .global _oll_pthread_bootstrap
     .private_extern _oll_pthread_bootstrap
+    .global _oll_pthread_bootstrap_end
+    .private_extern _oll_pthread_bootstrap_end
+    .global _oll_pthread_bootstrap_size
+    .private_extern _oll_pthread_bootstrap_size
 
 _oll_pthread_bootstrap:
     stp     x29, x30, [sp, #-16]!
     mov     x29, sp
-
     stp     x19, x20, [sp, #-16]!
     stp     x21, x22, [sp, #-16]!
 
@@ -28,3 +31,10 @@ _oll_pthread_bootstrap:
     ldp     x19, x20, [sp], #16
     ldp     x29, x30, [sp], #16
     ret
+_oll_pthread_bootstrap_end:
+
+    .data
+    .align 3
+    .global _oll_pthread_bootstrap_size
+_oll_pthread_bootstrap_size:
+    .quad (_oll_pthread_bootstrap_end - _oll_pthread_bootstrap)

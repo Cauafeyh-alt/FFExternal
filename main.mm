@@ -300,6 +300,22 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     });
 }
 
+- (NSString *)readInjectLog {
+    NSString *path = S(kTapLog);
+    NSString *content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!content) return @"(log vazio)";
+    NSArray *lines = [content componentsSeparatedByString:@"\n"];
+    NSUInteger count = lines.count;
+    NSUInteger start = count > 6 ? count - 6 : 0;
+    NSMutableString *last = [NSMutableString string];
+    for (NSUInteger i = start; i < count; i++) {
+        if ([lines[i] length] > 0) {
+            [last appendFormat:@"%@\n", lines[i]];
+        }
+    }
+    return last;
+}
+
 - (BOOL)copyDylibToDest:(NSError **)err {
     NSString *src = [[NSBundle mainBundle] pathForResource:@"FFOverlay" ofType:@"dylib"];
     if (!src) {
@@ -364,16 +380,18 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
         NSString *final;
         if (loaded) {
             final = [NSString stringWithFormat:@"OVERLAY CARREGOU\noll_inject = %d", r];
+        } else if (r == -14) {
+            final = @"bootstrap NÃO completou em 10s (-14)\n(olhar crash log)";
+        } else if (r == 0) {
+            final = @"thread criada, mas dylib não escreveu em 10s\n(olhar crash log)";
         } else {
-            if (r == 0) {
-                final = @"thread criada, mas dylib não escreveu em 10s\n(olhar crash log)";
-            } else if (r == -14) {
-                final = @"bootstrap NÃO completou em 10s (-14)\n(look at crash log)";
-            } else {
-                final = [NSString stringWithFormat:@"FALHOU\noll_inject = %d", r];
-            }
+            final = [NSString stringWithFormat:@"FALHOU\noll_inject = %d", r];
         }
-        [self setStatus:final];
+
+        NSString *logs = [self readInjectLog];
+        NSString *output = [NSString stringWithFormat:@"%@\n\n--- LOG ---\n%@", final, logs];
+
+        [self setStatus:output];
         dispatch_async(dispatch_get_main_queue(), ^{ self.btnInject.enabled = YES; });
     });
 }

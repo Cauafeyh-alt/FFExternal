@@ -12,10 +12,10 @@
 #include <dlfcn.h>
 
 extern "C" void oll_pthread_bootstrap(void*, void*, void*, void*, void*);
+extern "C" uint64_t oll_pthread_bootstrap_size;
 
-// Agora aceita tanto a dylib real quanto a probe
-static const char* kCanonicalDylibPath      = "/var/mobile/FFOverlay.dylib";
-static const char* kCanonicalProbePath      = "/var/mobile/FFOverlay_probe.dylib";
+static const char* kCanonicalDylibPath = "/var/mobile/FFOverlay.dylib";
+static const char* kCanonicalProbePath = "/var/mobile/FFOverlay_probe.dylib";
 
 static bool IsAllowedPath(const char* p) {
     if (!p) return false;
@@ -63,6 +63,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     mach_vm_address_t pthread_struct_addr = 0;
     mach_vm_address_t stack_addr = 0;
     mach_vm_address_t pthread_t_slot = 0;
+    mach_vm_address_t stub_remote = 0;
     
     size_t path_len = 0;
     mach_vm_size_t stack_size = 0x100000;
@@ -80,7 +81,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
     if (dylib_path[0] != '/')       { ret = -1; goto out; }
     if (!IsAllowedPath(dylib_path)) {
-        injectLog("injector: path rejeitado (esperado FFOverlay.dylib ou FFOverlay_probe.dylib)");
+        injectLog("injector: path rejeitado");
         ret = -1; goto out;
     }
 
@@ -95,47 +96,34 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     pause_addr  = (mach_vm_address_t)(uintptr_t)dlsym(RTLD_DEFAULT, "pause");
     set_self    = resolve_pthread_set_self();
 
-    snprintf(buf, sizeof(buf),
-             "injector: dlopen=0x%llx pause=0x%llx set_self=0x%llx stub=0x%llx",
-             (unsigned long long)dlopen_addr,
-             (unsigned long long)pause_addr,
-             (unsigned long long)(uintptr_t)set_self,
-             (unsigned long long)(uintptr_t)&oll_pthread_bootstrap);
-    injectLog(buf);
-
     if (!dlopen_addr || !pause_addr || !set_self) { ret = -3; goto out; }
 
     // 1. path da dylib no target
     path_len = strlen(dylib_path) + 1;
-    if (mach_vm_allocate(task, &path_addr, (mach_vm_size_t)path_len, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
-        ret = -4; goto out;
-    }
-    if (mach_vm_write(task, path_addr, (vm_offset_t)dylib_path,
-                      (mach_msg_type_number_t)path_len) != KERN_SUCCESS) {
-        ret = -5; goto out;
-    }
+    if (mach_vm_allocate(task, &path_addr, (mach_vm_size_t)path_len, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -4; goto out; }
+    if (mach_vm_write(task, path_addr, (vm_offset_t)dylib_path, (mach_msg_type_number_t)path_len) != KERN_SUCCESS) { ret = -5; goto out; }
 
-    // 2. _pthread struct zeroed no target
-    if (mach_vm_allocate(task, &pthread_struct_addr, 0x800, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
-        ret = -6; goto out;
-    }
+    // 2. _pthread struct zeroed (nao usado mas mantido para futura ref)
+    if (mach_vm_allocate(task, &pthread_struct_addr, 0x800, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
 
-    // 3. slot para o pthread_t devolvido
-    if (mach_vm_allocate(task, &pthread_t_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
-        ret = -7; goto out;
-    }
+    // 3. slot para o pthread_t
+    if (mach_vm_allocate(task, &pthread_t_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -7; goto out; }
 
-    // 4. stack da thread
-    if (mach_vm_allocate(task, &stack_addr, stack_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
-        ret = -8; goto out;
-    }
-    if (mach_vm_protect(task, stack_addr, stack_size, false,
-                        VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
-        ret = -9; goto out;
-    }
+    // 4. stack
+    if (mach_vm_allocate(task, &stack_addr, stack_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -8; goto out; }
+    if (mach_vm_protect(task, stack_addr, stack_size, false, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) { ret = -9; goto out; }
 
-    // 5. cria thread crua no stub
-    state.__pc = (uint64_t)(uintptr_t)&oll_pthread_bootstrap;
+    // 5. copia do shellcode para o target
+    mach_vm_size_t stub_size = (mach_vm_size_t)oll_pthread_bootstrap_size;
+    if (mach_vm_allocate(task, &stub_remote, stub_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -11; goto out; }
+    if (mach_vm_write(task, stub_remote, (vm_offset_t)(uintptr_t)&oll_pthread_bootstrap, (mach_msg_type_number_t)stub_size) != KERN_SUCCESS) { ret = -12; goto out; }
+    if (mach_vm_protect(task, stub_remote, stub_size, false, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) { ret = -13; goto out; }
+
+    snprintf(buf, sizeof(buf), "injector: stub copiado no target=0x%llx size=%llu", (unsigned long long)stub_remote, (unsigned long long)stub_size);
+    injectLog(buf);
+
+    // 6. cria thread apontando pra COPIA no target
+    state.__pc = (uint64_t)stub_remote;
     state.__x[0] = (uint64_t)path_addr;
     state.__x[1] = (uint64_t)pthread_t_slot;
     state.__x[2] = (uint64_t)(uintptr_t)set_self;
@@ -144,25 +132,17 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     state.__sp = (uint64_t)(stack_addr + stack_size - 64);
     state.__lr = (uint64_t)pause_addr;
 
-    kr = thread_create_running(task, ARM_THREAD_STATE64,
-                               (thread_state_t)&state,
-                               ARM_THREAD_STATE64_COUNT, &thread);
-    if (kr != KERN_SUCCESS || thread == MACH_PORT_NULL) {
-        thread = MACH_PORT_NULL; ret = -10; goto out;
-    }
+    kr = thread_create_running(task, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT, &thread);
+    if (kr != KERN_SUCCESS || thread == MACH_PORT_NULL) { thread = MACH_PORT_NULL; ret = -10; goto out; }
 
-    injectLog("injector: thread criada — stub chamando _pthread_set_self + dlopen");
+    injectLog("injector: thread criada — stub copiado chamando _pthread_set_self + dlopen");
 
-    // 6. espera o slot do pthread_t mudar (max 10s)
+    // 7. polling do pthread_t
     for (int i = 0; i < 100; ++i) {
         usleep(100000);
         got = 0;
-        if (mach_vm_read_overwrite(task, pthread_t_slot, 8,
-                                   (mach_vm_address_t)&v, &got) == KERN_SUCCESS
-            && got == 8 && v != 0) {
-            snprintf(buf, sizeof(buf),
-                     "injector: pthread_t setado (0x%llx) — bootstrap OK",
-                     (unsigned long long)v);
+        if (mach_vm_read_overwrite(task, pthread_t_slot, 8, (mach_vm_address_t)&v, &got) == KERN_SUCCESS && got == 8 && v != 0) {
+            snprintf(buf, sizeof(buf), "injector: pthread_t setado (0x%llx)", (unsigned long long)v);
             injectLog(buf);
             break;
         }
@@ -174,6 +154,12 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     }
 
 out:
+    if (stub_remote) mach_vm_deallocate(task, stub_remote, (mach_vm_size_t)oll_pthread_bootstrap_size);
+    if (stack_addr) mach_vm_deallocate(task, stack_addr, stack_size);
+    if (pthread_t_slot) mach_vm_deallocate(task, pthread_t_slot, 8);
+    if (pthread_struct_addr) mach_vm_deallocate(task, pthread_struct_addr, 0x800);
+    if (path_addr) mach_vm_deallocate(task, path_addr, (mach_vm_size_t)path_len);
+
     if (thread != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), thread);
     if (task != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), task);
 
