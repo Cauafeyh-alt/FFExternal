@@ -15,12 +15,13 @@
 extern "C" void oll_pthread_bootstrap(void*, void*, void*, void*, void*, void*);
 extern "C" uint64_t oll_pthread_bootstrap_size;
 
-static const char* kCanonicalDylibPath = "/var/mobile/FFOverlay.dylib";
-static const char* kCanonicalProbePath = "/var/mobile/FFOverlay_probe.dylib";
-
+// Agora aceita qualquer path que termine com FFOverlay.dylib ou FFOverlay_probe.dylib
 static bool IsAllowedPath(const char* p) {
     if (!p) return false;
-    return strcmp(p, kCanonicalDylibPath) == 0 || strcmp(p, kCanonicalProbePath) == 0;
+    size_t len = strlen(p);
+    if (len > 16 && strcmp(p + len - 16, "FFOverlay.dylib") == 0) return true;
+    if (len > 22 && strcmp(p + len - 22, "FFOverlay_probe.dylib") == 0) return true;
+    return false;
 }
 
 static void injectLog(const char *msg) {
@@ -81,7 +82,10 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
     if (dylib_path[0] != '/')       { ret = -1; goto out; }
-    if (!IsAllowedPath(dylib_path)) { ret = -1; goto out; }
+    if (!IsAllowedPath(dylib_path)) {
+        injectLog("injector: path rejeitado (esperado terminar com FFOverlay.dylib)");
+        ret = -1; goto out;
+    }
 
     pid = find_pid(target_proc);
     if (pid <= 0 || pid == getpid()) { ret = -1; goto out; }
@@ -116,7 +120,10 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     // 5. slot para o dlopen
     if (mach_vm_allocate(task, &dlopen_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
 
-    // 6. thread setup (x5 agora é o dlopen_slot)
+    snprintf(buf, sizeof(buf), "injector: stub copiado no target=0x%llx size=%llu", (unsigned long long)stub_remote, (unsigned long long)stub_size);
+    injectLog(buf);
+
+    // 6. thread setup
     state.__pc = (uint64_t)stub_remote;
     state.__x[0] = (uint64_t)pthread_struct_addr;
     state.__x[1] = (uint64_t)path_addr;
@@ -144,7 +151,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
         }
     }
 
-    injectLog("injector: dlopen falhou ou deu timeout");
+    injectLog("injector: dlopen falhou ou deu timeout (-15)");
     ret = -15;
 
 out:

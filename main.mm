@@ -12,11 +12,9 @@
 extern "C" int oll_inject(const char* target_proc, const char* dylib_path);
 
 static const char* kConfigPath = "/var/mobile/FFExternal.plist";
-static const char* kDylibDest  = "/var/mobile/FFOverlay.dylib";
 static const char* kTargetProc = "FreeFire";
 static const char* kTapLog     = "/var/mobile/onInject.log";
 static const char* kOverlayOk  = "/var/mobile/Library/Preferences/FFOverlay_ok.txt";
-static const char* kProbeOk    = "/var/mobile/Library/Preferences/FFProbe_ok.txt";
 static const char* kFFBundleID = "com.dts.freefireth";
 
 static NSString *S(const char *c) { return c ? [NSString stringWithUTF8String:c] : @""; }
@@ -47,38 +45,31 @@ static pid_t find_pid_named(const char* name) {
     return pid;
 }
 
-static BOOL dylibExistsInTargetContainer(void) {
-    if (find_pid_named(kTargetProc) <= 0) return NO;
-
+// Acha a pasta do sandbox do Free Fire
+static NSString *findFFContainer(void) {
     NSString *base = @"/var/mobile/Containers/Data/Application";
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString*> *uuids = [fm contentsOfDirectoryAtPath:base error:nil];
     for (NSString *u in uuids) {
         NSString *dir  = [NSString stringWithFormat:@"%@/%@", base, u];
         NSString *meta = [NSString stringWithFormat:@"%@/.com.apple.mobile_container_manager.metadata.plist", dir];
-        
         NSDictionary *m = [NSDictionary dictionaryWithContentsOfFile:meta];
         if (!m) continue;
-        
         NSString *ident = m[@"MCMMetadataIdentifier"];
-        if (![ident isEqualToString:S(kFFBundleID)]) continue;
-
-        NSString *overlay = [NSString stringWithFormat:@"%@/Documents/FFOverlay_ok.txt", dir];
-        if (access([overlay UTF8String], F_OK) == 0) {
-            tapLog("overlay: achada no container do FF");
-            return YES;
+        if ([ident isEqualToString:S(kFFBundleID)]) {
+            return dir;
         }
     }
-    return NO;
+    return nil;
 }
 
-static BOOL checkLoaded(void) {
-    if (access(kOverlayOk, F_OK) == 0) {
-        tapLog("overlay: achada em Preferences");
-        return YES;
+static BOOL overlayExists(void) {
+    if (access(kOverlayOk, F_OK) == 0) return YES;
+    NSString *ffDir = findFFContainer();
+    if (ffDir) {
+        NSString *probe = [NSString stringWithFormat:@"%@/Documents/FFOverlay_ok.txt", ffDir];
+        if (access([probe UTF8String], F_OK) == 0) return YES;
     }
-    if (dylibExistsInTargetContainer()) return YES;
-    tapLog("overlay: NÃO achada em nenhum caminho");
     return NO;
 }
 
@@ -110,9 +101,8 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 @interface OllViewController : UIViewController
 @property (nonatomic, strong) UISwitch *swAimbot, *swEspBox, *swEspLine, *swEspHealth, *swEspName;
 @property (nonatomic, strong) UISlider *slFov, *slSmooth;
-@property (nonatomic, strong) UILabel *lbFovVal, *lbSmoothVal, *lbStatus;
+@property (nonatomic, strong) UILabel *lbStatus;
 @property (nonatomic, strong) UIButton *btnInject;
-@property (nonatomic, strong) UIScrollView *scroll;
 @end
 
 @implementation OllViewController
@@ -120,39 +110,20 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 - (void)viewDidLoad {
     [super viewDidLoad];
     tapLog("--- app abriu, viewDidLoad rodou ---");
-
     self.view.backgroundColor = [UIColor colorWithWhite:0.06 alpha:1.0];
     self.title = @"FFExternal";
-
-    self.scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
-    self.scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.scroll.alwaysBounceVertical = YES;
-    [self.view addSubview:self.scroll];
 
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12;
-    stack.alignment = UIStackViewAlignmentFill;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.scroll addSubview:stack];
+    [self.view addSubview:stack];
 
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:self.scroll.topAnchor constant:24],
-        [stack.leadingAnchor constraintEqualToAnchor:self.scroll.leadingAnchor constant:20],
-        [stack.trailingAnchor constraintEqualToAnchor:self.scroll.trailingAnchor constant:-20],
-        [stack.bottomAnchor constraintEqualToAnchor:self.scroll.bottomAnchor constant:-24],
-        [stack.widthAnchor constraintEqualToAnchor:self.scroll.widthAnchor constant:-40],
+        [stack.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:24],
+        [stack.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20],
+        [stack.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20],
     ]];
-
-    self.swAimbot    = [self makeSwitchRow:@"Aimbot"        inStack:stack];
-    self.slFov       = [self makeSliderRow:@"Aimbot FOV"    inStack:stack min:10 max:360 value:150];
-    self.lbFovVal    = [self lastValueLabelForSlider:self.slFov];
-    self.slSmooth    = [self makeSliderRow:@"Aimbot Smooth" inStack:stack min:1  max:20  value:2];
-    self.lbSmoothVal = [self lastValueLabelForSlider:self.slSmooth];
-    self.swEspBox    = [self makeSwitchRow:@"ESP Box"       inStack:stack];
-    self.swEspLine   = [self makeSwitchRow:@"ESP Line"      inStack:stack];
-    self.swEspHealth = [self makeSwitchRow:@"ESP Health"    inStack:stack];
-    self.swEspName   = [self makeSwitchRow:@"ESP Name"      inStack:stack];
 
     self.btnInject = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.btnInject setTitle:@"INJETAR OVERLAY" forState:UIControlStateNormal];
@@ -160,7 +131,6 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.btnInject.titleLabel.font = [UIFont boldSystemFontOfSize:18];
     self.btnInject.backgroundColor = [UIColor colorWithRed:0.85 green:0.20 blue:0.35 alpha:1.0];
     self.btnInject.layer.cornerRadius = 10;
-    self.btnInject.translatesAutoresizingMaskIntoConstraints = NO;
     [self.btnInject.heightAnchor constraintEqualToConstant:56].active = YES;
     [self.btnInject addTarget:self action:@selector(onInject) forControlEvents:UIControlEventTouchUpInside];
     [stack addArrangedSubview:self.btnInject];
@@ -168,231 +138,71 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.lbStatus = [[UILabel alloc] init];
     self.lbStatus.numberOfLines = 0;
     self.lbStatus.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
-    self.lbStatus.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+    self.lbStatus.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
     self.lbStatus.text = @"status: aguardando";
     [stack addArrangedSubview:self.lbStatus];
-
-    [self loadConfig];
-    [self hookControls];
-}
-
-- (UISwitch *)makeSwitchRow:(NSString *)title inStack:(UIStackView *)stack {
-    UIView *row = [[UIView alloc] init];
-    UILabel *lbl = [[UILabel alloc] init];
-    lbl.text = title;
-    lbl.textColor = [UIColor whiteColor];
-    lbl.font = [UIFont systemFontOfSize:16];
-    lbl.translatesAutoresizingMaskIntoConstraints = NO;
-    UISwitch *sw = [[UISwitch alloc] init];
-    sw.translatesAutoresizingMaskIntoConstraints = NO;
-    [row addSubview:lbl];
-    [row addSubview:sw];
-    [NSLayoutConstraint activateConstraints:@[
-        [row.heightAnchor constraintEqualToConstant:36],
-        [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [lbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-        [sw.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-    ]];
-    [stack addArrangedSubview:row];
-    return sw;
-}
-
-- (UISlider *)makeSliderRow:(NSString *)title inStack:(UIStackView *)stack
-                        min:(float)mn max:(float)mx value:(float)v {
-    UIView *row = [[UIView alloc] init];
-    UILabel *lbl = [[UILabel alloc] init];
-    lbl.text = title;
-    lbl.textColor = [UIColor whiteColor];
-    lbl.font = [UIFont systemFontOfSize:16];
-    lbl.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *val = [[UILabel alloc] init];
-    val.text = [NSString stringWithFormat:@"%.0f", v];
-    val.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
-    val.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
-    val.tag = 0xFEED;
-    val.textAlignment = NSTextAlignmentRight;
-    val.translatesAutoresizingMaskIntoConstraints = NO;
-    UISlider *sl = [[UISlider alloc] init];
-    sl.minimumValue = mn; sl.maximumValue = mx; sl.value = v;
-    sl.translatesAutoresizingMaskIntoConstraints = NO;
-    [sl addTarget:self action:@selector(onSliderChange:) forControlEvents:UIControlEventValueChanged];
-    [row addSubview:lbl]; [row addSubview:val]; [row addSubview:sl];
-    [NSLayoutConstraint activateConstraints:@[
-        [row.heightAnchor constraintEqualToConstant:64],
-        [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [lbl.topAnchor constraintEqualToAnchor:row.topAnchor],
-        [val.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-        [val.centerYAnchor constraintEqualToAnchor:lbl.centerYAnchor],
-        [val.widthAnchor constraintEqualToConstant:60],
-        [sl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [sl.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-        [sl.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
-    ]];
-    [stack addArrangedSubview:row];
-    return sl;
-}
-
-- (UILabel *)lastValueLabelForSlider:(UISlider *)sl {
-    UIView *row = sl.superview;
-    for (UIView *v in row.subviews) if (v.tag == 0xFEED) return (UILabel *)v;
-    return nil;
-}
-
-- (void)onSliderChange:(UISlider *)sl {
-    UIView *row = sl.superview;
-    for (UIView *v in row.subviews) {
-        if (v.tag == 0xFEED) {
-            ((UILabel *)v).text = [NSString stringWithFormat:@"%.0f", sl.value];
-            break;
-        }
-    }
-    [self saveConfig];
-}
-
-- (void)hookControls {
-    for (UISwitch *sw in @[self.swAimbot, self.swEspBox, self.swEspLine, self.swEspHealth, self.swEspName]) {
-        [sw addTarget:self action:@selector(onToggle) forControlEvents:UIControlEventValueChanged];
-    }
-}
-
-- (void)onToggle { [self saveConfig]; }
-
-- (void)loadConfig {
-    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:S(kConfigPath)];
-    if (!d) return;
-    self.swAimbot.on    = [d[@"aimbot"]     boolValue];
-    self.swEspBox.on    = [d[@"esp_box"]    boolValue];
-    self.swEspLine.on   = [d[@"esp_line"]   boolValue];
-    self.swEspHealth.on = [d[@"esp_health"] boolValue];
-    self.swEspName.on   = [d[@"esp_name"]   boolValue];
-    if (d[@"aimbot_fov"])    self.slFov.value    = [d[@"aimbot_fov"]    floatValue];
-    if (d[@"aimbot_smooth"]) self.slSmooth.value = [d[@"aimbot_smooth"] floatValue];
-    self.lbFovVal.text    = [NSString stringWithFormat:@"%.0f", self.slFov.value];
-    self.lbSmoothVal.text = [NSString stringWithFormat:@"%.0f", self.slSmooth.value];
-}
-
-- (BOOL)saveConfig {
-    NSDictionary *d = @{
-        @"aimbot":        @(self.swAimbot.on),
-        @"esp_box":       @(self.swEspBox.on),
-        @"esp_line":      @(self.swEspLine.on),
-        @"esp_health":    @(self.swEspHealth.on),
-        @"esp_name":      @(self.swEspName.on),
-        @"aimbot_fov":    @(self.slFov.value),
-        @"aimbot_smooth": @(self.slSmooth.value),
-    };
-    return [d writeToFile:S(kConfigPath) atomically:YES];
-}
-
-- (void)scrollToBottom {
-    [self.scroll layoutIfNeeded];
-    CGSize sz = self.scroll.contentSize;
-    CGFloat maxY = sz.height - self.scroll.bounds.size.height;
-    if (maxY < 0) maxY = 0;
-    [self.scroll setContentOffset:CGPointMake(0, maxY) animated:YES];
-}
-
-- (void)setStatus:(NSString *)text {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.lbStatus.text = text;
-        [self scrollToBottom];
-    });
-}
-
-- (NSString *)readInjectLog {
-    NSString *path = S(kTapLog);
-    NSString *content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-    if (!content) return @"(log vazio)";
-    NSArray *lines = [content componentsSeparatedByString:@"\n"];
-    NSUInteger count = lines.count;
-    NSUInteger start = count > 6 ? count - 6 : 0;
-    NSMutableString *last = [NSMutableString string];
-    for (NSUInteger i = start; i < count; i++) {
-        if ([lines[i] length] > 0) {
-            [last appendFormat:@"%@\n", lines[i]];
-        }
-    }
-    return last;
-}
-
-- (BOOL)copyDylibToDest:(NSError **)err {
-    NSString *src = [[NSBundle mainBundle] pathForResource:@"FFOverlay" ofType:@"dylib"];
-    if (!src) {
-        if (err) *err = [NSError errorWithDomain:@"FF" code:100
-                                        userInfo:@{NSLocalizedDescriptionKey: @"FFOverlay.dylib ausente do bundle"}];
-        return NO;
-    }
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *dst = S(kDylibDest);
-    [fm removeItemAtPath:dst error:nil];
-    NSError *e = nil;
-    if (![fm copyItemAtPath:src toPath:dst error:&e]) { if (err) *err = e; return NO; }
-    if (chmod(kDylibDest, 0644) != 0) {
-        if (err) *err = [NSError errorWithDomain:@"FF" code:101
-                                        userInfo:@{NSLocalizedDescriptionKey: @"chmod falhou"}];
-        return NO;
-    }
-    char eb[256] = {0};
-    int rc = localDylibPreflightCheck(kDylibDest, eb, sizeof(eb));
-    if (rc != 0) {
-        if (err) *err = [NSError errorWithDomain:@"FF" code:102
-                                        userInfo:@{NSLocalizedDescriptionKey: S(eb)}];
-        return NO;
-    }
-    return YES;
 }
 
 - (void)onInject {
     tapLog("onInject: handler disparou");
     self.btnInject.enabled = NO;
-
     unlink(kOverlayOk);
-
-    [self setStatus:@"copiando dylib..."];
+    self.lbStatus.text = @"copiando dylib pro container do FF...";
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        tapLog("onInject bg: iniciou");
-        NSError *cpErr = nil;
-        if (![self copyDylibToDest:&cpErr]) {
-            NSString *msg = [NSString stringWithFormat:@"preflight falhou: %@",
-                             cpErr.localizedDescription ?: @"desconhecido"];
-            tapLog([msg UTF8String]);
-            [self setStatus:msg];
-            dispatch_async(dispatch_get_main_queue(), ^{ self.btnInject.enabled = YES; });
+        NSString *ffDir = findFFContainer();
+        if (!ffDir) {
+            [self updateStatus:@"ERRO: container do Free Fire não achado."];
             return;
         }
-        tapLog("onInject bg: preflight ok, chamando oll_inject");
 
-        int r = oll_inject(kTargetProc, kDylibDest);
+        // Cria pasta tmp no FF e copia a dylib pra lá
+        NSString *tmpDir = [NSString stringWithFormat:@"%@/tmp", ffDir];
+        NSString *destPath = [NSString stringWithFormat:@"%@/FFOverlay.dylib", tmpDir];
+        
+        [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+        
+        NSString *src = [[NSBundle mainBundle] pathForResource:@"FFOverlay" ofType:@"dylib"];
+        [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
+        NSError *cpErr = nil;
+        if (![[NSFileManager defaultManager] copyItemAtPath:src toPath:destPath error:&cpErr]) {
+            NSString *msg = [NSString stringWithFormat:@"ERRO cópia: %@", cpErr.localizedDescription];
+            [self updateStatus:msg];
+            return;
+        }
+        chmod([destPath UTF8String], 0755); // Permissão total
+        
+        [self updateStatus:@"dylib no container do FF. Injetando..."];
+        tapLog([[NSString stringWithFormat:@"main: dylib copiada pra %@", destPath] UTF8String]);
+
+        int r = oll_inject(kTargetProc, [destPath UTF8String]);
         char buf[128];
         snprintf(buf, sizeof(buf), "onInject bg: oll_inject retornou %d", r);
         tapLog(buf);
 
         BOOL loaded = NO;
-        for (int i = 0; i < 100; ++i) {
-            if (checkLoaded()) { loaded = YES; break; }
+        for (int i = 0; i < 50; ++i) {
+            if (overlayExists()) { loaded = YES; break; }
             usleep(100000);
         }
-        snprintf(buf, sizeof(buf), "onInject bg: dylib existe = %d", loaded);
-        tapLog(buf);
-
+        
         NSString *final;
         if (loaded) {
-            final = [NSString stringWithFormat:@"OVERLAY CARREGOU\noll_inject = %d", r];
-        } else if (r == -14) {
-            final = @"bootstrap NÃO completou em 10s (-14)\n(olhar crash log)";
-        } else if (r == 0) {
-            final = @"thread criada, mas dylib não escreveu em 10s\n(olhar crash log)";
+            final = @"OVERLAY CARREGOU!";
+        } else if (r == -15) {
+            final = @"FALHOU: dlopen recusou (dyld bloqueou a dylib)";
         } else {
             final = [NSString stringWithFormat:@"FALHOU\noll_inject = %d", r];
         }
+        
+        [self updateStatus:final];
+    });
+}
 
-        NSString *logs = [self readInjectLog];
-        NSString *output = [NSString stringWithFormat:@"%@\n\n--- LOG ---\n%@", final, logs];
-
-        [self setStatus:output];
-        dispatch_async(dispatch_get_main_queue(), ^{ self.btnInject.enabled = YES; });
+- (void)updateStatus:(NSString *)text {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.lbStatus.text = text;
+        self.btnInject.enabled = YES;
     });
 }
 
@@ -404,11 +214,8 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 
 @implementation OllAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
-    tapLog("--- didFinishLaunching ---");
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    OllViewController *vc = [[OllViewController alloc] init];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
-    self.window.rootViewController = nav;
+    self.window.rootViewController = [[OllViewController alloc] init];
     [self.window makeKeyAndVisible];
     return YES;
 }
