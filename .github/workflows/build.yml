@@ -34,7 +34,7 @@ jobs:
           mkdir -p "$APP_DIR"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           
-          # 1. Compila o stub de assembly (correção do TSD)
+          # 1. Compila o stub de assembly
           clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -c injector_stub.S -o build/injector_stub.o
           
@@ -69,13 +69,12 @@ jobs:
             -install_name @executable_path/FFOverlay.dylib \
             -I. -I./tweak \
             tweak/Tweak.mm \
-            GameReader.cpp \
+            tweak/GameReader.cpp \
             -framework UIKit -framework Foundation -framework QuartzCore \
             -o build/FFOverlay.dylib
           ldid -SEntitlements.plist build/FFOverlay.dylib
           echo "overlay dylib ok:" && ls -la build/FFOverlay.dylib
           file build/FFOverlay.dylib
-          # Verifica se compilou as classes certas
           nm build/FFOverlay.dylib | grep -qi "GameReader" || \
             (echo "ERRO: GameReader não linkou na overlay"; exit 1)
           nm build/FFOverlay.dylib | grep -qi "FFOverlayView" || \
@@ -106,7 +105,6 @@ jobs:
             echo "ERRO: FFExternal está linkado ao overlay — insert_dylib rodou por engano"
             exit 1
           fi
-          echo "ok: FFExternal não linka o overlay, dylib só como resource"
 
       - name: Package .tipa
         run: |
