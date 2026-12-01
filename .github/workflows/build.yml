@@ -20,7 +20,6 @@ jobs:
           xcodebuild -version
           sw_vers
           echo "SDK:" && xcrun --sdk iphoneos --show-sdk-path
-          echo "SDK VERSION:" && xcrun --sdk iphoneos --show-sdk-version
 
       - name: Install ldid
         run: |
@@ -34,49 +33,75 @@ jobs:
           APP_DIR="build/FFExternal.app"
           mkdir -p "$APP_DIR"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          # compila o stub .S junto (correção 1)
+          
+          # 1. Compila o stub de assembly (correção do TSD)
           clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -c injector_stub.S -o build/injector_stub.o
+          
+          # 2. Compila o app principal e o injetor
           clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -fobjc-arc -fmodules -O2 -c main.mm -o build/main.o \
             -I. -I./tweak
           clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -fobjc-arc -fmodules -O2 -c injector.mm -o build/injector.o \
             -I. -I./tweak
+          
+          # 3. Linka o app
           clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -fobjc-arc -fmodules -O2 \
             build/main.o build/injector.o build/injector_stub.o \
             -framework UIKit -framework Foundation \
             -o "$APP_DIR/FFExternal"
+            
           cp Info.plist "$APP_DIR/Info.plist"
           ldid -SEntitlements.plist "$APP_DIR/FFExternal"
           echo "app ok:" && ls -la "$APP_DIR"
-          otool -L "$APP_DIR/FFExternal" | head
-          # verifica que o stub foi linkado
           nm "$APP_DIR/FFExternal" | grep -qi pthread_bootstrap || \
-            (echo "ERRO: stub não linkou"; exit 1)
+            (echo "ERRO: stub não linkou no app"; exit 1)
 
-      - name: Build probe dylib (teste de injeção)
+      - name: Build overlay dylib (real)
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          # Compila a Tweak (UI/ESP) + GameReader (memória/aimbot)
+          clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -fobjc-arc -fmodules -O2 -dynamiclib \
+            -install_name @executable_path/FFOverlay.dylib \
+            -I. -I./tweak \
+            tweak/Tweak.mm \
+            GameReader.cpp \
+            -framework UIKit -framework Foundation -framework QuartzCore \
+            -o build/FFOverlay.dylib
+          ldid -SEntitlements.plist build/FFOverlay.dylib
+          echo "overlay dylib ok:" && ls -la build/FFOverlay.dylib
+          file build/FFOverlay.dylib
+          # Verifica se compilou as classes certas
+          nm build/FFOverlay.dylib | grep -qi "GameReader" || \
+            (echo "ERRO: GameReader não linkou na overlay"; exit 1)
+          nm build/FFOverlay.dylib | grep -qi "FFOverlayView" || \
+            (echo "ERRO: Tweak.mm não linkou na overlay"; exit 1)
+
+      - name: Build probe dylib (debug opcional)
         run: |
           set -e
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -fobjc-arc -fmodules -O2 -dynamiclib \
-            -install_name @executable_path/FFOverlay.dylib \
+            -install_name @executable_path/FFOverlay_probe.dylib \
             -I. -I./tweak \
             tweak/FFProbe.mm \
             -framework Foundation \
-            -o build/FFOverlay.dylib
-          ldid -SEntitlements.plist build/FFOverlay.dylib
-          echo "probe dylib ok:" && ls -la build/FFOverlay.dylib
-          file build/FFOverlay.dylib
+            -o build/FFOverlay_probe.dylib
+          ldid -SEntitlements.plist build/FFOverlay_probe.dylib
+          echo "probe dylib ok:" && ls -la build/FFOverlay_probe.dylib
 
-      - name: Bundle dylib into app (sem insert_dylib)
+      - name: Bundle dylibs into app
         run: |
           set -e
           APP_DIR="build/FFExternal.app"
           cp build/FFOverlay.dylib "$APP_DIR/FFOverlay.dylib"
-          echo "bundled:" && ls -la "$APP_DIR/FFOverlay.dylib"
+          cp build/FFOverlay_probe.dylib "$APP_DIR/FFOverlay_probe.dylib"
+          echo "bundled:" && ls -la "$APP_DIR"/*.dylib
           if otool -L "$APP_DIR/FFExternal" | grep -qi overlay; then
             echo "ERRO: FFExternal está linkado ao overlay — insert_dylib rodou por engano"
             exit 1
