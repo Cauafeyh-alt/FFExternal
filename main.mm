@@ -64,10 +64,18 @@ static NSString *findFFContainer(void) {
 
 static BOOL overlayExists(void) {
     if (access(kOverlayOk, F_OK) == 0) return YES;
+    
     NSString *ffDir = findFFContainer();
     if (ffDir) {
         NSString *probe = [NSString stringWithFormat:@"%@/Documents/FFOverlay_ok.txt", ffDir];
-        if (access([probe UTF8String], F_OK) == 0) return YES;
+        if (access([probe UTF8String], F_OK) == 0) {
+            NSString *dest = @"/var/mobile/FFOverlay_ok.txt";
+            [[NSFileManager defaultManager] removeItemAtPath:dest error:nil];
+            [[NSFileManager defaultManager] copyItemAtPath:probe toPath:dest error:nil];
+            chmod("/var/mobile/FFOverlay_ok.txt", 0644);
+            tapLog("overlay: marcador copiado pra /var/mobile/");
+            return YES;
+        }
     }
     return NO;
 }
