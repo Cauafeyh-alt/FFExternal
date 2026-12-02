@@ -140,8 +140,8 @@ static void FFSyncConfigLoop(void) {
         FFReadSharedConfig(cfg);
         oll::GameReader::Instance().SetConfig(cfg);
 
-        // Marcador honesto: só avisa que carregou quando o task port abrir de verdade.
-        if (!g_wrote_ok && oll::GameReader::Instance().HaveTaskPort()) {
+        // Só avisa que carregou quando a porta abriu E a lista de players foi lida.
+        if (!g_wrote_ok && oll::GameReader::Instance().HaveTaskPort() && oll::GameReader::Instance().PlayerCount() > 0) {
             oll_write_ok();
             g_wrote_ok = true;
         }

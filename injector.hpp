@@ -24,12 +24,11 @@
 //  -16   dlopen returned NULL inside the target (path exists but dylib
 //        refused to load — bad arch, missing deps, code signature)
 //
-// Bootstrap polling window: 150 iterations × 100 ms = 15 s.
-// Remote allocations and the parked bootstrap thread are terminated and
-// freed on every path EXCEPT -14. On timeout the bootstrap may still be
-// inside pthread_create holding internal locks; thread_terminate there can
-// deadlock the target's pthread subsystem, so we leak a single thread plus
-// ~1 MB on that path. -14 is treated as fatal in main.mm anyway.
+// Cleanup: on EVERY return path (including timeout -14), the bootstrap
+// thread is forcibly terminated via thread_terminate(), waited on until
+// dead, and every remote allocation is deallocated. The `pause()` loop in
+// the assembly stub means the thread never exits on its own — the injector
+// is responsible for killing it.
 
 #ifdef __cplusplus
 extern "C" {

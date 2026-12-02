@@ -182,19 +182,18 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    // Gerenciamento de threads e memória (conserta a race e o leak do -14)
+    // O loop em assembly (park: pause) nunca morre sozinho. Temos que matar a thread
+    // SEMPRE, independente do retorno, pra poder desalocar a stack em segurança.
     if (thread != MACH_PORT_NULL) {
-        if (ret == -14) {
-            // Timeout: o bootstrap pode estar preso no pthread_create. Matamos a thread.
-            thread_terminate(thread);
-        }
+        thread_terminate(thread);
         
-        // Espera a thread realmente morrer (pthread_exit ou thread_terminate) para
-        // evitar race de desalocação de código remoto enquanto ela ainda executa.
+        // Espera a thread do alvo realmente morrer antes de liberar a memória.
         thread_basic_info_data_t tinfo;
         mach_msg_type_number_t tcount = THREAD_BASIC_INFO_COUNT;
         for (int i = 0; i < 50; ++i) { // até 500ms
-            if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&tinfo, &tcount) != KERN_SUCCESS) break;
+            if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&tinfo, &tcount) != KERN_SUCCESS) {
+                break;
+            }
             usleep(10000);
         }
 
