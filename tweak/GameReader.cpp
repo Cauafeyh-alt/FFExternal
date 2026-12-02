@@ -28,6 +28,10 @@ typedef uint32_t u32;
 static constexpr u64 kIl2CppArrayHeaderSize = 0x20;
 static constexpr u64 kPlayerNameOff = 0;
 
+// Offsets dinâmicos (o scanner atualiza se achar valores melhores)
+static u64 g_transform_off = Offsets::Player_MainCameraTransform;
+static u64 g_position_off  = Offsets::Transform_Position;
+
 static const u64 kHealthFallbackOffsets[] = {
     0x4A8ULL, 0x4ACULL, 0x4B0ULL, 0x440ULL, 0x438ULL,
 };
@@ -50,7 +54,7 @@ static pid_t  g_pid  = -1;
 
 static std::atomic<bool> g_rotation_logged{false};
 static std::atomic<bool> g_mg_logged{false};
-static std::atomic<bool> g_list_found_logged{false};
+static std::atomic<bool> g_list_fail_logged{false};
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
@@ -259,71 +263,68 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     return mg;
 }
 
-// Confere se o ponteiro é uma lista de players válida
-static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut) {
-    firstOut = 0; countOut = 0;
-    if (!listAddr || listAddr < 0x100000000ULL) return false;
-    u64 items = 0;
-    u32 size  = 0;
-    
-    // List layout: +0x10 = items, +0x18 = size
-    if (!Rd(t, listAddr + 0x10, &items, 8) || !items) return false;
-    if (!Rd(t, listAddr + 0x18, &size,  4)) return false;
-    if (size < 1 || size > 128) return false;
-    if (items < 0x100000000ULL) return false;
+// Scanner profundo: varre 16KB procurando listas com 1 a 50 itens.
+// Se achar, vasculha o primeiro item procurando um Vector3 (x, y, z) válido.
+// Isso descobre o offset do Transform e da Posição automaticamente.
+static u64 FindPlayerList(task_t t, u64 base, const char* baseName) {
+    for (u64 off = 0; off < 0x4000; off += 8) {
+        u64 listAddr = 0;
+        if (!Rd(t, base + off, &listAddr, 8) || listAddr < 0x100000000ULL) continue;
+        
+        u64 items = 0;
+        u32 size = 0;
+        if (!Rd(t, listAddr + 0x10, &items, 8) || items < 0x100000000ULL) continue;
+        if (!Rd(t, listAddr + 0x18, &size, 4)) continue;
+        
+        // Tamanho de partida: entre 1 e 50 players
+        if (size < 1 || size > 50) continue;
 
-    // Array layout: +0x20 = primeiro elemento
-    u64 first = 0;
-    if (!Rd(t, items + 0x20, &first, 8)) return false;
-    if (first < 0x100000000ULL) return false;
+        u64 first = 0;
+        if (!Rd(t, items + 0x20, &first, 8) || first < 0x100000000ULL) continue;
 
-    // Valida IsClientBot (deve ser 0 ou 1)
-    int32_t bot = -1;
-    if (!Rd(t, first + Offsets::Player_IsClientBot, &bot, 4)) return false;
-    if (bot != 0 && bot != 1) return false;
-
-    // Valida Transform (deve existir um ponteiro válido)
-    u64 tr = 0;
-    if (!Rd(t, first + Offsets::Player_MainCameraTransform, &tr, 8) || tr < 0x100000000ULL) return false;
-
-    // Valida Posição (não pode ser NaN, zero absoluto ou fora dos limites do mapa)
-    float pos[3] = {0};
-    if (!Rd(t, tr + Offsets::Transform_Position, pos, sizeof(pos))) return false;
-    if (std::isnan(pos[0]) || std::isnan(pos[1]) || std::isnan(pos[2])) return false;
-    if (pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f) return false;
-    if (fabsf(pos[0]) > 10000.0f || fabsf(pos[1]) > 10000.0f || fabsf(pos[2]) > 10000.0f) return false;
-
-    firstOut = first; countOut = size; return true;
+        // Vasculha o primeiro player procurando o ponteiro do Transform
+        for (u64 poff = 0; poff < 0x1000; poff += 8) {
+            u64 tr = 0;
+            if (!Rd(t, first + poff, &tr, 8) || tr < 0x100000000ULL) continue;
+            
+            // Testa os offsets clássicos de Vector3 do Unity
+            for (u64 v_off : {0x90ULL, 0x38ULL, 0x0ULL}) {
+                float pos[3];
+                if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
+                if (std::isnan(pos[0]) || std::isnan(pos[1]) || std::isnan(pos[2])) continue;
+                if (pos[0] == 0 && pos[1] == 0 && pos[2] == 0) continue;
+                if (fabsf(pos[0]) > 5000 || fabsf(pos[1]) > 5000 || fabsf(pos[2]) > 5000) continue;
+                
+                char buf[256];
+                snprintf(buf, sizeof(buf), "LISTA ENCONTRADA! %s+0x%llx -> 0x%llx (size=%u) | TransformOff=0x%llx | PosOff=0x%llx (%.1f, %.1f, %.1f)",
+                    baseName, (unsigned long long)off, (unsigned long long)listAddr, size,
+                    (unsigned long long)poff, (unsigned long long)v_off, pos[0], pos[1], pos[2]);
+                grLog(buf);
+                
+                // Atualiza os offsets globais para o WalkPlayers usar
+                g_transform_off = poff;
+                g_position_off = v_off;
+                return listAddr;
+            }
+        }
+    }
+    return 0;
 }
 
 static u64 FindListFromMG(task_t t, u64 mg) {
     if (!mg) return 0;
 
-    std::vector<u64> bases;
-    bases.push_back(mg); // MatchGame base
+    u64 listAddr = FindPlayerList(t, mg, "MatchGame");
+    if (listAddr) return listAddr;
 
-    // Tenta ler o MatchGame_M_Match (+0x90)
     u64 matchObj = 0;
     if (Rd(t, mg + 0x90, &matchObj, 8) && matchObj > 0x100000000ULL) {
-        bases.push_back(matchObj);
+        listAddr = FindPlayerList(t, matchObj, "M_Match");
+        if (listAddr) return listAddr;
     }
 
-    for (u64 base : bases) {
-        for (u64 off = 0; off < 0x2000; off += 8) {
-            u64 listAddr = 0;
-            if (!Rd(t, base + off, &listAddr, 8) || listAddr < 0x100000000ULL) continue;
-
-            u64 first = 0; u32 cnt = 0;
-            if (LooksLikeList(t, listAddr, first, cnt)) {
-                if (!g_list_found_logged.exchange(true)) {
-                    char buf[256];
-                    snprintf(buf, sizeof(buf), "LISTA ENCONTRADA em 0x%llx (base+0x%llx, cnt=%u)", 
-                             (unsigned long long)listAddr, (unsigned long long)off, cnt);
-                    grLog(buf);
-                }
-                return listAddr;
-            }
-        }
+    if (!g_list_fail_logged.exchange(true)) {
+        grLog("FALHA: Lista nao encontrada em MatchGame nem M_Match.");
     }
     return 0;
 }
@@ -410,6 +411,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
 
     if (bestDeltaAddr) return bestDeltaAddr;
 
+    // Fallback 1: primeiro com aim rot válida
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform || p.health <= 0.0f) continue;
         float aim[2] = {0.0f, 0.0f};
@@ -420,8 +422,13 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
             }
         }
     }
+    // Fallback 2: primeiro com transform e hp
     for (const auto& p : rows) {
         if (!p.is_bot && p.have_transform && p.health > 0.0f) return p.address;
+    }
+    // Fallback 3: qualquer um
+    for (const auto& p : rows) {
+        if (p.have_transform) return p.address;
     }
     return 0;
 }
@@ -435,7 +442,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     u32 cnt  = 0;
     if (!Rd(t, listAddr + 0x10, &items, 8) || !items) return 0;
     if (!Rd(t, listAddr + 0x18, &cnt,  4)) return 0;
-    if (cnt < 1 || cnt > 128) return 0;
+    if (cnt < 1 || cnt > 50) return 0;
     out.reserve((size_t)cnt);
 
     int lastIsQuat = -1;
@@ -450,10 +457,10 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         pr.address = p;
 
         u64 tr = 0;
-        if (!Rd(t, p + Offsets::Player_MainCameraTransform, &tr, 8) || !tr) continue;
+        if (!Rd(t, p + g_transform_off, &tr, 8) || !tr) continue;
         pr.transform = tr;
 
-        if (!ReadVec3(t, tr + Offsets::Transform_Position, pr.x, pr.y, pr.z)) continue;
+        if (!ReadVec3(t, tr + g_position_off, pr.x, pr.y, pr.z)) continue;
 
         int isQuat = -1;
         if (!ReadRotation(t, tr + Offsets::Transform_Rotation, pr.pitch, pr.yaw, &isQuat)) continue;
