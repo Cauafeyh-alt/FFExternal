@@ -50,7 +50,7 @@ static pid_t  g_pid  = -1;
 
 static std::atomic<bool> g_rotation_logged{false};
 static std::atomic<bool> g_mg_logged{false};
-static std::atomic<bool> g_list_fail_logged{false};
+static std::atomic<bool> g_list_found_logged{false};
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
@@ -259,59 +259,70 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     return mg;
 }
 
-// Verifica se um ponteiro aponta pra uma lista Il2CppArray plausível.
-// Agora testa ambas as posições do header: +0x10 e +0x20.
-static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut, const char* label) {
+// Confere se o ponteiro é uma lista de players válida
+static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut) {
     firstOut = 0; countOut = 0;
     if (!listAddr || listAddr < 0x100000000ULL) return false;
-    u64 data = 0;
-    u32 cnt  = 0;
-    if (!Rd(t, listAddr + Offsets::List_Data,  &data, 8) || !data) return false;
-    if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  4)) return false;
-    if (cnt < 1 || cnt > 512) return false;
-    if (data < 0x100000000ULL) return false;
+    u64 items = 0;
+    u32 size  = 0;
+    
+    // List layout: +0x10 = items, +0x18 = size
+    if (!Rd(t, listAddr + 0x10, &items, 8) || !items) return false;
+    if (!Rd(t, listAddr + 0x18, &size,  4)) return false;
+    if (size < 1 || size > 128) return false;
+    if (items < 0x100000000ULL) return false;
 
-    // Tenta os dois headers (0x10 e 0x20)
-    const u64 tryHeaders[] = { kIl2CppArrayHeaderSize, 0x10ULL };
-    for (u64 hdr : tryHeaders) {
-        u64 first = 0;
-        if (!Rd(t, data + hdr, &first, 8)) continue;
-        if (first < 0x100000000ULL) continue;
-        int32_t bot = -1;
-        if (!Rd(t, first + Offsets::Player_IsClientBot, &bot, 4)) continue;
-        if (bot != 0 && bot != 1) continue;
-        
-        firstOut = first; countOut = cnt; 
-        char buf[128];
-        snprintf(buf, sizeof(buf), "%s: OK (hdr=0x%llx, data=0x%llx, cnt=%u, first=0x%llx)", 
-                 label, (unsigned long long)hdr, (unsigned long long)data, cnt, (unsigned long long)first);
-        grLog(buf);
-        return true;
-    }
-    return false;
+    // Array layout: +0x20 = primeiro elemento
+    u64 first = 0;
+    if (!Rd(t, items + 0x20, &first, 8)) return false;
+    if (first < 0x100000000ULL) return false;
+
+    // Valida IsClientBot (deve ser 0 ou 1)
+    int32_t bot = -1;
+    if (!Rd(t, first + Offsets::Player_IsClientBot, &bot, 4)) return false;
+    if (bot != 0 && bot != 1) return false;
+
+    // Valida Transform (deve existir um ponteiro válido)
+    u64 tr = 0;
+    if (!Rd(t, first + Offsets::Player_MainCameraTransform, &tr, 8) || tr < 0x100000000ULL) return false;
+
+    // Valida Posição (não pode ser NaN, zero absoluto ou fora dos limites do mapa)
+    float pos[3] = {0};
+    if (!Rd(t, tr + Offsets::Transform_Position, pos, sizeof(pos))) return false;
+    if (std::isnan(pos[0]) || std::isnan(pos[1]) || std::isnan(pos[2])) return false;
+    if (pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f) return false;
+    if (fabsf(pos[0]) > 10000.0f || fabsf(pos[1]) > 10000.0f || fabsf(pos[2]) > 10000.0f) return false;
+
+    firstOut = first; countOut = size; return true;
 }
 
 static u64 FindListFromMG(task_t t, u64 mg) {
     if (!mg) return 0;
-    int probed = 0;
-    for (u64 off = Offsets::JM_Candidate_Min; off <= Offsets::JM_Candidate_Max; off += Offsets::JM_Candidate_Step) {
-        u64 cand = 0;
-        if (!Rd(t, mg + off, &cand, 8) || cand < 0x100000000ULL) continue;
-        probed++;
-        for (u64 lo : { (u64)Offsets::JM_PlayerList, (u64)Offsets::JM_PlayerList2 }) {
-            u64 listAddr = 0;
-            if (!Rd(t, cand + lo, &listAddr, 8) || !listAddr) continue;
-            u64 first = 0; u32 cnt = 0;
-            char lbl[128]; 
-            snprintf(lbl, sizeof(lbl), "FindList MG+0x%llx -> +0x%llx", (unsigned long long)off, (unsigned long long)lo);
-            if (LooksLikeList(t, listAddr, first, cnt, lbl)) return listAddr;
-        }
+
+    std::vector<u64> bases;
+    bases.push_back(mg); // MatchGame base
+
+    // Tenta ler o MatchGame_M_Match (+0x90)
+    u64 matchObj = 0;
+    if (Rd(t, mg + 0x90, &matchObj, 8) && matchObj > 0x100000000ULL) {
+        bases.push_back(matchObj);
     }
-    if (probed > 0 && !g_list_fail_logged.load(std::memory_order_relaxed)) {
-        if (g_list_fail_logged.exchange(true, std::memory_order_relaxed) == false) {
-            char buf[128]; 
-            snprintf(buf, sizeof(buf), "FindList: nenhum candidato válido (probed %d offsets)", probed);
-            grLog(buf);
+
+    for (u64 base : bases) {
+        for (u64 off = 0; off < 0x2000; off += 8) {
+            u64 listAddr = 0;
+            if (!Rd(t, base + off, &listAddr, 8) || listAddr < 0x100000000ULL) continue;
+
+            u64 first = 0; u32 cnt = 0;
+            if (LooksLikeList(t, listAddr, first, cnt)) {
+                if (!g_list_found_logged.exchange(true)) {
+                    char buf[256];
+                    snprintf(buf, sizeof(buf), "LISTA ENCONTRADA em 0x%llx (base+0x%llx, cnt=%u)", 
+                             (unsigned long long)listAddr, (unsigned long long)off, cnt);
+                    grLog(buf);
+                }
+                return listAddr;
+            }
         }
     }
     return 0;
@@ -420,11 +431,11 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     out.clear();
     u64 listAddr = FindListFromMG(t, mg);
     if (!listAddr) return 0;
-    u64 data = 0;
+    u64 items = 0;
     u32 cnt  = 0;
-    if (!Rd(t, listAddr + Offsets::List_Data,  &data, 8) || !data) return 0;
-    if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  4)) return 0;
-    if (cnt < 1 || cnt > 512) return 0;
+    if (!Rd(t, listAddr + 0x10, &items, 8) || !items) return 0;
+    if (!Rd(t, listAddr + 0x18, &cnt,  4)) return 0;
+    if (cnt < 1 || cnt > 128) return 0;
     out.reserve((size_t)cnt);
 
     int lastIsQuat = -1;
@@ -432,7 +443,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
 
     for (u32 i = 0; i < cnt; ++i) {
         u64 p = 0;
-        if (!Rd(t, data + kIl2CppArrayHeaderSize + (u64)i*8, &p, 8) || !p) continue;
+        if (!Rd(t, items + 0x20 + (u64)i*8, &p, 8) || !p) continue;
         if (p < 0x100000000ULL) continue;
 
         PlayerRow pr{};
@@ -473,12 +484,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
                          lastIsQuat ? "QUATERNION (convertido para Euler)" : "EULER (usado direto)");
                 grLog(buf);
             }
-        }
-    } else if (cnt > 0 && !g_rotation_logged.load(std::memory_order_relaxed)) {
-        if (g_rotation_logged.exchange(true, std::memory_order_relaxed) == false) {
-            char buf[128];
-            snprintf(buf, sizeof(buf), "WalkPlayers: lista tem %u itens mas nenhum virou PlayerRow (transforms falharam)", cnt);
-            grLog(buf);
         }
     }
 
