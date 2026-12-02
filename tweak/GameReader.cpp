@@ -23,10 +23,8 @@ namespace oll {
 typedef uint64_t u64;
 typedef uint32_t u32;
 
-// Offset (u64 -> char* C string) of the player name field inside the
-// Player struct. 0 disables name reads; ESP Name toggle then draws
-// nothing for that entity (empty string) instead of a fake P_xxxx tag.
-// Fill with the real offset once dumped from the current FF binary.
+// Offset do nome do jogador (u64 -> char* C string).
+// 0 = desabilitado. Só preencha após dumpar o binário do Free Fire.
 static constexpr u64 kPlayerNameOff = 0;
 
 struct PlayerRow {
@@ -64,7 +62,6 @@ static bool WriteRaw(task_t t, u64 addr, const void* buf, u64 sz) {
 static bool Rd(task_t t, u64 a, void* b, size_t s) { return ReadRaw(t,a,b,s); }
 static bool Wr(task_t t, u64 a, const void* b, size_t s) { return WriteRaw(t,a,b,s); }
 
-// Read a C-string from a remote pointer with sanity checks.
 static bool ReadCString(task_t t, u64 addr, char* out, size_t cap) {
     if (!addr || addr < 0x100000000ULL || cap < 2) return false;
     out[0] = 0;
@@ -111,8 +108,6 @@ static bool AttachTask() {
     std::lock_guard<std::mutex> lk(g_taskMu);
 
     if (g_task != MACH_PORT_NULL) {
-        // Aliveness check: task_info returns KERN_INVALID_ARGUMENT once the
-        // port is dead. Catches a killed game whose port wasn't deallocated.
         struct task_basic_info info;
         mach_msg_type_number_t info_count = TASK_BASIC_INFO_COUNT;
         kern_return_t kr = task_info(g_task, TASK_BASIC_INFO,
@@ -265,8 +260,6 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     return mg;
 }
 
-// Il2Cpp List<T>: _items @ 0x10 (u64), _size @ 0x18 (int32), _version @ 0x1C.
-// Reading _size as u64 pulls _version into the high dword; read as u32.
 static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut) {
     firstOut = 0; countOut = 0;
     if (!listAddr || listAddr < 0x100000000ULL) return false;
@@ -305,9 +298,8 @@ static bool ReadVec3(task_t t, u64 addr, float& x, float& y, float& z) {
     x = v[0]; y = v[1]; z = v[2]; return true;
 }
 
-// NOTE: assumes Transform_Rotation holds two floats {pitch, yaw} in degrees.
-// If the current FF binary uses {x,y,z} in radians, or a quaternion, this
-// must be adjusted — runtime symptom is Aimbot missing + ESP boxes wrong.
+// AVISO: Transform_Rotation pode ser quaternion na versão atual do jogo.
+// Essa função lê {pitch, yaw} direto. Se o ESP projetar errado, é aqui.
 static bool ReadEuler(task_t t, u64 addr, float& pitch, float& yaw) {
     float e[3];
     if (!Rd(t, addr, e, sizeof(e))) return false;
@@ -339,6 +331,8 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         int32_t team = 0, bot = 0;
         if (Rd(t, p + Offsets::Player_TeamModeID, &team, 4)) pr.team = team;
         if (Rd(t, p + Offsets::Player_IsClientBot, &bot,  4)) pr.is_bot = (bot != 0);
+        
+        // AVISO: leitura de HP em TeamModeID + 4 é um chute não confirmado.
         float hp = -1.0f;
         Rd(t, p + Offsets::Player_TeamModeID + 4, &hp, 4);
         pr.health = hp;
@@ -380,7 +374,6 @@ static void VecToAngles(float dx, float dy, float dz, float& pitch, float& yaw) 
     pitch = atan2f(-dy, horiz) * R2D;
 }
 
-// Wrap delta into [-180, +180] so the +179 -> -179 transition doesn't blow up.
 static inline float NormalizeDelta180(float d) {
     while (d >  180.0f) d -= 360.0f;
     while (d < -180.0f) d += 360.0f;
@@ -436,6 +429,7 @@ void GameReader::LoopThread() {
     while (running_.load()) {
         task_t t = T();
         if (!t) {
+            taskOk_.store(false); // Fix: atualiza o estado se não tem task
             AttachTask();
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             continue;
@@ -449,6 +443,7 @@ void GameReader::LoopThread() {
             mg_.store(mg); gf_.store(gf);
             if (!mg) {
                 if (++failStreak > 60) {
+                    taskOk_.store(false); // Fix: derruba o estado no disconnect
                     InvalidateTask();
                     failStreak = 0;
                     AttachTask();
@@ -495,7 +490,7 @@ void GameReader::LoopThread() {
                     float dx = r.x - localRow->x, dy = r.y - localRow->y, dz = r.z - localRow->z;
                     e.distance = sqrtf(dx*dx + dy*dy + dz*dz);
                 } else e.distance = -1.0f;
-                // Real name only; no P_xxxx fallback.
+                
                 if (r.name[0]) {
                     strncpy(e.name, r.name, sizeof(e.name) - 1);
                     e.name[sizeof(e.name) - 1] = 0;

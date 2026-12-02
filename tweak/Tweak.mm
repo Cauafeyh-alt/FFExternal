@@ -12,6 +12,7 @@
 static UIWindow *g_overlayWin = nil;
 static float g_screenW = 390.0f;
 static float g_screenH = 844.0f;
+static bool g_wrote_ok = false;
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
 
 static void oll_write_ok(void) {
@@ -138,6 +139,13 @@ static void FFSyncConfigLoop(void) {
         oll::FFConfig cfg = oll::GameReader::Instance().GetConfig();
         FFReadSharedConfig(cfg);
         oll::GameReader::Instance().SetConfig(cfg);
+
+        // Marcador honesto: só avisa que carregou quando o task port abrir de verdade.
+        if (!g_wrote_ok && oll::GameReader::Instance().HaveTaskPort()) {
+            oll_write_ok();
+            g_wrote_ok = true;
+        }
+
         FFSyncConfigLoop();
     });
 }
@@ -157,8 +165,6 @@ static void oll_boot_overlay(void) {
     g_overlayWin.userInteractionEnabled = NO;
 
     FFSyncConfigLoop();
-    
-    oll_write_ok();
 }
 
 __attribute__((constructor))

@@ -91,7 +91,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     uint32_t done_flag = 0;
     mach_vm_size_t got = 0;
 
-    // Non-trivial initializers must be outside the goto range (C++ rule).
     ThreadArgs args = { 0, 0, 0, 0 };
     uint64_t offset_thread_func = 0;
 
@@ -183,34 +182,36 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    // Kill the parked bootstrap thread before we free its stack.
-    // On -14 (timeout) we leave it running: the thread may still be inside
-    // pthread_create holding internal locks, and thread_terminate mid-call
-    // can wedge the target's pthread subsystem. A parked raw thread + one
-    // leaked page is cheaper than a deadlocked game.
+    // Gerenciamento de threads e memória (conserta a race e o leak do -14)
     if (thread != MACH_PORT_NULL) {
-        if (ret != -14) {
+        if (ret == -14) {
+            // Timeout: o bootstrap pode estar preso no pthread_create. Matamos a thread.
             thread_terminate(thread);
-            // Give the kernel a beat to actually reclaim the thread before
-            // unmapping the stack it was running on.
-            usleep(50000);
         }
+        
+        // Espera a thread realmente morrer (pthread_exit ou thread_terminate) para
+        // evitar race de desalocação de código remoto enquanto ela ainda executa.
+        thread_basic_info_data_t tinfo;
+        mach_msg_type_number_t tcount = THREAD_BASIC_INFO_COUNT;
+        for (int i = 0; i < 50; ++i) { // até 500ms
+            if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&tinfo, &tcount) != KERN_SUCCESS) break;
+            usleep(10000);
+        }
+
         mach_port_deallocate(mach_task_self(), thread);
         thread = MACH_PORT_NULL;
     }
 
-    // Release every remote allocation. Skipped on -14 for the reason above.
-    // Best-effort: a failed dealloc must not mask the primary return code.
-    if (task != MACH_PORT_NULL && ret != -14) {
+    if (task != MACH_PORT_NULL) {
         if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
         if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
         if (result_slot)      mach_vm_deallocate(task, result_slot,      272);
         if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
         if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
         if (stack_addr)       mach_vm_deallocate(task, stack_addr,       stack_size);
+        
+        mach_port_deallocate(mach_task_self(), task);
     }
-
-    if (task != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), task);
 
     snprintf(buf, sizeof(buf), "injector: retornando %d", ret);
     injectLog(buf);
