@@ -33,16 +33,53 @@ extern "C" void oll_pthread_bootstrap();
 extern "C" void oll_thread_func();
 extern "C" uint64_t oll_pthread_bootstrap_size;
 
-static bool IsAllowedPath(const char* p) { /* idêntico */ }
+static bool IsAllowedPath(const char* p) {
+    if (!p) return false;
+    size_t len = strlen(p);
+    if (len >= 15 && strcmp(p + len - 15, "FFOverlay.dylib") == 0) return true;
+    if (len >= 21 && strcmp(p + len - 21, "FFOverlay_probe.dylib") == 0) return true;
+    return false;
+}
 
-static void injectLog(const char *msg) { /* idêntico */ }
+static void injectLog(const char *msg) {
+    FILE *f = fopen("/var/mobile/onInject.log", "a");
+    if (!f) return;
+    fprintf(f, "%s\n", msg ? msg : "(null)");
+    fflush(f);
+    fclose(f);
+}
 
-static pid_t find_pid(const char* name) { /* idêntico */ }
+static pid_t find_pid(const char* name) {
+    if (!name) return -1;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) < 0) return -1;
+    struct kinfo_proc *procs = (struct kinfo_proc*)malloc(size);
+    if (!procs) return -1;
+    if (sysctl(mib, 4, procs, &size, NULL, 0) < 0) { free(procs); return -1; }
+    size_t n = size / sizeof(struct kinfo_proc);
+    pid_t pid = -1;
+    for (size_t i = 0; i < n; ++i) {
+        const char* nm = procs[i].kp_proc.p_comm;
+        if (nm && strstr(nm, name)) { pid = procs[i].kp_proc.p_pid; break; }
+    }
+    free(procs);
+    return pid;
+}
 
-static void* resolve_sym(const char* name) { /* idêntico */ }
+static void* resolve_sym(const char* name) {
+    if (!name) return NULL;
+    void *h = dlopen("/usr/lib/system/libsystem_pthread.dylib", RTLD_NOW);
+    void *sym = h ? dlsym(h, name) : NULL;
+    if (!sym) {
+        h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW);
+        sym = h ? dlsym(h, name) : NULL;
+    }
+    if (sym) dlclose(h);
+    return sym;
+}
 
 // Lê dying flag do result_slot. true se dying==7, false caso contrário.
-// Não é prova de morte — é "último sinal antes de pthread_exit".
 static bool AuxDying(task_t task, mach_vm_address_t result_slot) {
     if (!task || !result_slot) return false;
     uint32_t dying = 0;
@@ -52,21 +89,6 @@ static bool AuxDying(task_t task, mach_vm_address_t result_slot) {
         || got != 4)
         return false;
     return dying == 7;
-}
-
-// Lê o port do aux se o stub tiver escrito. O stub atual NÃO escreve
-// o port (pthread_mach_thread_np não é chamado no assembly), então
-// esta função retorna 0 e o injetor não confia nela. Fica como
-// placeholder pra quando o stub fizer a conversão.
-static mach_port_name_t AuxPortIfWritten(task_t task, mach_vm_address_t result_slot) {
-    if (!task || !result_slot) return MACH_PORT_NULL;
-    uint32_t port = 0;
-    mach_vm_size_t got = 0;
-    if (mach_vm_read_overwrite(task, result_slot + kOffAuxPort, 4,
-                                (mach_vm_address_t)&port, &got) != KERN_SUCCESS
-        || got != 4 || port == 0)
-        return MACH_PORT_NULL;
-    return (mach_port_name_t)port;
 }
 
 int oll_inject(const char* target_proc, const char* dylib_path) {
@@ -189,13 +211,12 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    // 1. Checa se o aux já sinalizou dying ANTES de matar o bootstrap.
-    //    Se sim, o aux vai sair sozinho.
+    // 1. Checa dying antes de matar o bootstrap.
     if (task != MACH_PORT_NULL && result_slot) {
         if (AuxDying(task, result_slot)) {
             aux_dying_observed = true;
             injectLog("injector: aux já em dying — aguardando grace.");
-            usleep(500000); // 500 ms de graça
+            usleep(500000);
         }
     }
 
@@ -214,17 +235,17 @@ out:
         thread = MACH_PORT_NULL;
     }
 
-    // 3. Se o aux não sinalizou dying ainda, escreve shutdown e polla.
+    // 3. Se o aux não sinalizou dying ainda, shutdown + poll.
     if (task != MACH_PORT_NULL && result_slot && !aux_dying_observed) {
         uint32_t shutdown = 1;
         mach_vm_write(task, result_slot + kOffShutdown, (vm_offset_t)&shutdown, 4);
 
-        for (int i = 0; i < 300; ++i) { // 3 s
+        for (int i = 0; i < 300; ++i) {
             usleep(10000);
             if (AuxDying(task, result_slot)) {
                 aux_dying_observed = true;
                 injectLog("injector: aux sinalizou dying durante poll.");
-                usleep(500000); // grace 500 ms
+                usleep(500000);
                 break;
             }
         }
@@ -234,9 +255,6 @@ out:
     }
 
     // 4. Cleanup condicional.
-    //    - path/args: sempre libera (ninguém mais usa).
-    //    - stack: só libera se bootstrap_terminated_ok.
-    //    - stub/result/pthread_t_slot: só libera se aux_dying_observed.
     if (task != MACH_PORT_NULL) {
         if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
         if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));

@@ -16,6 +16,7 @@ static const char* kTargetProc = "FreeFire";
 static const char* kTapLog     = "/var/mobile/onInject.log";
 static const char* kOverlayOkPrefs = "/var/mobile/Library/Preferences/FFOverlay_ok.txt";
 static const char* kOverlayOkRoot  = "/var/mobile/FFOverlay_ok.txt";
+static const char* kProbeOkPrefs   = "/var/mobile/Library/Preferences/FFProbe_ok.txt";
 static const char* kFFBundleID = "com.dts.freefireth";
 
 static NSString *S(const char *c) { return c ? [NSString stringWithUTF8String:c] : @""; }
@@ -29,6 +30,7 @@ static void tapLog(const char *msg) {
 }
 
 static pid_t find_pid_named(const char* name) {
+    if (!name) return -1;
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t size = 0;
     if (sysctl(mib, 4, NULL, &size, NULL, 0) < 0) return -1;
@@ -38,7 +40,7 @@ static pid_t find_pid_named(const char* name) {
     size_t n = size / sizeof(struct kinfo_proc);
     pid_t pid = -1;
     for (size_t i = 0; i < n; ++i) {
-        if (strstr(procs[i].kp_proc.p_comm, name)) {
+        if (procs[i].kp_proc.p_comm && strstr(procs[i].kp_proc.p_comm, name)) {
             pid = procs[i].kp_proc.p_pid; break;
         }
     }
@@ -104,36 +106,79 @@ static BOOL overlayExists(void) {
     return NO;
 }
 
-static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errlen) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) { snprintf(errbuf, errlen, "open falhou: %s", strerror(errno)); return -1; }
-    uint32_t magic = 0;
-    size_t got = 0;
-    uint8_t *p = (uint8_t *)&magic;
-    while (got < sizeof(magic)) {
-        ssize_t n = read(fd, p + got, sizeof(magic) - got);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            int e = errno;
-            close(fd);
-            snprintf(errbuf, errlen, "read falhou: %s", strerror(e));
-            return -2;
-        }
-        if (n == 0) break;
-        got += (size_t)n;
+static BOOL probeExists(void) {
+    if (access(kProbeOkPrefs, F_OK) == 0) return YES;
+    NSString *ffDir = findFFContainer();
+    if (ffDir) {
+        NSString *probe = [NSString stringWithFormat:@"%@/Documents/FFProbe_ok.txt", ffDir];
+        if (access([probe UTF8String], F_OK) == 0) return YES;
     }
-    close(fd);
-    if (got < sizeof(magic)) { snprintf(errbuf, errlen, "header incompleto"); return -3; }
-    if (magic != 0xFEEDFACFu) { snprintf(errbuf, errlen, "magic inválido"); return -4; }
-    if (access(path, R_OK) != 0) { snprintf(errbuf, errlen, "access R_OK negou"); return -5; }
-    return 0;
+    return NO;
+}
+
+// Copia um dylib do bundle pro container do FF e devolve o path final.
+// Retorna nil em qualquer falha, já escrevendo no status.
+static NSString *copyDylibToFF(NSString *resourceName, NSString **errOut) {
+    NSString *ffDir = findFFContainer();
+    if (!ffDir) {
+        if (errOut) *errOut = @"container do Free Fire não achado";
+        return nil;
+    }
+
+    NSString *tmpDir   = [NSString stringWithFormat:@"%@/tmp", ffDir];
+    NSString *destPath = [NSString stringWithFormat:@"%@/%@.dylib", tmpDir, resourceName];
+
+    [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+
+    NSString *src = [[NSBundle mainBundle] pathForResource:resourceName ofType:@"dylib"];
+    if (!src) {
+        if (errOut) *errOut = [NSString stringWithFormat:@"bundle sem %@.dylib", resourceName];
+        return nil;
+    }
+
+    [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
+    NSError *cpErr = nil;
+    if (![[NSFileManager defaultManager] copyItemAtPath:src toPath:destPath error:&cpErr]) {
+        if (errOut) *errOut = [NSString stringWithFormat:@"cópia falhou: %@", cpErr.localizedDescription];
+        return nil;
+    }
+    chmod([destPath UTF8String], 0755);
+    return destPath;
+}
+
+// Traduz o retorno de oll_inject em mensagem legível.
+static NSString *describeInjectResult(int r, BOOL loaded) {
+    if (loaded) return @"OVERLAY CARREGOU!";
+    switch (r) {
+        case 0:  return @"inject retornou 0 mas marcador não apareceu (dlopen talvez em loop)";
+        case -1: return @"FALHOU: args inválidos ou pid não achado";
+        case -2: return @"FALHOU: task_for_pid negou (checar entitlement task_for_pid-allow)";
+        case -3: return @"FALHOU: símbolo não resolvido (dlopen/pthread_create/pthread_exit/usleep)";
+        case -4: return @"FALHOU: mach_vm_allocate(path)";
+        case -5: return @"FALHOU: mach_vm_write(path)";
+        case -6: return @"FALHOU: mach_vm_allocate(result_slot/pthread_t_slot/args)";
+        case -7: return @"FALHOU: mach_vm_write(args)";
+        case -8: return @"FALHOU: mach_vm_allocate(stack)";
+        case -9: return @"FALHOU: mach_vm_protect(stack)";
+        case -10:return @"FALHOU: thread_create_running recusou (PAC/W^X — ver log kr)";
+        case -11:return @"FALHOU: mach_vm_allocate(stub_remote)";
+        case -12:return @"FALHOU: mach_vm_write(stub_remote)";
+        case -13:return @"FALHOU: mach_vm_protect R|X falhou (W^X do alvo)";
+        case -14:return @"FALHOU: timeout 15s (thread aux travada)";
+        case -15:return @"FALHOU: pthread_create dentro do alvo";
+        case -16:return @"FALHOU: dlopen devolveu NULL (dylib não assinada ou arch)";
+        default: return [NSString stringWithFormat:@"FALHOU: oll_inject = %d", r];
+    }
 }
 
 @interface OllViewController : UIViewController
 @property (nonatomic, strong) UISwitch *swAimbot, *swEspBox, *swEspLine, *swEspHealth, *swEspName;
 @property (nonatomic, strong) UISlider *slFov, *slSmooth;
 @property (nonatomic, strong) UILabel *lbFovVal, *lbSmoothVal, *lbStatus;
-@property (nonatomic, strong) UIButton *btnInject;
+@property (nonatomic, strong) UIButton *btnInject, *btnProbe;
 @property (nonatomic, strong) UIScrollView *scroll;
 @end
 
@@ -183,6 +228,17 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     [self.btnInject.heightAnchor constraintEqualToConstant:56].active = YES;
     [self.btnInject addTarget:self action:@selector(onInject) forControlEvents:UIControlEventTouchUpInside];
     [stack addArrangedSubview:self.btnInject];
+
+    self.btnProbe = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.btnProbe setTitle:@"INJETAR PROBE (diagnóstico)" forState:UIControlStateNormal];
+    [self.btnProbe setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.btnProbe.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    self.btnProbe.backgroundColor = [UIColor colorWithRed:0.20 green:0.45 blue:0.75 alpha:1.0];
+    self.btnProbe.layer.cornerRadius = 10;
+    self.btnProbe.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.btnProbe.heightAnchor constraintEqualToConstant:48].active = YES;
+    [self.btnProbe addTarget:self action:@selector(onProbe) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:self.btnProbe];
 
     self.lbStatus = [[UILabel alloc] init];
     self.lbStatus.numberOfLines = 0;
@@ -320,30 +376,17 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 - (void)onInject {
     tapLog("onInject: handler disparou");
     self.btnInject.enabled = NO;
+    self.btnProbe.enabled = NO;
     clearOverlayMarkers();
     [self updateStatus:@"copiando dylib pro container do FF..."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *ffDir = findFFContainer();
-        if (!ffDir) {
-            [self updateStatus:@"ERRO: container do Free Fire não achado."];
+        NSString *err = nil;
+        NSString *destPath = copyDylibToFF(@"FFOverlay", &err);
+        if (!destPath) {
+            [self updateStatus:[NSString stringWithFormat:@"ERRO: %@", err ?: @"desconhecido"]];
             return;
         }
-
-        NSString *tmpDir = [NSString stringWithFormat:@"%@/tmp", ffDir];
-        NSString *destPath = [NSString stringWithFormat:@"%@/FFOverlay.dylib", tmpDir];
-
-        [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
-
-        NSString *src = [[NSBundle mainBundle] pathForResource:@"FFOverlay" ofType:@"dylib"];
-        [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
-        NSError *cpErr = nil;
-        if (![[NSFileManager defaultManager] copyItemAtPath:src toPath:destPath error:&cpErr]) {
-            NSString *msg = [NSString stringWithFormat:@"ERRO cópia: %@", cpErr.localizedDescription];
-            [self updateStatus:msg];
-            return;
-        }
-        chmod([destPath UTF8String], 0755);
 
         [self updateStatus:@"dylib no container do FF. Injetando..."];
         tapLog([[NSString stringWithFormat:@"main: dylib copiada pra %@", destPath] UTF8String]);
@@ -356,27 +399,42 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
             usleep(100000);
         }
 
-        NSString *final;
-        if (loaded) {
-            final = @"OVERLAY CARREGOU!";
-        } else if (r == -15) {
-            final = @"FALHOU: pthread_create recusou (olhar log abaixo)";
-        } else if (r == -16) {
-            final = @"FALHOU: dlopen devolveu NULL (olhar log abaixo)";
-        } else if (r == -14) {
-            final = @"FALHOU: timeout da thread (olhar log abaixo)";
-        } else if (r == -10) {
-            final = @"FALHOU: thread_create_running recusou (PAC/W^X — ver log kr)";
-        } else if (r == -13) {
-            final = @"FALHOU: mach_vm_protect R|X falhou (W^X do alvo)";
-        } else if (r == -2) {
-            final = @"FALHOU: task_for_pid negou (checar entitlement task_for_pid-allow)";
-        } else {
-            final = [NSString stringWithFormat:@"FALHOU\noll_inject = %d", r];
-        }
-
+        NSString *final = describeInjectResult(r, loaded);
         NSString *logs = [self readInjectLog];
         NSString *output = [NSString stringWithFormat:@"%@\n\n--- LOG ---\n%@", final, logs];
+        [self updateStatus:output];
+    });
+}
+
+- (void)onProbe {
+    tapLog("onProbe: handler disparou");
+    self.btnInject.enabled = NO;
+    self.btnProbe.enabled = NO;
+    unlink(kProbeOkPrefs);
+    [self updateStatus:@"copiando probe pro container do FF..."];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *err = nil;
+        NSString *destPath = copyDylibToFF(@"FFOverlay_probe", &err);
+        if (!destPath) {
+            [self updateStatus:[NSString stringWithFormat:@"ERRO: %@", err ?: @"desconhecido"]];
+            return;
+        }
+
+        [self updateStatus:@"probe no container. Injetando..."];
+        tapLog([[NSString stringWithFormat:@"main: probe copiado pra %@", destPath] UTF8String]);
+
+        int r = oll_inject(kTargetProc, [destPath UTF8String]);
+
+        BOOL loaded = NO;
+        for (int i = 0; i < 50; ++i) {
+            if (probeExists()) { loaded = YES; break; }
+            usleep(100000);
+        }
+
+        NSString *final = describeInjectResult(r, loaded);
+        NSString *logs = [self readInjectLog];
+        NSString *output = [NSString stringWithFormat:@"PROBE: %@\n\n--- LOG ---\n%@", final, logs];
         [self updateStatus:output];
     });
 }
@@ -385,6 +443,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     dispatch_async(dispatch_get_main_queue(), ^{
         self.lbStatus.text = text;
         self.btnInject.enabled = YES;
+        self.btnProbe.enabled = YES;
     });
 }
 
