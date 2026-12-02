@@ -19,9 +19,6 @@ static constexpr mach_vm_size_t kResultSlotSize = 384;
 static constexpr mach_vm_address_t kOffShutdown = 260;
 static constexpr mach_vm_address_t kOffResult   = 264;
 static constexpr mach_vm_address_t kOffDying    = 272;
-// kOffIntent (268) e kOffAuxPort (280) não são lidos pelo C++.
-// O stub continua escrevendo intent=4 em +268 (útil para debug futuro),
-// mas nenhuma struct ou código em +280 é tocada.
 
 struct ThreadArgs {
     mach_vm_address_t path;
@@ -80,7 +77,6 @@ static void* resolve_sym(const char* name) {
     return sym;
 }
 
-// Lê dying flag do result_slot. true se dying==7, false caso contrário.
 static bool AuxDying(task_t task, mach_vm_address_t result_slot) {
     if (!task || !result_slot) return false;
     uint32_t dying = 0;
@@ -212,8 +208,14 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    // 1. Checa dying antes de matar o bootstrap.
-    if (task != MACH_PORT_NULL && result_slot) {
+    // Se a bootstrap NUNCA foi criada, nenhuma thread do alvo jamais tocou
+    // em path/stack/stub/result/pthread_t_slot. Tudo pode ser liberado
+    // com segurança — não há use-after-free possível.
+    bool bootstrap_never_created = (thread == MACH_PORT_NULL) &&
+                                   !bootstrap_terminated_ok &&
+                                   !aux_dying_observed;
+
+    if (task != MACH_PORT_NULL && result_slot && !bootstrap_never_created) {
         if (AuxDying(task, result_slot)) {
             aux_dying_observed = true;
             injectLog("injector: aux já em dying — aguardando grace.");
@@ -221,7 +223,6 @@ out:
         }
     }
 
-    // 2. thread_terminate no bootstrap — CHECADO.
     if (thread != MACH_PORT_NULL) {
         kern_return_t tk = thread_terminate(thread);
         if (tk == KERN_SUCCESS) {
@@ -236,8 +237,7 @@ out:
         thread = MACH_PORT_NULL;
     }
 
-    // 3. Se o aux não sinalizou dying ainda, shutdown + poll.
-    if (task != MACH_PORT_NULL && result_slot && !aux_dying_observed) {
+    if (task != MACH_PORT_NULL && result_slot && !aux_dying_observed && !bootstrap_never_created) {
         uint32_t shutdown = 1;
         mach_vm_write(task, result_slot + kOffShutdown, (vm_offset_t)&shutdown, 4);
 
@@ -255,19 +255,18 @@ out:
         }
     }
 
-    // 4. Cleanup condicional.
     if (task != MACH_PORT_NULL) {
         if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
         if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
 
-        if (bootstrap_terminated_ok && stack_addr) {
+        if ((bootstrap_terminated_ok || bootstrap_never_created) && stack_addr) {
             mach_vm_deallocate(task, stack_addr, stack_size);
         } else if (stack_addr) {
             injectLog("injector: stack do bootstrap VAZANDO (thread_terminate falhou).");
         }
 
-        if (aux_dying_observed) {
-            injectLog("injector: aux dying observado — liberando stub/result/slot.");
+        if (aux_dying_observed || bootstrap_never_created) {
+            injectLog("injector: liberando stub/result/slot (aux dead ou nunca existiu).");
             if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
             if (result_slot)      mach_vm_deallocate(task, result_slot,      kResultSlotSize);
             if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
@@ -281,8 +280,8 @@ out:
         mach_port_deallocate(mach_task_self(), task);
     }
 
-    snprintf(buf, sizeof(buf), "injector: retornando %d (bootstrap_ok=%d aux_dying=%d)",
-             ret, bootstrap_terminated_ok, aux_dying_observed);
+    snprintf(buf, sizeof(buf), "injector: retornando %d (bootstrap_ok=%d aux_dying=%d never=%d)",
+             ret, bootstrap_terminated_ok, aux_dying_observed, bootstrap_never_created);
     injectLog(buf);
     return ret;
 }

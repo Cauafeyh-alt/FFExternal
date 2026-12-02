@@ -11,13 +11,14 @@
 
 extern "C" int oll_inject(const char* target_proc, const char* dylib_path);
 
-static const char* kConfigPath = "/var/mobile/FFExternal.plist";
-static const char* kTargetProc = "FreeFire";
-static const char* kTapLog     = "/var/mobile/onInject.log";
+static const char* kConfigPath     = "/var/mobile/FFExternal.plist";
+static const char* kTargetProc     = "FreeFire";
+static const char* kTapLog         = "/var/mobile/onInject.log";
 static const char* kOverlayOkPrefs = "/var/mobile/Library/Preferences/FFOverlay_ok.txt";
 static const char* kOverlayOkRoot  = "/var/mobile/FFOverlay_ok.txt";
 static const char* kProbeOkPrefs   = "/var/mobile/Library/Preferences/FFProbe_ok.txt";
-static const char* kFFBundleID = "com.dts.freefireth";
+static const char* kProbeOkRoot    = "/var/mobile/FFProbe_ok.txt";
+static const char* kFFBundleID     = "com.dts.freefireth";
 
 static NSString *S(const char *c) { return c ? [NSString stringWithUTF8String:c] : @""; }
 
@@ -46,8 +47,20 @@ static NSString *findFFContainer(void) {
     return nil;
 }
 
-// Wipes every marker the overlay writes on load, so the next onInject()
-// cannot pick up a stale "loaded" from a previous run.
+// Config vive em DOIS lugares: /var/mobile/ (rootless + jailbreak) e no
+// container do FF (sandbox-friendly, sempre acessível dentro do FF).
+// O FFExternal grava nos dois. O FFOverlay lê do container do FF,
+// que é o único path garantido dentro do sandbox do FF.
+static NSArray<NSString *> *configPaths(void) {
+    NSMutableArray *arr = [NSMutableArray array];
+    [arr addObject:S(kConfigPath)];
+    NSString *ffDir = findFFContainer();
+    if (ffDir) {
+        [arr addObject:[NSString stringWithFormat:@"%@/Documents/FFExternal.plist", ffDir]];
+    }
+    return arr;
+}
+
 static void clearOverlayMarkers(void) {
     unlink(kOverlayOkPrefs);
     unlink(kOverlayOkRoot);
@@ -63,6 +76,29 @@ static void clearOverlayMarkers(void) {
             if (!m) continue;
             if (![m[@"MCMMetadataIdentifier"] isEqualToString:S(kFFBundleID)]) continue;
             NSString *mk = [dir stringByAppendingPathComponent:@"Documents/FFOverlay_ok.txt"];
+            [fm removeItemAtPath:mk error:nil];
+        }
+    }
+}
+
+// Limpa TANTO os markers do overlay QUANTO os do probe. O onProbe anterior
+// não limpava o do probe, então um FFProbe_ok.txt de sessão antiga fazia
+// onProbe mentir "carregou" mesmo quando a injeção falhava.
+static void clearProbeMarkers(void) {
+    unlink(kProbeOkPrefs);
+    unlink(kProbeOkRoot);
+
+    @autoreleasepool {
+        NSString *base = @"/var/mobile/Containers/Data/Application";
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray<NSString*> *uuids = [fm contentsOfDirectoryAtPath:base error:nil];
+        for (NSString *u in uuids) {
+            NSString *dir  = [NSString stringWithFormat:@"%@/%@", base, u];
+            NSString *meta = [NSString stringWithFormat:@"%@/.com.apple.mobile_container_manager.metadata.plist", dir];
+            NSDictionary *m = [NSDictionary dictionaryWithContentsOfFile:meta];
+            if (!m) continue;
+            if (![m[@"MCMMetadataIdentifier"] isEqualToString:S(kFFBundleID)]) continue;
+            NSString *mk = [dir stringByAppendingPathComponent:@"Documents/FFProbe_ok.txt"];
             [fm removeItemAtPath:mk error:nil];
         }
     }
@@ -89,6 +125,7 @@ static BOOL overlayExists(void) {
 
 static BOOL probeExists(void) {
     if (access(kProbeOkPrefs, F_OK) == 0) return YES;
+    if (access(kProbeOkRoot,  F_OK) == 0) return YES;
     NSString *ffDir = findFFContainer();
     if (ffDir) {
         NSString *probe = [NSString stringWithFormat:@"%@/Documents/FFProbe_ok.txt", ffDir];
@@ -97,8 +134,6 @@ static BOOL probeExists(void) {
     return NO;
 }
 
-// Copia um dylib do bundle pro container do FF e devolve o path final.
-// Retorna nil em qualquer falha, já escrevendo no status.
 static NSString *copyDylibToFF(NSString *resourceName, NSString **errOut) {
     NSString *ffDir = findFFContainer();
     if (!ffDir) {
@@ -130,7 +165,6 @@ static NSString *copyDylibToFF(NSString *resourceName, NSString **errOut) {
     return destPath;
 }
 
-// Traduz o retorno de oll_inject em mensagem legível.
 static NSString *describeInjectResult(int r, BOOL loaded) {
     if (loaded) return @"OVERLAY CARREGOU!";
     switch (r) {
@@ -315,17 +349,20 @@ static NSString *describeInjectResult(int r, BOOL loaded) {
 - (void)onToggle { [self saveConfig]; }
 
 - (void)loadConfig {
-    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:S(kConfigPath)];
-    if (!d) return;
-    self.swAimbot.on    = [d[@"aimbot"]     boolValue];
-    self.swEspBox.on    = [d[@"esp_box"]    boolValue];
-    self.swEspLine.on   = [d[@"esp_line"]   boolValue];
-    self.swEspHealth.on = [d[@"esp_health"] boolValue];
-    self.swEspName.on   = [d[@"esp_name"]   boolValue];
-    if (d[@"aimbot_fov"])    self.slFov.value    = [d[@"aimbot_fov"]    floatValue];
-    if (d[@"aimbot_smooth"]) self.slSmooth.value = [d[@"aimbot_smooth"] floatValue];
-    self.lbFovVal.text    = [NSString stringWithFormat:@"%.0f", self.slFov.value];
-    self.lbSmoothVal.text = [NSString stringWithFormat:@"%.0f", self.slSmooth.value];
+    for (NSString *p in configPaths()) {
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:p];
+        if (!d) continue;
+        self.swAimbot.on    = [d[@"aimbot"]     boolValue];
+        self.swEspBox.on    = [d[@"esp_box"]    boolValue];
+        self.swEspLine.on   = [d[@"esp_line"]   boolValue];
+        self.swEspHealth.on = [d[@"esp_health"] boolValue];
+        self.swEspName.on   = [d[@"esp_name"]   boolValue];
+        if (d[@"aimbot_fov"])    self.slFov.value    = [d[@"aimbot_fov"]    floatValue];
+        if (d[@"aimbot_smooth"]) self.slSmooth.value = [d[@"aimbot_smooth"] floatValue];
+        self.lbFovVal.text    = [NSString stringWithFormat:@"%.0f", self.slFov.value];
+        self.lbSmoothVal.text = [NSString stringWithFormat:@"%.0f", self.slSmooth.value];
+        return;
+    }
 }
 
 - (BOOL)saveConfig {
@@ -338,7 +375,11 @@ static NSString *describeInjectResult(int r, BOOL loaded) {
         @"aimbot_fov":    @(self.slFov.value),
         @"aimbot_smooth": @(self.slSmooth.value),
     };
-    return [d writeToFile:S(kConfigPath) atomically:YES];
+    BOOL ok = NO;
+    for (NSString *p in configPaths()) {
+        if ([d writeToFile:p atomically:YES]) ok = YES;
+    }
+    return ok;
 }
 
 - (NSString *)readInjectLog {
@@ -391,7 +432,7 @@ static NSString *describeInjectResult(int r, BOOL loaded) {
     tapLog("onProbe: handler disparou");
     self.btnInject.enabled = NO;
     self.btnProbe.enabled = NO;
-    unlink(kProbeOkPrefs);
+    clearProbeMarkers();
     [self updateStatus:@"copiando probe pro container do FF..."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{

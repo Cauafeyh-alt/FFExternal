@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include "GameReader.hpp"
 
@@ -22,7 +23,7 @@ static void oll_write_ok(void) {
         fclose(f);
         chmod("/var/mobile/Library/Preferences/FFOverlay_ok.txt", 0644);
     }
-    
+
     @autoreleasepool {
         NSArray<NSString *> *documentDirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         NSString *documents = documentDirs.firstObject;
@@ -74,7 +75,7 @@ static void oll_write_ok(void) {
             CGFloat w = h * 0.45;
             CGFloat x = e.head_x - (w / 2.0);
             CGFloat y = e.head_y;
-            
+
             UIColor *bc = (e.team == 0) ? [UIColor redColor]
                          : (e.team == 1) ? [UIColor cyanColor]
                                          : [UIColor yellowColor];
@@ -120,8 +121,25 @@ static void oll_write_ok(void) {
 }
 @end
 
+// Config lido do sandbox do FF. O FFExternal grava em dois lugares
+// (rootless + container do FF), mas só o container é garantidamente
+// acessível dentro do sandbox do FF.
 static void FFReadSharedConfig(oll::FFConfig& out) {
-    NSDictionary* d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/FFExternal.plist"];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+
+    // 1. HOME do processo — dentro do FF, é o container do FF.
+    const char* home = getenv("HOME");
+    if (home) {
+        [paths addObject:[NSString stringWithFormat:@"%s/Documents/FFExternal.plist", home]];
+    }
+    // 2. Fallback rootless/jailbreak.
+    [paths addObject:@"/var/mobile/FFExternal.plist"];
+
+    NSDictionary *d = nil;
+    for (NSString *p in paths) {
+        d = [NSDictionary dictionaryWithContentsOfFile:p];
+        if (d) break;
+    }
     if (!d) return;
 
     if (d[@"aimbot"])         out.aimbot       = [d[@"aimbot"] boolValue];
@@ -140,9 +158,6 @@ static void FFSyncConfigLoop(void) {
         FFReadSharedConfig(cfg);
         oll::GameReader::Instance().SetConfig(cfg);
 
-        // Checa se a porta abriu E se existem ENTIDADES visíveis prontas pra desenhar.
-        // PlayerCount() conta até os que falharam na projeção W2S. GetSnapshot().size()
-        // só conta os projetados com sucesso.
         if (!g_wrote_ok && oll::GameReader::Instance().HaveTaskPort() && !oll::GameReader::Instance().GetSnapshot().empty()) {
             oll_write_ok();
             g_wrote_ok = true;
