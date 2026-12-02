@@ -18,9 +18,10 @@
 static constexpr mach_vm_size_t kResultSlotSize = 384;
 static constexpr mach_vm_address_t kOffShutdown = 260;
 static constexpr mach_vm_address_t kOffResult   = 264;
-static constexpr mach_vm_address_t kOffIntent   = 268;
 static constexpr mach_vm_address_t kOffDying    = 272;
-static constexpr mach_vm_address_t kOffAuxPort  = 280;
+// kOffIntent (268) e kOffAuxPort (280) não são lidos pelo C++.
+// O stub continua escrevendo intent=4 em +268 (útil para debug futuro),
+// mas nenhuma struct ou código em +280 é tocada.
 
 struct ThreadArgs {
     mach_vm_address_t path;
