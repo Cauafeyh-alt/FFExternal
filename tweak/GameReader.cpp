@@ -57,7 +57,6 @@ static std::atomic<bool> g_mg_logged{false};
 static std::atomic<bool> g_global_scan_logged{false};
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 
-// Cache global da lista de players
 static u64 g_cached_list_addr = 0;
 
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
@@ -159,42 +158,38 @@ static std::vector<Range> Regions(task_t t) {
     return out;
 }
 
-// --- O SCANNER GLOBAL ---
-// Procura por uma List<Player> validando a array e o Transform do primeiro player.
+// --- O SCANNER GLOBAL REFINADO ---
 static u64 FindPlayerListGlobal(task_t t) {
     auto ranges = Regions(t);
     if (ranges.empty()) return 0;
 
     if (!g_global_scan_logged.exchange(true)) {
-        grLog("Iniciando varredura global (pode levar alguns segundos)...");
+        grLog("Iniciando varredura global (filtro cnt>=2, map bounds)...");
     }
 
     const size_t CHUNK_SIZE = 4 * 1024 * 1024;
     std::vector<uint8_t> buffer(CHUNK_SIZE);
 
     for (const auto& r : ranges) {
-        // Pula regiões muito pequenas ou executáveis
         if (r.size < 0x1000) continue;
 
         for (u64 off = 0; off < r.size; off += CHUNK_SIZE) {
             size_t to_read = (size_t)std::min<u64>(CHUNK_SIZE, r.size - off);
             if (!ReadRaw(t, r.base + off, buffer.data(), to_read)) continue;
 
-            // Varre o bloco de 8 em 8 bytes procurando a estrutura de List
             for (size_t i = 0; i < to_read - 0x20; i += 8) {
                 u64 list_addr = r.base + off + i;
                 
                 u64 items = 0;
                 u32 size = 0;
                 
-                // Lê os campos da List (em memória, no buffer)
                 memcpy(&items, buffer.data() + i + 0x10, 8);
                 memcpy(&size,  buffer.data() + i + 0x18, 4);
                 
-                if (size < 1 || size > 50) continue; // Tamanho de partida
+                // Filtro 1: Lista tem que ter mais de 1 player e menos de 64
+                if (size < 2 || size > 64) continue;
                 if (items < 0x100000000ULL) continue;
 
-                // Lê os campos do Array
                 u64 array_data = 0;
                 u32 array_max = 0;
                 if (!Rd(t, items + 0x10, &array_data, 8) || array_data < 0x100000000ULL) continue;
@@ -202,30 +197,27 @@ static u64 FindPlayerListGlobal(task_t t) {
                 
                 if (array_max < size) continue;
 
-                // Lê o primeiro elemento (Player)
                 u64 first_player = 0;
                 if (!Rd(t, array_data + 0x20, &first_player, 8) || first_player < 0x100000000ULL) continue;
 
-                // Vasculha o Player em busca do ponteiro do Transform
-                for (u64 poff = 0; poff < 0x1000; poff += 8) {
+                for (u64 poff = 0x8; poff < 0x800; poff += 8) {
                     u64 tr = 0;
                     if (!Rd(t, first_player + poff, &tr, 8) || tr < 0x100000000ULL) continue;
                     
-                    // Testa os offsets de Vector3 do Unity
                     for (u64 v_off : {0x90ULL, 0x38ULL, 0x0ULL}) {
                         float pos[3];
                         if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
                         if (std::isnan(pos[0]) || std::isnan(pos[1]) || std::isnan(pos[2])) continue;
                         if (pos[0] == 0 && pos[1] == 0 && pos[2] == 0) continue;
-                        if (fabsf(pos[0]) > 5000 || fabsf(pos[1]) > 5000 || fabsf(pos[2]) > 5000) continue;
                         
-                        // ACHAMOS!
+                        // Limites do mapa do FreeFire
+                        if (fabsf(pos[0]) > 1500 || fabsf(pos[1]) > 1500 || fabsf(pos[2]) > 1500) continue;
+                        
                         char buf[256];
-                        snprintf(buf, sizeof(buf), "GLOBAL SCAN: Lista achada em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx",
-                            (unsigned long long)list_addr, size, (unsigned long long)poff, (unsigned long long)v_off);
+                        snprintf(buf, sizeof(buf), "GLOBAL SCAN: Lista achada em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx | XYZ=(%.1f, %.1f, %.1f)",
+                            (unsigned long long)list_addr, size, (unsigned long long)poff, (unsigned long long)v_off, pos[0], pos[1], pos[2]);
                         grLog(buf);
                         
-                        // Atualiza os offsets pro código usar
                         g_transform_off = poff;
                         g_position_off = v_off;
                         
@@ -345,7 +337,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
 
     u64 listAddr = g_cached_list_addr;
     
-    // Se não temos cache, ou se a lista em cache falhou, roda o scan global
     if (!listAddr) {
         listAddr = FindPlayerListGlobal(t);
         if (!listAddr) return 0;
@@ -355,14 +346,14 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     u64 items = 0;
     u32 cnt  = 0;
     if (!Rd(t, listAddr + 0x10, &items, 8) || !items) {
-        g_cached_list_addr = 0; // Limpa cache, force rescan no próximo tick
+        g_cached_list_addr = 0;
         return 0;
     }
     if (!Rd(t, listAddr + 0x18, &cnt,  4)) {
         g_cached_list_addr = 0;
         return 0;
     }
-    if (cnt < 1 || cnt > 50) {
+    if (cnt < 1 || cnt > 64) {
         g_cached_list_addr = 0;
         return 0;
     }
@@ -505,7 +496,6 @@ void GameReader::LoopThread() {
         }
         taskOk_.store(true);
 
-        // O WalkPlayers agora usa o cache do Scan Global
         u64 local = 0;
         std::vector<PlayerRow> rows;
         int n = WalkPlayers(t, 0, local, rows);
