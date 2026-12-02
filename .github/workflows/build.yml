@@ -102,8 +102,13 @@ jobs:
         run: |
           set -e
           BIN=build/verified/Payload/FFExternal.app/FFExternal
+          # Salva a saída do nm em arquivo para evitar SIGPIPE (Broken pipe)
+          nm "$BIN" > build/symbols.txt
           for sym in _oll_inject _oll_pthread_bootstrap _oll_thread_func; do
-            nm "$BIN" | grep -q "$sym" || (echo "ERRO: símbolo $sym ausente"; exit 1)
+            grep -Eq "[[:space:]]${sym}$" build/symbols.txt || {
+              echo "ERRO: símbolo $sym ausente"
+              exit 1
+            }
           done
           echo "símbolos OK"
 

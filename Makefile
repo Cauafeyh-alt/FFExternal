@@ -50,7 +50,8 @@ $(APP_BIN): build/main.o build/injector.o build/injector_stub.o Info.plist Entit
 	cp Info.plist $(APP_DIR)/Info.plist
 	cp Entitlements.plist $(APP_DIR)/Entitlements.plist
 	ldid -SEntitlements.plist $(APP_BIN)
-	@nm $(APP_BIN) | grep -q _oll_pthread_bootstrap || (echo "ERRO: stub não linkou"; exit 1)
+	@nm $(APP_BIN) > build/symbols_app.txt
+	@grep -q "_oll_pthread_bootstrap" build/symbols_app.txt || (echo "ERRO: stub não linkou"; exit 1)
 	@echo "OK: $(APP_BIN) linkado e assinado"
 
 dylibs: $(DYLIB) $(PROBE)
