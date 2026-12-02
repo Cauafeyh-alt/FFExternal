@@ -27,7 +27,7 @@ jobs:
           if ! command -v ldid >/dev/null 2>&1; then
             brew install ldid
           fi
-          ldid --version || true
+          echo "ldid em: $(command -v ldid)"
 
       - name: Verify sources present
         run: |
@@ -38,6 +38,7 @@ jobs:
           test -f tweak/Tweak.mm        || (echo "ERRO: tweak/Tweak.mm ausente"; exit 1)
           test -f tweak/GameReader.cpp  || (echo "ERRO: tweak/GameReader.cpp ausente"; exit 1)
           test -f tweak/FFProbe.mm      || (echo "ERRO: tweak/FFProbe.mm ausente"; exit 1)
+          test -f Entitlements.plist    || (echo "ERRO: Entitlements.plist ausente"; exit 1)
           echo "sources OK"
 
       - name: Build (make clean all)
@@ -52,6 +53,7 @@ jobs:
           for entry in \
             "Payload/FFExternal.app/FFExternal" \
             "Payload/FFExternal.app/Info.plist" \
+            "Payload/FFExternal.app/Entitlements.plist" \
             "Payload/FFExternal.app/FFOverlay.dylib" \
             "Payload/FFExternal.app/FFOverlay_probe.dylib"
           do
