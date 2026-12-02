@@ -47,10 +47,6 @@ static NSString *findFFContainer(void) {
     return nil;
 }
 
-// Config vive em DOIS lugares: /var/mobile/ (rootless + jailbreak) e no
-// container do FF (sandbox-friendly, sempre acessível dentro do FF).
-// O FFExternal grava nos dois. O FFOverlay lê do container do FF,
-// que é o único path garantido dentro do sandbox do FF.
 static NSArray<NSString *> *configPaths(void) {
     NSMutableArray *arr = [NSMutableArray array];
     [arr addObject:S(kConfigPath)];
@@ -81,9 +77,6 @@ static void clearOverlayMarkers(void) {
     }
 }
 
-// Limpa TANTO os markers do overlay QUANTO os do probe. O onProbe anterior
-// não limpava o do probe, então um FFProbe_ok.txt de sessão antiga fazia
-// onProbe mentir "carregou" mesmo quando a injeção falhava.
 static void clearProbeMarkers(void) {
     unlink(kProbeOkPrefs);
     unlink(kProbeOkRoot);
@@ -195,6 +188,7 @@ static NSString *describeInjectResult(int r, BOOL loaded) {
 @property (nonatomic, strong) UILabel *lbFovVal, *lbSmoothVal, *lbStatus;
 @property (nonatomic, strong) UIButton *btnInject, *btnProbe;
 @property (nonatomic, strong) UIScrollView *scroll;
+@property (nonatomic, assign) BOOL operationRunning;
 @end
 
 @implementation OllViewController
@@ -202,6 +196,7 @@ static NSString *describeInjectResult(int r, BOOL loaded) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     tapLog("--- app abriu, viewDidLoad rodou ---");
+    self.operationRunning = NO;
     self.view.backgroundColor = [UIColor colorWithWhite:0.06 alpha:1.0];
     self.title = @"FFExternal";
 
@@ -395,77 +390,106 @@ static NSString *describeInjectResult(int r, BOOL loaded) {
     return last;
 }
 
-- (void)onInject {
-    tapLog("onInject: handler disparou");
+// Inicia uma operação: desabilita os dois botões e marca operationRunning.
+// Se já estiver rodando, retorna NO — o caller deve abortar.
+- (BOOL)beginOperation {
+    if (self.operationRunning) return NO;
+    self.operationRunning = YES;
     self.btnInject.enabled = NO;
     self.btnProbe.enabled = NO;
+    return YES;
+}
+
+// Finaliza uma operação: reativa os botões e limpa o flag.
+- (void)endOperation {
+    self.operationRunning = NO;
+    self.btnInject.enabled = YES;
+    self.btnProbe.enabled = YES;
+}
+
+- (void)onInject {
+    if (![self beginOperation]) {
+        tapLog("onInject: ignorado (operação em andamento)");
+        return;
+    }
+    tapLog("onInject: handler disparou");
     clearOverlayMarkers();
-    [self updateStatus:@"copiando dylib pro container do FF..."];
+    [self setStatus:@"copiando dylib pro container do FF..."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *err = nil;
-        NSString *destPath = copyDylibToFF(@"FFOverlay", &err);
-        if (!destPath) {
-            [self updateStatus:[NSString stringWithFormat:@"ERRO: %@", err ?: @"desconhecido"]];
-            return;
+        @try {
+            NSString *err = nil;
+            NSString *destPath = copyDylibToFF(@"FFOverlay", &err);
+            if (!destPath) {
+                [self setStatus:[NSString stringWithFormat:@"ERRO: %@", err ?: @"desconhecido"]];
+                return;
+            }
+
+            [self setStatus:@"dylib no container do FF. Injetando..."];
+            tapLog([[NSString stringWithFormat:@"main: dylib copiada pra %@", destPath] UTF8String]);
+
+            int r = oll_inject(kTargetProc, [destPath UTF8String]);
+
+            BOOL loaded = NO;
+            for (int i = 0; i < 50; ++i) {
+                if (overlayExists()) { loaded = YES; break; }
+                usleep(100000);
+            }
+
+            NSString *final = describeInjectResult(r, loaded);
+            NSString *logs = [self readInjectLog];
+            NSString *output = [NSString stringWithFormat:@"%@\n\n--- LOG ---\n%@", final, logs];
+            [self setStatus:output];
+        } @finally {
+            [self endOperation];
         }
-
-        [self updateStatus:@"dylib no container do FF. Injetando..."];
-        tapLog([[NSString stringWithFormat:@"main: dylib copiada pra %@", destPath] UTF8String]);
-
-        int r = oll_inject(kTargetProc, [destPath UTF8String]);
-
-        BOOL loaded = NO;
-        for (int i = 0; i < 50; ++i) {
-            if (overlayExists()) { loaded = YES; break; }
-            usleep(100000);
-        }
-
-        NSString *final = describeInjectResult(r, loaded);
-        NSString *logs = [self readInjectLog];
-        NSString *output = [NSString stringWithFormat:@"%@\n\n--- LOG ---\n%@", final, logs];
-        [self updateStatus:output];
     });
 }
 
 - (void)onProbe {
+    if (![self beginOperation]) {
+        tapLog("onProbe: ignorado (operação em andamento)");
+        return;
+    }
     tapLog("onProbe: handler disparou");
-    self.btnInject.enabled = NO;
-    self.btnProbe.enabled = NO;
     clearProbeMarkers();
-    [self updateStatus:@"copiando probe pro container do FF..."];
+    [self setStatus:@"copiando probe pro container do FF..."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *err = nil;
-        NSString *destPath = copyDylibToFF(@"FFOverlay_probe", &err);
-        if (!destPath) {
-            [self updateStatus:[NSString stringWithFormat:@"ERRO: %@", err ?: @"desconhecido"]];
-            return;
+        @try {
+            NSString *err = nil;
+            NSString *destPath = copyDylibToFF(@"FFOverlay_probe", &err);
+            if (!destPath) {
+                [self setStatus:[NSString stringWithFormat:@"ERRO: %@", err ?: @"desconhecido"]];
+                return;
+            }
+
+            [self setStatus:@"probe no container. Injetando..."];
+            tapLog([[NSString stringWithFormat:@"main: probe copiado pra %@", destPath] UTF8String]);
+
+            int r = oll_inject(kTargetProc, [destPath UTF8String]);
+
+            BOOL loaded = NO;
+            for (int i = 0; i < 50; ++i) {
+                if (probeExists()) { loaded = YES; break; }
+                usleep(100000);
+            }
+
+            NSString *final = describeInjectResult(r, loaded);
+            NSString *logs = [self readInjectLog];
+            NSString *output = [NSString stringWithFormat:@"PROBE: %@\n\n--- LOG ---\n%@", final, logs];
+            [self setStatus:output];
+        } @finally {
+            [self endOperation];
         }
-
-        [self updateStatus:@"probe no container. Injetando..."];
-        tapLog([[NSString stringWithFormat:@"main: probe copiado pra %@", destPath] UTF8String]);
-
-        int r = oll_inject(kTargetProc, [destPath UTF8String]);
-
-        BOOL loaded = NO;
-        for (int i = 0; i < 50; ++i) {
-            if (probeExists()) { loaded = YES; break; }
-            usleep(100000);
-        }
-
-        NSString *final = describeInjectResult(r, loaded);
-        NSString *logs = [self readInjectLog];
-        NSString *output = [NSString stringWithFormat:@"PROBE: %@\n\n--- LOG ---\n%@", final, logs];
-        [self updateStatus:output];
     });
 }
 
-- (void)updateStatus:(NSString *)text {
+// setStatus só atualiza o texto — NÃO mexe nos botões.
+// Quem controla o estado dos botões é beginOperation/endOperation.
+- (void)setStatus:(NSString *)text {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.lbStatus.text = text;
-        self.btnInject.enabled = YES;
-        self.btnProbe.enabled = YES;
     });
 }
 
