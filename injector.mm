@@ -65,7 +65,7 @@ static void* resolve_sym(const char* name) {
 int oll_inject(const char* target_proc, const char* dylib_path) {
     pid_t pid = -1;
     task_t task = MACH_PORT_NULL;
-    
+
     mach_vm_address_t dlopen_addr = 0;
     mach_vm_address_t path_addr = 0;
     mach_vm_address_t stack_addr = 0;
@@ -73,11 +73,11 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     mach_vm_address_t result_slot = 0;
     mach_vm_address_t args_struct_addr = 0;
     mach_vm_address_t pthread_t_slot = 0;
-    
+
     size_t path_len = 0;
     mach_vm_size_t stack_size = 0x100000;
-    mach_vm_size_t stub_size = (mach_vm_size_t)oll_pthread_bootstrap_size; 
-    
+    mach_vm_size_t stub_size = (mach_vm_size_t)oll_pthread_bootstrap_size;
+
     thread_act_t thread = MACH_PORT_NULL;
     kern_return_t kr = KERN_SUCCESS;
     int ret = 0;
@@ -89,6 +89,10 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     void* pause_fn = NULL;
     uint32_t done_flag = 0;
     mach_vm_size_t got = 0;
+
+    // --- declarações de tipos não-triviais: FORA do alcance do goto ---
+    ThreadArgs args = { 0, 0, 0 };
+    uint64_t offset_thread_func = 0;
 
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
     if (dylib_path[0] != '/')       { ret = -1; goto out; }
@@ -122,11 +126,15 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (mach_vm_allocate(task, &result_slot, 272, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
     if (mach_vm_allocate(task, &pthread_t_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
     if (mach_vm_allocate(task, &args_struct_addr, sizeof(ThreadArgs), VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
-    
-    ThreadArgs args = { path_addr, dlopen_addr, (mach_vm_address_t)pthread_exit_fn };
+
+    // --- agora inicializa, sem goto pulando por cima ---
+    args.path         = path_addr;
+    args.dlopen       = dlopen_addr;
+    args.pthread_exit = (mach_vm_address_t)pthread_exit_fn;
+
     if (mach_vm_write(task, args_struct_addr, (vm_offset_t)&args, sizeof(ThreadArgs)) != KERN_SUCCESS) { ret = -7; goto out; }
 
-    uint64_t offset_thread_func = (uint64_t)oll_thread_func - (uint64_t)oll_pthread_bootstrap;
+    offset_thread_func = (uint64_t)oll_thread_func - (uint64_t)oll_pthread_bootstrap;
 
     state.__pc = (uint64_t)stub_remote;
     state.__x[0] = (uint64_t)pthread_t_slot;
@@ -144,7 +152,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     injectLog("injector: thread criada — aguardando pthread_create...");
 
-    for (int i = 0; i < 150; ++i) { 
+    for (int i = 0; i < 150; ++i) {
         usleep(100000);
         got = 0;
         kr = mach_vm_read_overwrite(task, result_slot + 264, 4, (mach_vm_address_t)&done_flag, &got);
