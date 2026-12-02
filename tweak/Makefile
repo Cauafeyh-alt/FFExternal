@@ -5,7 +5,9 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME := FFOverlay
 
-FFOverlay_FILES := Tweak.mm GameReader.cpp
+# Localiza os fontes em tweak/ ou na raiz, o que existir primeiro.
+FFOverlay_FILES := $(firstword $(wildcard Tweak.mm) tweak/Tweak.mm) \
+                   $(firstword $(wildcard GameReader.cpp) tweak/GameReader.cpp)
 FFOverlay_CFLAGS := -fobjc-arc -I. -I../
 FFOverlay_FRAMEWORKS := Foundation UIKit QuartzCore
 FFOverlay_LDFLAGS := -Wl,-undefined,dynamic_lookup

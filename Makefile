@@ -13,9 +13,18 @@ APP_BIN  := $(APP_DIR)/FFExternal
 DYLIB    := build/FFOverlay.dylib
 PROBE    := build/FFOverlay_probe.dylib
 
-.PHONY: all clean app dylibs package
+# Fonte pode estar em tweak/ ou na raiz — localiza automaticamente.
+TWEAK_SRC := $(firstword $(wildcard tweak/Tweak.mm) Tweak.mm)
+READER_SRC := $(firstword $(wildcard tweak/GameReader.cpp) GameReader.cpp)
 
-all: app dylibs package
+.PHONY: all clean app dylibs package verify
+
+all: app dylibs package verify
+
+verify:
+	@if [ ! -f "$(TWEAK_SRC)" ]; then echo "ERRO: Tweak.mm não achado"; exit 1; fi
+	@if [ ! -f "$(READER_SRC)" ]; then echo "ERRO: GameReader.cpp não achado"; exit 1; fi
+	@command -v ldid >/dev/null || (echo "ERRO: ldid não no PATH (brew install ldid)"; exit 1)
 
 app: $(APP_BIN)
 
@@ -35,20 +44,22 @@ $(APP_BIN): build/main.o build/injector.o build/injector_stub.o Info.plist Entit
 	@mkdir -p $(APP_DIR)
 	$(CXX) $(CXXFLAGS) build/main.o build/injector.o build/injector_stub.o $(LDFLAGS) -o $(APP_BIN)
 	cp Info.plist $(APP_DIR)/Info.plist
+	cp Entitlements.plist $(APP_DIR)/Entitlements.plist
 	ldid -SEntitlements.plist $(APP_BIN)
-	@nm $(APP_BIN) | grep -qi pthread_bootstrap || (echo "ERRO: stub não linkou"; exit 1)
+	@nm $(APP_BIN) | grep -q _oll_pthread_bootstrap || (echo "ERRO: stub não linkou"; exit 1)
+	@echo "OK: $(APP_BIN) linkado e assinado"
 
 dylibs: $(DYLIB) $(PROBE)
 
-$(DYLIB): tweak/Tweak.mm tweak/GameReader.cpp
+$(DYLIB): $(TWEAK_SRC) $(READER_SRC) tweak/GameReader.hpp tweak/offset.hpp tweak/mach_vm_shim.h
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) -dynamiclib -install_name @executable_path/FFOverlay.dylib \
-	  tweak/Tweak.mm tweak/GameReader.cpp $(LDFLAGS) -o $(DYLIB)
+	$(CXX) $(CXXFLAGS) -dynamiclib -install_name @rpath/FFOverlay.dylib \
+	  $(TWEAK_SRC) $(READER_SRC) $(LDFLAGS) -o $(DYLIB)
 	ldid -SEntitlements.plist $(DYLIB)
 
 $(PROBE): tweak/FFProbe.mm
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) -dynamiclib -install_name @executable_path/FFOverlay_probe.dylib \
+	$(CXX) $(CXXFLAGS) -dynamiclib -install_name @rpath/FFOverlay_probe.dylib \
 	  tweak/FFProbe.mm -framework Foundation -o $(PROBE)
 	ldid -SEntitlements.plist $(PROBE)
 
@@ -57,6 +68,7 @@ package: $(APP_BIN) $(DYLIB) $(PROBE)
 	cp $(PROBE) $(APP_DIR)/FFOverlay_probe.dylib
 	cd build && rm -rf Payload && mkdir -p Payload && \
 	  cp -R FFExternal.app Payload/ && \
+	  rm -f FFExternal.tipa && \
 	  zip -r FFExternal.tipa Payload
 	@shasum -a 256 build/FFExternal.tipa
 

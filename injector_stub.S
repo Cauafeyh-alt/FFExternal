@@ -1,13 +1,9 @@
-    .text
+.text
     .align 4
     .global _oll_pthread_bootstrap
-    .private_extern _oll_pthread_bootstrap
     .global _oll_thread_func
-    .private_extern _oll_thread_func
     .global _oll_pthread_bootstrap_end
-    .private_extern _oll_pthread_bootstrap_end
     .global _oll_pthread_bootstrap_size
-    .private_extern _oll_pthread_bootstrap_size
 
 // x0 = pthread_t slot, x1 = NULL, x2 = thread_func, x3 = args_struct,
 // x4 = pthread_create, x5 = result_slot, x6 = usleep
@@ -29,11 +25,9 @@ set_fail:
     str     w0, [x20, #264]  // flag = 2 (pthread_create falhou)
 
 park:
-    // Bootstrap park. 100000 = 0x186A0 → movz + movk.
-    // Será morto por thread_terminate() do injetor.
     movz    w0, #0x86A0
     movk    w0, #0x1, lsl #16
-    blr     x21              // usleep
+    blr     x21              // usleep(100000)
     b       park
 
 // x0 = args_struct { path, dlopen, pthread_exit, result_slot }
@@ -61,8 +55,6 @@ dlopen_fail:
     mov     w1, #3
     str     w1, [x22, #264]      // flag = 3 (dlopen NULL)
 
-// Loop de 50 ms: checa shutdown_flag @ +260.
-// Quando = 1, cai em do_exit.
 wait_exit:
     ldr     w2, [x22, #260]
     cbnz    w2, do_exit
@@ -71,13 +63,10 @@ wait_exit:
     b       wait_exit
 
 do_exit:
-    // 1. Escreve finished_flag @ +268 ANTES de chamar pthread_exit.
-    //    O injetor polla esse flag. Sem ele, não há prova de morte.
     mov     w3, #4
     str     w3, [x22, #268]
-    dmb     ish                      // garante visibilidade ao injetor
+    dmb     ish
 
-    // 2. Sai. pthread_exit retorna ao pool e libera stack do pthread.
     mov     x0, #0
     blr     x21
     // (nunca chega aqui)

@@ -365,6 +365,12 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
             final = @"FALHOU: dlopen devolveu NULL (olhar log abaixo)";
         } else if (r == -14) {
             final = @"FALHOU: timeout da thread (olhar log abaixo)";
+        } else if (r == -10) {
+            final = @"FALHOU: thread_create_running recusou (PAC/W^X — ver log kr)";
+        } else if (r == -13) {
+            final = @"FALHOU: mach_vm_protect R|X falhou (W^X do alvo)";
+        } else if (r == -2) {
+            final = @"FALHOU: task_for_pid negou (checar entitlement task_for_pid-allow)";
         } else {
             final = [NSString stringWithFormat:@"FALHOU\noll_inject = %d", r];
         }

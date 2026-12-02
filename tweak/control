@@ -2,8 +2,8 @@ Package: com.ollie.ffoverlay
 Name: FFOverlay
 Version: 1.0.0
 Architecture: iphoneos-arm64
-Description: FreeFire external overlay HUD (SpringBoard)
+Description: FreeFire in-process overlay HUD (ESP, aimbot). Injected into FreeFire process, not SpringBoard.
 Maintainer: ollie
 Author: ollie
 Section: Tweaks
-Depends: firmware (>= 14.0), mobilesubstrate
+Depends: firmware (>= 15.0), mobilesubstrate

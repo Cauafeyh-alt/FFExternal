@@ -5,6 +5,7 @@
 #include <mach/thread_act.h>
 #include <mach/arm/thread_status.h>
 #include <sys/sysctl.h>
+#include <sys/types.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -63,6 +64,15 @@ static void* resolve_sym(const char* name) {
     return sym;
 }
 
+// Retorna 1 se o kernel é arm64e (PAC), 0 se arm64 puro.
+static int is_arm64e(void) {
+    uint32_t cpusubtype = 0;
+    size_t sz = sizeof(cpusubtype);
+    if (sysctlbyname("hw.cpusubtype", &cpusubtype, &sz, NULL, 0) != 0) return 0;
+    // CPU_SUBTYPE_ARM64E = 2
+    return (cpusubtype & 0x00FFFFFF) == 2 ? 1 : 0;
+}
+
 int oll_inject(const char* target_proc, const char* dylib_path) {
     pid_t pid = -1;
     task_t task = MACH_PORT_NULL;
@@ -83,7 +93,8 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     kern_return_t kr = KERN_SUCCESS;
     int ret = 0;
     char buf[512];
-    arm_thread_state64_t state = {0};
+    arm_thread_state64_t state;
+    memset(&state, 0, sizeof(state));
 
     void* pthread_create_fn = NULL;
     void* pthread_exit_fn = NULL;
@@ -104,6 +115,8 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (task_for_pid(mach_task_self(), pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
         task = MACH_PORT_NULL; ret = -2; goto out;
     }
+
+    injectLog(is_arm64e() ? "injector: kernel=arm64e (PAC ativo)" : "injector: kernel=arm64 puro");
 
     dlopen_addr = (mach_vm_address_t)(uintptr_t)dlsym(RTLD_DEFAULT, "dlopen");
     pthread_create_fn = resolve_sym("pthread_create");
@@ -148,7 +161,13 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     state.__lr = 0;
 
     kr = thread_create_running(task, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT, &thread);
-    if (kr != KERN_SUCCESS || thread == MACH_PORT_NULL) { thread = MACH_PORT_NULL; ret = -10; goto out; }
+    if (kr != KERN_SUCCESS || thread == MACH_PORT_NULL) {
+        thread = MACH_PORT_NULL;
+        snprintf(buf, sizeof(buf), "injector: thread_create_running falhou kr=%d (PAC? W^X?)", (int)kr);
+        injectLog(buf);
+        ret = -10;
+        goto out;
+    }
 
     injectLog("injector: bootstrap thread criada — aguardando dlopen...");
 
@@ -170,15 +189,11 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    // Sempre checa se a bootstrap foi criada. Se não foi (falha antes do
-    // thread_create_running), `thread` é MACH_PORT_NULL e não há o que matar.
     if (thread != MACH_PORT_NULL) {
         if (result_slot && task != MACH_PORT_NULL) {
-            // 1. shutdown=1 em +260
             uint32_t shutdown = 1;
             mach_vm_write(task, result_slot + 260, (vm_offset_t)&shutdown, 4);
 
-            // 2. Polla finished=4 em +268 (2 s máx)
             bool aux_finished = false;
             for (int i = 0; i < 200; ++i) {
                 uint32_t fin = 0;
@@ -194,23 +209,18 @@ out:
 
             if (aux_finished) {
                 injectLog("injector: aux thread marcou finished.");
-                // 3. Grace generosa: 2 s pra pthread_exit acabar, kernel
-                //    liberar a stack do pool, e a região stub_remote sair
-                //    do PC da thread auxiliar.
                 usleep(2000000);
             } else {
                 injectLog("injector: aux thread NÃO marcou finished — pode estar travada em dlopen.");
             }
         }
 
-        // 4. Mata a bootstrap (usleep syscall, interrompível).
         thread_terminate(thread);
         usleep(50000);
         mach_port_deallocate(mach_task_self(), thread);
         thread = MACH_PORT_NULL;
     }
 
-    // 5. Cleanup das alocações — FORA do `if (thread)`, roda em TODO caminho.
     if (task != MACH_PORT_NULL) {
         if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
         if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
