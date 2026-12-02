@@ -16,6 +16,7 @@
 #include <memory>
 #include <algorithm>
 #include <unordered_map>
+#include <stdlib.h>
 
 extern "C" void oll_screen_size(float& w, float& h);
 
@@ -49,14 +50,17 @@ static pid_t  g_pid  = -1;
 
 static std::atomic<bool> g_rotation_logged{false};
 static std::atomic<bool> g_mg_logged{false};
-
-// Delta tracking entre frames pro local player.
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
 
+// Log vai pro container do FF, único lugar acessível no sandbox.
 static void grLog(const char* msg) {
-    FILE* f = fopen("/var/mobile/onInject.log", "a");
+    const char* home = getenv("HOME");
+    if (!home) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Documents/onInject.log", home);
+    FILE* f = fopen(path, "a");
     if (f) { fprintf(f, "[GameReader] %s\n", msg); fflush(f); fclose(f); }
 }
 
@@ -147,12 +151,12 @@ static bool AttachTask() {
         g_pid = -1;
     }
 
-    pid_t pid = FindFreeFirePID();
-    if (pid < 0) return false;
-    task_t t = MACH_PORT_NULL;
-    if (task_for_pid(mach_task_self(), pid, &t) != KERN_SUCCESS || t == MACH_PORT_NULL) return false;
-    g_task = t;
-    g_pid  = pid;
+    // Quando a dylib é injetada pelo TrollFools, ela roda DENTRO do FreeFire.
+    // Chamar task_for_pid no próprio PID exige task_for_pid-allow, que o FF
+    // não tem. Usar mach_task_self() bypassa a checagem de entitlement.
+    g_task = mach_task_self();
+    g_pid  = getpid();
+    grLog("AttachTask: injetado no proprio FF, usando mach_task_self()");
     return true;
 }
 
@@ -378,16 +382,9 @@ static bool ReadHealth(task_t t, u64 playerAddr, float& hpOut) {
     return false;
 }
 
-// Heurística dupla do local player:
-// 1. Delta de CurrentAimRotation entre frames — o jogador que VOCÊ controla
-//    é o único cuja rotação muda ativamente. Se um player tem delta > 0.5°
-//    e os outros não, ele é o local.
-// 2. Se nenhum player tem delta (jogo pausado, ou primeiro frame), cai na
-//    heurística antiga: primeiro não-bot com CurrentAimRotation válida.
 static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
-    // Passo 1: delta tracking.
     u64 bestDeltaAddr = 0;
-    float bestDelta = 0.5f; // limiar mínimo
+    float bestDelta = 0.5f;
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform || p.health <= 0.0f) continue;
         float aim[2] = {0.0f, 0.0f};
@@ -409,7 +406,6 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
 
     if (bestDeltaAddr) return bestDeltaAddr;
 
-    // Passo 2: heurística antiga como fallback.
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform || p.health <= 0.0f) continue;
         float aim[2] = {0.0f, 0.0f};
@@ -420,7 +416,6 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
             }
         }
     }
-    // Passo 3: primeiro não-bot com transform+hp válidos.
     for (const auto& p : rows) {
         if (!p.is_bot && p.have_transform && p.health > 0.0f) return p.address;
     }
