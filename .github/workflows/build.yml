@@ -1,124 +1,102 @@
-name: Build FFExternal TIPA
+name: Build FFExternal
 
 on:
   push:
+    branches: [ main, master ]
+  pull_request:
     branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-14
+    timeout-minutes: 30
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
-      - name: Show environment
-        run: |
-          uname -a
-          xcodebuild -version
-          sw_vers
-          echo "SDK:" && xcrun --sdk iphoneos --show-sdk-path
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Show available SDKs
+        run: xcodebuild -showsdks | grep -i iphoneos || true
 
       - name: Install ldid
         run: |
-          set -e
-          brew install ldid
-          which ldid
-
-      - name: Build app (FFExternal.app)
-        run: |
-          set -e
-          APP_DIR="build/FFExternal.app"
-          mkdir -p "$APP_DIR"
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          
-          # 1. Compila o stub de assembly
-          clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
-            -c injector_stub.S -o build/injector_stub.o
-          
-          # 2. Compila o app principal e o injetor
-          clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
-            -fobjc-arc -fmodules -O2 -c main.mm -o build/main.o \
-            -I. -I./tweak
-          clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
-            -fobjc-arc -fmodules -O2 -c injector.mm -o build/injector.o \
-            -I. -I./tweak
-          
-          # 3. Linka o app
-          clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
-            -fobjc-arc -fmodules -O2 \
-            build/main.o build/injector.o build/injector_stub.o \
-            -framework UIKit -framework Foundation \
-            -o "$APP_DIR/FFExternal"
-            
-          cp Info.plist "$APP_DIR/Info.plist"
-          ldid -SEntitlements.plist "$APP_DIR/FFExternal"
-          echo "app ok:" && ls -la "$APP_DIR"
-          nm "$APP_DIR/FFExternal" | grep -qi pthread_bootstrap || \
-            (echo "ERRO: stub não linkou no app"; exit 1)
-
-      - name: Build overlay dylib (real)
-        run: |
-          set -e
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          # Compila a Tweak (UI/ESP) + GameReader (memória/aimbot)
-          clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
-            -fobjc-arc -fmodules -O2 -dynamiclib \
-            -install_name @executable_path/FFOverlay.dylib \
-            -I. -I./tweak \
-            tweak/Tweak.mm \
-            tweak/GameReader.cpp \
-            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
-            -o build/FFOverlay.dylib
-          ldid -SEntitlements.plist build/FFOverlay.dylib
-          echo "overlay dylib ok:" && ls -la build/FFOverlay.dylib
-          file build/FFOverlay.dylib
-          nm build/FFOverlay.dylib | grep -qi "GameReader" || \
-            (echo "ERRO: GameReader não linkou na overlay"; exit 1)
-          nm build/FFOverlay.dylib | grep -qi "FFOverlayView" || \
-            (echo "ERRO: Tweak.mm não linkou na overlay"; exit 1)
-
-      - name: Build probe dylib (debug opcional)
-        run: |
-          set -e
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          clang++ -std=c++17 -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
-            -fobjc-arc -fmodules -O2 -dynamiclib \
-            -install_name @executable_path/FFOverlay_probe.dylib \
-            -I. -I./tweak \
-            tweak/FFProbe.mm \
-            -framework Foundation \
-            -o build/FFOverlay_probe.dylib
-          ldid -SEntitlements.plist build/FFOverlay_probe.dylib
-          echo "probe dylib ok:" && ls -la build/FFOverlay_probe.dylib
-
-      - name: Bundle dylibs into app
-        run: |
-          set -e
-          APP_DIR="build/FFExternal.app"
-          cp build/FFOverlay.dylib "$APP_DIR/FFOverlay.dylib"
-          cp build/FFOverlay_probe.dylib "$APP_DIR/FFOverlay_probe.dylib"
-          echo "bundled:" && ls -la "$APP_DIR"/*.dylib
-          if otool -L "$APP_DIR/FFExternal" | grep -qi overlay; then
-            echo "ERRO: FFExternal está linkado ao overlay — insert_dylib rodou por engano"
-            exit 1
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid
           fi
+          ldid --version || true
 
-      - name: Package .tipa
+      - name: Verify sources present
+        run: |
+          set -e
+          test -f main.mm               || (echo "ERRO: main.mm ausente"; exit 1)
+          test -f injector.mm           || (echo "ERRO: injector.mm ausente"; exit 1)
+          test -f injector_stub.S       || (echo "ERRO: injector_stub.S ausente"; exit 1)
+          test -f tweak/Tweak.mm        || (echo "ERRO: tweak/Tweak.mm ausente"; exit 1)
+          test -f tweak/GameReader.cpp  || (echo "ERRO: tweak/GameReader.cpp ausente"; exit 1)
+          test -f tweak/FFProbe.mm      || (echo "ERRO: tweak/FFProbe.mm ausente"; exit 1)
+          echo "sources OK"
+
+      - name: Build (make clean all)
+        run: make clean all
+
+      - name: Verify TIPA structure
+        run: |
+          set -e
+          TIPA=build/FFExternal.tipa
+          test -f "$TIPA" || (echo "ERRO: $TIPA não gerado"; exit 1)
+          unzip -l "$TIPA"
+          for entry in \
+            "Payload/FFExternal.app/FFExternal" \
+            "Payload/FFExternal.app/Info.plist" \
+            "Payload/FFExternal.app/FFOverlay.dylib" \
+            "Payload/FFExternal.app/FFOverlay_probe.dylib"
+          do
+            unzip -l "$TIPA" | grep -q "$entry" || (echo "ERRO: $entry ausente no TIPA"; exit 1)
+          done
+          echo "TIPA estrutura OK"
+
+      - name: Verify Mach-O architectures
         run: |
           set -e
           cd build
-          mkdir -p Payload
-          cp -R FFExternal.app Payload/
-          zip -r FFExternal.tipa Payload
-          ls -la FFExternal.tipa
-          shasum -a 256 FFExternal.tipa
+          unzip -q -o FFExternal.tipa -d verified
+          for bin in \
+            verified/Payload/FFExternal.app/FFExternal \
+            verified/Payload/FFExternal.app/FFOverlay.dylib \
+            verified/Payload/FFExternal.app/FFOverlay_probe.dylib
+          do
+            echo "--- $bin ---"
+            file "$bin"
+            lipo -info "$bin" || true
+            otool -l "$bin" | grep -A2 LC_CODE_SIGNATURE | head -3
+          done
 
-      - name: Upload artifact
+      - name: Verify symbols present
+        run: |
+          set -e
+          BIN=build/verified/Payload/FFExternal.app/FFExternal
+          for sym in _oll_inject _oll_pthread_bootstrap _oll_thread_func; do
+            nm "$BIN" | grep -q "$sym" || (echo "ERRO: símbolo $sym ausente"; exit 1)
+          done
+          echo "símbolos OK"
+
+      - name: SHA-256 of TIPA
+        run: shasum -a 256 build/FFExternal.tipa | tee build/tipa.sha256
+
+      - name: Upload TIPA
         uses: actions/upload-artifact@v4
         with:
           name: FFExternal-tipa
           path: build/FFExternal.tipa
+          if-no-files-found: error
+
+      - name: Upload SHA-256
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFExternal-sha256
+          path: build/tipa.sha256
           if-no-files-found: error

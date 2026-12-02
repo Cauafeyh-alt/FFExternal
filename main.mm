@@ -29,25 +29,6 @@ static void tapLog(const char *msg) {
     fclose(f);
 }
 
-static pid_t find_pid_named(const char* name) {
-    if (!name) return -1;
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
-    size_t size = 0;
-    if (sysctl(mib, 4, NULL, &size, NULL, 0) < 0) return -1;
-    struct kinfo_proc *procs = (struct kinfo_proc*)malloc(size);
-    if (!procs) return -1;
-    if (sysctl(mib, 4, procs, &size, NULL, 0) < 0) { free(procs); return -1; }
-    size_t n = size / sizeof(struct kinfo_proc);
-    pid_t pid = -1;
-    for (size_t i = 0; i < n; ++i) {
-        if (procs[i].kp_proc.p_comm && strstr(procs[i].kp_proc.p_comm, name)) {
-            pid = procs[i].kp_proc.p_pid; break;
-        }
-    }
-    free(procs);
-    return pid;
-}
-
 static NSString *findFFContainer(void) {
     NSString *base = @"/var/mobile/Containers/Data/Application";
     NSFileManager *fm = [NSFileManager defaultManager];
