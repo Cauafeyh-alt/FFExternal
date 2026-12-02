@@ -29,11 +29,12 @@ set_fail:
     str     w0, [x20, #264]  // flag = 2 (pthread_create falhou)
 
 park:
-    // Bootstrap park: sleep curto, sem ler flag. Vai ser morto
-    // com thread_terminate() pelo injetor. usleep é seguro de
-    // interromper — a thread vai estar num syscall, não presa.
-    mov     x0, #100000      // 100 ms
-    blr     x21              // usleep
+    // Bootstrap park: usleep 100 ms em loop. Vai ser morto
+    // por thread_terminate() do injetor, que interrompe o syscall.
+    // 100000 = 0x186A0. movz+movk em vez de mov direto.
+    movz    w0, #0x86A0              // low 16 bits de 0x186A0
+    movk    w0, #0x1, lsl #16        // high 16 bits
+    blr     x21                      // usleep
     b       park
 
 // x0 = args_struct { path, dlopen, pthread_exit, result_slot }
@@ -61,13 +62,13 @@ dlopen_fail:
     mov     w1, #3
     str     w1, [x22, #264]      // flag = 3 (dlopen NULL)
 
-// Loop com usleep — cada tick checa shutdown_flag @ +260.
-// O injetor escreve 1 e essa thread sai sozinha no próximo tick.
+// Loop com usleep de 50 ms — checa shutdown_flag @ +260 a cada tick.
+// 50000 = 0xC350. Cabe em movz de 16 bits.
 wait_exit:
     ldr     w2, [x22, #260]
     cbnz    w2, do_exit
-    mov     x0, #50000           // 50 ms
-    blr     x21                  // usleep
+    mov     w0, #0xC350              // 50000 (usleep 50 ms)
+    blr     x21
     b       wait_exit
 
 do_exit:
