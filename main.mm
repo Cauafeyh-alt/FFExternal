@@ -171,7 +171,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
     self.swEspBox    = [self makeSwitchRow:@"ESP Box"       inStack:stack];
     self.swEspLine   = [self makeSwitchRow:@"ESP Line"      inStack:stack];
     self.swEspHealth = [self makeSwitchRow:@"ESP Health"    inStack:stack];
-    self.swEspName   = [self makeSwitchRow:@"ESP Name"      inStack:stack];
+    self.swEspName   = [self makeSwitchRow:@"ESP Name (needs offset)" inStack:stack];
 
     self.btnInject = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.btnInject setTitle:@"INJETAR OVERLAY" forState:UIControlStateNormal];

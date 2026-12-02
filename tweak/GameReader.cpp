@@ -23,9 +23,10 @@ namespace oll {
 typedef uint64_t u64;
 typedef uint32_t u32;
 
-// Set to the real name field offset (u64 -> char* string) once confirmed
-// against the current Free Fire binary. 0 = disabled; ESP Name draws nothing
-// for that entity instead of emitting a fake P_xxxx tag.
+// Offset (u64 -> char* C string) of the player name field inside the
+// Player struct. 0 disables name reads; ESP Name toggle then draws
+// nothing for that entity (empty string) instead of a fake P_xxxx tag.
+// Fill with the real offset once dumped from the current FF binary.
 static constexpr u64 kPlayerNameOff = 0;
 
 struct PlayerRow {
@@ -110,9 +111,8 @@ static bool AttachTask() {
     std::lock_guard<std::mutex> lk(g_taskMu);
 
     if (g_task != MACH_PORT_NULL) {
-        // Aliveness check: task_info is cheap and returns KERN_INVALID_ARGUMENT
-        // once the port is dead. Catches the case where the game was killed and
-        // the port was not explicitly deallocated.
+        // Aliveness check: task_info returns KERN_INVALID_ARGUMENT once the
+        // port is dead. Catches a killed game whose port wasn't deallocated.
         struct task_basic_info info;
         mach_msg_type_number_t info_count = TASK_BASIC_INFO_COUNT;
         kern_return_t kr = task_info(g_task, TASK_BASIC_INFO,
@@ -265,15 +265,15 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     return mg;
 }
 
-// Il2Cpp List<T>: _items @ 0x10 (u64), _size @ 0x18 (int32), _version @ 0x1C (int32).
-// Reading _size as u64 pulls _version into the high dword, so we read it as u32.
+// Il2Cpp List<T>: _items @ 0x10 (u64), _size @ 0x18 (int32), _version @ 0x1C.
+// Reading _size as u64 pulls _version into the high dword; read as u32.
 static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut) {
     firstOut = 0; countOut = 0;
     if (!listAddr || listAddr < 0x100000000ULL) return false;
     u64 data = 0;
     u32 cnt  = 0;
     if (!Rd(t, listAddr + Offsets::List_Data,  &data, 8) || !data) return false;
-    if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  4)) return false;    // 32-bit
+    if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  4)) return false;
     if (cnt < 1 || cnt > 512) return false;
     if (data < 0x100000000ULL) return false;
     u64 first = 0;
@@ -304,6 +304,10 @@ static bool ReadVec3(task_t t, u64 addr, float& x, float& y, float& z) {
     if (!Rd(t, addr, v, sizeof(v))) return false;
     x = v[0]; y = v[1]; z = v[2]; return true;
 }
+
+// NOTE: assumes Transform_Rotation holds two floats {pitch, yaw} in degrees.
+// If the current FF binary uses {x,y,z} in radians, or a quaternion, this
+// must be adjusted — runtime symptom is Aimbot missing + ESP boxes wrong.
 static bool ReadEuler(task_t t, u64 addr, float& pitch, float& yaw) {
     float e[3];
     if (!Rd(t, addr, e, sizeof(e))) return false;
@@ -318,7 +322,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     u64 data = 0;
     u32 cnt  = 0;
     if (!Rd(t, listAddr + Offsets::List_Data,  &data, 8) || !data) return 0;
-    if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  4)) return 0;        // 32-bit
+    if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  4)) return 0;
     if (cnt < 1 || cnt > 512) return 0;
     out.reserve((size_t)cnt);
     for (u32 i = 0; i < cnt; ++i) {
@@ -341,9 +345,8 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
 
         if (kPlayerNameOff) {
             u64 namePtr = 0;
-            if (Rd(t, p + kPlayerNameOff, &namePtr, 8) &&
-                ReadCString(t, namePtr, pr.name, sizeof(pr.name))) {
-                // pr.name populated
+            if (Rd(t, p + kPlayerNameOff, &namePtr, 8)) {
+                ReadCString(t, namePtr, pr.name, sizeof(pr.name));
             }
         }
         out.push_back(pr);
@@ -445,7 +448,6 @@ void GameReader::LoopThread() {
             mg = ResolveMatchGame(t, gf);
             mg_.store(mg); gf_.store(gf);
             if (!mg) {
-                // Repeated resolve failure -> stale port, drop and re-attach.
                 if (++failStreak > 60) {
                     InvalidateTask();
                     failStreak = 0;
@@ -493,8 +495,7 @@ void GameReader::LoopThread() {
                     float dx = r.x - localRow->x, dy = r.y - localRow->y, dz = r.z - localRow->z;
                     e.distance = sqrtf(dx*dx + dy*dy + dz*dz);
                 } else e.distance = -1.0f;
-                // Real name only. No P_xxxx fallback — empty string means
-                // Tweak.mm skips the draw.
+                // Real name only; no P_xxxx fallback.
                 if (r.name[0]) {
                     strncpy(e.name, r.name, sizeof(e.name) - 1);
                     e.name[sizeof(e.name) - 1] = 0;

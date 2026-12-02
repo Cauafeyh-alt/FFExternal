@@ -91,7 +91,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     uint32_t done_flag = 0;
     mach_vm_size_t got = 0;
 
-    // --- non-trivial initializers must be outside the goto range ---
+    // Non-trivial initializers must be outside the goto range (C++ rule).
     ThreadArgs args = { 0, 0, 0, 0 };
     uint64_t offset_thread_func = 0;
 
@@ -183,7 +183,33 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    if (thread != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), thread);
+    // Kill the parked bootstrap thread before we free its stack.
+    // On -14 (timeout) we leave it running: the thread may still be inside
+    // pthread_create holding internal locks, and thread_terminate mid-call
+    // can wedge the target's pthread subsystem. A parked raw thread + one
+    // leaked page is cheaper than a deadlocked game.
+    if (thread != MACH_PORT_NULL) {
+        if (ret != -14) {
+            thread_terminate(thread);
+            // Give the kernel a beat to actually reclaim the thread before
+            // unmapping the stack it was running on.
+            usleep(50000);
+        }
+        mach_port_deallocate(mach_task_self(), thread);
+        thread = MACH_PORT_NULL;
+    }
+
+    // Release every remote allocation. Skipped on -14 for the reason above.
+    // Best-effort: a failed dealloc must not mask the primary return code.
+    if (task != MACH_PORT_NULL && ret != -14) {
+        if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
+        if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
+        if (result_slot)      mach_vm_deallocate(task, result_slot,      272);
+        if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
+        if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
+        if (stack_addr)       mach_vm_deallocate(task, stack_addr,       stack_size);
+    }
+
     if (task != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), task);
 
     snprintf(buf, sizeof(buf), "injector: retornando %d", ret);
