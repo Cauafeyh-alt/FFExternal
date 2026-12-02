@@ -61,7 +61,7 @@ jobs:
           done
           echo "TIPA estrutura OK"
 
-      - name: Verify Mach-O architectures
+      - name: Verify Mach-O architectures (gate obrigatório)
         run: |
           set -e
           cd build
@@ -73,9 +73,30 @@ jobs:
           do
             echo "--- $bin ---"
             file "$bin"
-            lipo -info "$bin" || true
-            otool -l "$bin" | grep -A2 LC_CODE_SIGNATURE | head -3
+            LIPO_OUT="$(lipo -info "$bin")"
+            echo "$LIPO_OUT"
+            echo "$LIPO_OUT" | grep -q "arm64" || (echo "ERRO: $bin não é arm64"; exit 1)
+            echo "$LIPO_OUT" | grep -q "Non-fat file" || (echo "ERRO: $bin é fat, esperado thin arm64"; exit 1)
           done
+          echo "arquiteturas OK (thin arm64)"
+
+      - name: Verify LC_CODE_SIGNATURE (gate obrigatório)
+        run: |
+          set -e
+          for bin in \
+            build/verified/Payload/FFExternal.app/FFExternal \
+            build/verified/Payload/FFExternal.app/FFOverlay.dylib \
+            build/verified/Payload/FFExternal.app/FFOverlay_probe.dylib
+          do
+            echo "--- LC_CODE_SIGNATURE em $bin ---"
+            SIG_COUNT="$(otool -l "$bin" | grep -c LC_CODE_SIGNATURE || true)"
+            if [ "$SIG_COUNT" -lt 1 ]; then
+              echo "ERRO: $bin NÃO tem LC_CODE_SIGNATURE (ldid falhou?)"
+              exit 1
+            fi
+            echo "$bin: LC_CODE_SIGNATURE presente ($SIG_COUNT)"
+          done
+          echo "assinaturas presentes em todos os binários"
 
       - name: Verify symbols present
         run: |
