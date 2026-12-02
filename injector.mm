@@ -171,7 +171,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
                     ret = -16;
                     break;
                 default:
-                    injectLog("injector: flag desconhecida — continuando.");
                     continue;
             }
             goto out;
@@ -182,18 +181,25 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    // O loop em assembly (park: pause) nunca morre sozinho. Temos que matar a thread
-    // SEMPRE, independente do retorno, pra poder desalocar a stack em segurança.
+    // Se o bootstrap foi criado, precisamos desligar as duas threads.
     if (thread != MACH_PORT_NULL) {
+        // 1. Manda a thread filha (_oll_thread_func) sair do pause e chamar pthread_exit.
+        // Escreve 1 no offset 260 (shutdown_flag).
+        uint32_t shutdown = 1;
+        if (result_slot) {
+            mach_vm_write(task, result_slot + 260, (vm_offset_t)&shutdown, 4);
+        }
+        
+        // 2. Espera 200ms para a thread filha ler a flag e invocar pthread_exit.
+        usleep(200000);
+
+        // 3. Mata a thread de bootstrap, que está presa no loop principal.
         thread_terminate(thread);
         
-        // Espera a thread do alvo realmente morrer antes de liberar a memória.
         thread_basic_info_data_t tinfo;
         mach_msg_type_number_t tcount = THREAD_BASIC_INFO_COUNT;
-        for (int i = 0; i < 50; ++i) { // até 500ms
-            if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&tinfo, &tcount) != KERN_SUCCESS) {
-                break;
-            }
+        for (int i = 0; i < 50; ++i) {
+            if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&tinfo, &tcount) != KERN_SUCCESS) break;
             usleep(10000);
         }
 
@@ -201,6 +207,8 @@ out:
         thread = MACH_PORT_NULL;
     }
 
+    // 4. Agora que as duas threads foram sinalizadas e a de bootstrap morreu,
+    // é seguro desalocar tudo.
     if (task != MACH_PORT_NULL) {
         if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
         if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);

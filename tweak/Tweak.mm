@@ -140,8 +140,10 @@ static void FFSyncConfigLoop(void) {
         FFReadSharedConfig(cfg);
         oll::GameReader::Instance().SetConfig(cfg);
 
-        // Só avisa que carregou quando a porta abriu E a lista de players foi lida.
-        if (!g_wrote_ok && oll::GameReader::Instance().HaveTaskPort() && oll::GameReader::Instance().PlayerCount() > 0) {
+        // Checa se a porta abriu E se existem ENTIDADES visíveis prontas pra desenhar.
+        // PlayerCount() conta até os que falharam na projeção W2S. GetSnapshot().size()
+        // só conta os projetados com sucesso.
+        if (!g_wrote_ok && oll::GameReader::Instance().HaveTaskPort() && !oll::GameReader::Instance().GetSnapshot().empty()) {
             oll_write_ok();
             g_wrote_ok = true;
         }

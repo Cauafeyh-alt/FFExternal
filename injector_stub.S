@@ -22,13 +22,12 @@ _oll_pthread_bootstrap:
     blr     x19              // pthread_create(...)
     cbnz    w0, set_fail
 
-    // Thread created — the real success/failure comes from _oll_thread_func
-    // after dlopen returns. Do not write flag 1 here.
+    // Thread criada. O resultado (sucesso/falha) será escrito pela _oll_thread_func.
     b       park
 
 set_fail:
     mov     w0, #2
-    str     w0, [x20, #264]  // flag = 2 (pthread_create failed)
+    str     w0, [x20, #264]  // flag = 2 (pthread_create falhou)
 
 park:
     blr     x21              // pause()
@@ -53,11 +52,18 @@ _oll_thread_func:
 
     mov     w1, #1
     str     w1, [x22, #264]      // flag = 1 (dlopen ok)
-    b       do_exit
+    b       wait_exit
 
 dlopen_fail:
     mov     w1, #3
-    str     w1, [x22, #264]      // flag = 3 (dlopen returned NULL)
+    str     w1, [x22, #264]      // flag = 3 (dlopen retornou NULL)
+
+// Espera o injetor mandar desligar para não liberar a memória com a thread viva.
+wait_exit:
+    ldr     w2, [x22, #260]      // shutdown_flag
+    cbnz    w2, do_exit
+    blr     x21                  // pause()
+    b       wait_exit
 
 do_exit:
     mov     x0, #0

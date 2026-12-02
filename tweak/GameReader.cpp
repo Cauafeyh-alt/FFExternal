@@ -23,8 +23,7 @@ namespace oll {
 typedef uint64_t u64;
 typedef uint32_t u32;
 
-// Offset do nome do jogador (u64 -> char* C string).
-// 0 = desabilitado. Só preencha após dumpar o binário do Free Fire.
+// AVISO: Offset do nome do jogador (u64 -> char*). 0 desabilita.
 static constexpr u64 kPlayerNameOff = 0;
 
 struct PlayerRow {
@@ -298,8 +297,7 @@ static bool ReadVec3(task_t t, u64 addr, float& x, float& y, float& z) {
     x = v[0]; y = v[1]; z = v[2]; return true;
 }
 
-// AVISO: Transform_Rotation pode ser quaternion na versão atual do jogo.
-// Essa função lê {pitch, yaw} direto. Se o ESP projetar errado, é aqui.
+// AVISO: Pode ser quaternion na versão atual do jogo. Se o ESP projetar errado, é aqui.
 static bool ReadEuler(task_t t, u64 addr, float& pitch, float& yaw) {
     float e[3];
     if (!Rd(t, addr, e, sizeof(e))) return false;
@@ -332,7 +330,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         if (Rd(t, p + Offsets::Player_TeamModeID, &team, 4)) pr.team = team;
         if (Rd(t, p + Offsets::Player_IsClientBot, &bot,  4)) pr.is_bot = (bot != 0);
         
-        // AVISO: leitura de HP em TeamModeID + 4 é um chute não confirmado.
+        // AVISO: TeamModeID + 4 para a vida é um chute. Pode precisar de outro offset.
         float hp = -1.0f;
         Rd(t, p + Offsets::Player_TeamModeID + 4, &hp, 4);
         pr.health = hp;
@@ -417,10 +415,15 @@ bool     GameReader::HaveTaskPort() const { return taskOk_.load(); }
 
 void GameReader::Start() {
     if (running_.exchange(true)) return;
-    std::thread([this]{ LoopThread(); }).detach();
-    std::thread([this]{ AimbotThread(); }).detach();
+    loopThread_ = std::thread([this]{ LoopThread(); });
+    aimbotThread_ = std::thread([this]{ AimbotThread(); });
 }
-void GameReader::Stop() { running_.store(false); }
+
+void GameReader::Stop() {
+    running_.store(false);
+    if (loopThread_.joinable()) loopThread_.join();
+    if (aimbotThread_.joinable()) aimbotThread_.join();
+}
 
 void GameReader::LoopThread() {
     float screenW = 0, screenH = 0;
@@ -429,7 +432,7 @@ void GameReader::LoopThread() {
     while (running_.load()) {
         task_t t = T();
         if (!t) {
-            taskOk_.store(false); // Fix: atualiza o estado se não tem task
+            taskOk_.store(false);
             AttachTask();
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             continue;
@@ -443,7 +446,7 @@ void GameReader::LoopThread() {
             mg_.store(mg); gf_.store(gf);
             if (!mg) {
                 if (++failStreak > 60) {
-                    taskOk_.store(false); // Fix: derruba o estado no disconnect
+                    taskOk_.store(false);
                     InvalidateTask();
                     failStreak = 0;
                     AttachTask();

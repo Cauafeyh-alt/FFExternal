@@ -2,8 +2,9 @@
 #define GAMEREADER_HPP
 
 #include <vector>
-#include <atomic>
 #include <mutex>
+#include <atomic>
+#include <thread>
 #include <cstdint>
 
 namespace oll {
@@ -20,23 +21,25 @@ struct FFConfig {
 
 struct FFEntity {
     uint64_t address = 0;
-    float screen_x = 0, screen_y = 0;
-    float head_x = 0, head_y = 0;
-    float distance = 0;
-    float health = 0;
+    float health = 0.0f;
     int team = 0;
+    float screen_x = 0.0f, screen_y = 0.0f;
+    float head_x = 0.0f, head_y = 0.0f;
     bool visible = false;
+    float distance = 0.0f;
     char name[32] = {0};
 };
 
 class GameReader {
 public:
     static GameReader& Instance();
+
     void Start();
     void Stop();
     void SetConfig(const FFConfig& c);
     FFConfig GetConfig() const;
     std::vector<FFEntity> GetSnapshot() const;
+    
     uint64_t MatchGameAddr() const;
     int PlayerCount() const;
     bool HaveTaskPort() const;
@@ -46,16 +49,21 @@ private:
     void LoopThread();
     void AimbotThread();
 
-    std::atomic<bool> running_{false};
-    std::atomic<bool> taskOk_{false};
+    mutable std::mutex mu_;
+    FFConfig cfg_;
+    std::vector<FFEntity> entities_;
     std::atomic<uint64_t> mg_{0};
     std::atomic<uint64_t> gf_{0};
     std::atomic<uint64_t> local_{0};
     std::atomic<int> count_{0};
-    mutable std::mutex mu_;
-    FFConfig cfg_;
-    std::vector<FFEntity> entities_;
+    std::atomic<bool> taskOk_{false};
+    std::atomic<bool> running_{false};
+
+    // Threads gerenciadas para permitir join() seguro.
+    std::thread loopThread_;
+    std::thread aimbotThread_;
 };
 
-}
-#endif
+} // namespace oll
+
+#endif // GAMEREADER_HPP
