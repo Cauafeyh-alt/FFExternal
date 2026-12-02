@@ -95,8 +95,8 @@ static pid_t FindFreeFirePID() {
 }
 
 // Pega a task port atual. Refcount +1 — o chamador DEVE liberar
-// com mach_port_deallocate(mach_task_self(), t) quando terminar.
-// Isso impede que InvalidateTask() mate a porta em uso.
+// com ReleaseTask(t) quando terminar. Impede que InvalidateTask()
+// mate a porta em uso por outra thread.
 static task_t T() {
     std::lock_guard<std::mutex> lk(g_taskMu);
     if (g_task == MACH_PORT_NULL) return MACH_PORT_NULL;
@@ -313,7 +313,8 @@ static bool ReadVec3(task_t t, u64 addr, float& x, float& y, float& z) {
     x = v[0]; y = v[1]; z = v[2]; return true;
 }
 
-// AVISO: pode ser quaternion. Se o ESP projetar errado, é aqui.
+// AVISO: pode ser quaternion na build atual do jogo.
+// Se o ESP projetar errado, é aqui.
 static bool ReadEuler(task_t t, u64 addr, float& pitch, float& yaw) {
     float e[3];
     if (!Rd(t, addr, e, sizeof(e))) return false;
@@ -345,8 +346,8 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         int32_t team = 0, bot = 0;
         if (Rd(t, p + Offsets::Player_TeamModeID, &team, 4)) pr.team = team;
         if (Rd(t, p + Offsets::Player_IsClientBot, &bot,  4)) pr.is_bot = (bot != 0);
-        
-        // AVISO: HP em TeamModeID + 4 é chute.
+
+        // AVISO: HP em TeamModeID + 4 é chute não confirmado.
         float hp = -1.0f;
         Rd(t, p + Offsets::Player_TeamModeID + 4, &hp, 4);
         pr.health = hp;
@@ -424,7 +425,6 @@ GameReader& GameReader::Instance() { static GameReader g; return g; }
 
 GameReader::~GameReader() {
     Stop();
-    // Garante que a porta não vaze se Stop() foi chamado antes.
     InvalidateTask();
 }
 
@@ -455,6 +455,12 @@ void GameReader::LoopThread() {
         task_t t = T();
         if (!t) {
             taskOk_.store(false);
+            // SEM task port: limpa snapshot pra não desenhar lixo na tela.
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                entities_.clear();
+                count_.store(0);
+            }
             AttachTask();
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             continue;
@@ -472,7 +478,6 @@ void GameReader::LoopThread() {
                     InvalidateTask();
                     failStreak = 0;
                     AttachTask();
-                    // Limpa snapshot para não desenhar dado velho.
                     std::lock_guard<std::mutex> lk(mu_);
                     entities_.clear();
                     count_.store(0);
@@ -519,7 +524,7 @@ void GameReader::LoopThread() {
                     float dx = r.x - localRow->x, dy = r.y - localRow->y, dz = r.z - localRow->z;
                     e.distance = sqrtf(dx*dx + dy*dy + dz*dz);
                 } else e.distance = -1.0f;
-                
+
                 if (r.name[0]) {
                     strncpy(e.name, r.name, sizeof(e.name) - 1);
                     e.name[sizeof(e.name) - 1] = 0;

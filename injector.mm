@@ -150,7 +150,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     kr = thread_create_running(task, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT, &thread);
     if (kr != KERN_SUCCESS || thread == MACH_PORT_NULL) { thread = MACH_PORT_NULL; ret = -10; goto out; }
 
-    injectLog("injector: thread criada — aguardando pthread_create/dlopen...");
+    injectLog("injector: bootstrap thread criada — aguardando dlopen...");
 
     for (int i = 0; i < 150; ++i) {
         usleep(100000);
@@ -158,64 +158,73 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
         kr = mach_vm_read_overwrite(task, result_slot + 264, 4, (mach_vm_address_t)&done_flag, &got);
         if (kr == KERN_SUCCESS && got == 4 && done_flag != 0) {
             switch (done_flag) {
-                case 1:
-                    injectLog("injector: dlopen ok — dylib carregada.");
-                    ret = 0;
-                    break;
-                case 2:
-                    injectLog("injector: pthread_create falhou.");
-                    ret = -15;
-                    break;
-                case 3:
-                    injectLog("injector: dlopen devolveu NULL.");
-                    ret = -16;
-                    break;
-                default:
-                    continue;
+                case 1: injectLog("injector: dlopen ok."); ret = 0;  break;
+                case 2: injectLog("injector: pthread_create falhou."); ret = -15; break;
+                case 3: injectLog("injector: dlopen NULL."); ret = -16; break;
+                default: continue;
             }
             goto out;
         }
     }
-
-    injectLog("injector: timeout de 15s (-14)");
+    injectLog("injector: timeout 15s (-14)");
     ret = -14;
 
 out:
     if (thread != MACH_PORT_NULL) {
-        // 1. Sinaliza shutdown para a auxiliar — ela lê +260 a cada 50 ms
-        //    em usleep, então vai sair sozinha no próximo tick.
-        uint32_t shutdown = 1;
-        if (result_slot) {
+        bool aux_finished = false;
+
+        if (result_slot && task != MACH_PORT_NULL) {
+            // 1. Sinaliza shutdown=1 em +260. Aux thread vê em ≤50 ms.
+            uint32_t shutdown = 1;
             mach_vm_write(task, result_slot + 260, (vm_offset_t)&shutdown, 4);
+
+            // 2. Polla finished=4 em +268 (2 s máx). Prova real de morte.
+            for (int i = 0; i < 200; ++i) {
+                uint32_t fin = 0;
+                mach_vm_size_t fgot = 0;
+                if (mach_vm_read_overwrite(task, result_slot + 268, 4,
+                                            (mach_vm_address_t)&fin, &fgot) == KERN_SUCCESS
+                    && fgot == 4 && fin == 4) {
+                    aux_finished = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            if (aux_finished) {
+                injectLog("injector: aux thread confirmou shutdown.");
+                // Bônus de segurança: 30 ms pro pthread_exit acabar de sair da stub_remote.
+                usleep(30000);
+            } else {
+                injectLog("injector: aux thread NAO confirmou shutdown (vai vazar).");
+            }
         }
 
-        // 2. Dá tempo da auxiliar ler a flag, chamar pthread_exit e o kernel
-        //    liberar a stack dela. 400 ms = 8 ticks de 50 ms, folga.
-        usleep(400000);
-
-        // 3. Mata a bootstrap (park com usleep — syscall interrompível).
+        // 3. Mata a bootstrap (usleep syscall, interrompível).
         thread_terminate(thread);
-
-        thread_basic_info_data_t tinfo;
-        mach_msg_type_number_t tcount = THREAD_BASIC_INFO_COUNT;
-        for (int i = 0; i < 50; ++i) {
-            if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&tinfo, &tcount) != KERN_SUCCESS) break;
-            usleep(10000);
-        }
-
+        usleep(50000);
         mach_port_deallocate(mach_task_self(), thread);
         thread = MACH_PORT_NULL;
-    }
 
-    if (task != MACH_PORT_NULL) {
-        if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
-        if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
-        if (result_slot)      mach_vm_deallocate(task, result_slot,      272);
-        if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
-        if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
-        if (stack_addr)       mach_vm_deallocate(task, stack_addr,       stack_size);
-        
-        mach_port_deallocate(mach_task_self(), task);
+        // 4. Cleanup escopado pelo que a aux thread realmente soltou.
+        if (task != MACH_PORT_NULL) {
+            if (aux_finished) {
+                // Seguro: ninguém mais está executando stub_remote.
+                if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
+                if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
+                if (result_slot)      mach_vm_deallocate(task, result_slot,      272);
+                if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
+                if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
+                if (stack_addr)       mach_vm_deallocate(task, stack_addr,       stack_size);
+            } else {
+                // Aux ainda viva (dlopen travado). Só é seguro soltar
+                // o que ela certamente já largou: nossa stack (do bootstrap)
+                // e o slot de pthread_t (escrito uma vez por pthread_create).
+                if (pthread_t_slot) mach_vm_deallocate(task, pthread_t_slot, 8);
+                if (stack_addr)     mach_vm_deallocate(task, stack_addr,     stack_size);
+                injectLog("injector: ~600 B vazados (stub/args/result/path).");
+            }
+            mach_port_deallocate(mach_task_self(), task);
+        }
     }
 
     snprintf(buf, sizeof(buf), "injector: retornando %d", ret);

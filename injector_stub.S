@@ -29,12 +29,11 @@ set_fail:
     str     w0, [x20, #264]  // flag = 2 (pthread_create falhou)
 
 park:
-    // Bootstrap park: usleep 100 ms em loop. Vai ser morto
-    // por thread_terminate() do injetor, que interrompe o syscall.
-    // 100000 = 0x186A0. movz+movk em vez de mov direto.
-    movz    w0, #0x86A0              // low 16 bits de 0x186A0
-    movk    w0, #0x1, lsl #16        // high 16 bits
-    blr     x21                      // usleep
+    // Bootstrap park. 100000 = 0x186A0 → movz + movk.
+    // Será morto por thread_terminate() do injetor.
+    movz    w0, #0x86A0
+    movk    w0, #0x1, lsl #16
+    blr     x21              // usleep
     b       park
 
 // x0 = args_struct { path, dlopen, pthread_exit, result_slot }
@@ -62,18 +61,26 @@ dlopen_fail:
     mov     w1, #3
     str     w1, [x22, #264]      // flag = 3 (dlopen NULL)
 
-// Loop com usleep de 50 ms — checa shutdown_flag @ +260 a cada tick.
-// 50000 = 0xC350. Cabe em movz de 16 bits.
+// Loop de 50 ms: checa shutdown_flag @ +260.
+// Quando = 1, cai em do_exit.
 wait_exit:
     ldr     w2, [x22, #260]
     cbnz    w2, do_exit
-    mov     w0, #0xC350              // 50000 (usleep 50 ms)
+    mov     w0, #0xC350              // 50000 (50 ms)
     blr     x21
     b       wait_exit
 
 do_exit:
+    // 1. Escreve finished_flag @ +268 ANTES de chamar pthread_exit.
+    //    O injetor polla esse flag. Sem ele, não há prova de morte.
+    mov     w3, #4
+    str     w3, [x22, #268]
+    dmb     ish                      // garante visibilidade ao injetor
+
+    // 2. Sai. pthread_exit retorna ao pool e libera stack do pthread.
     mov     x0, #0
-    blr     x21                  // pthread_exit
+    blr     x21
+    // (nunca chega aqui)
 
     ldp     x29, x30, [sp], #16
     ldp     x21, x22, [sp], #16
