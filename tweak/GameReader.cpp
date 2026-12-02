@@ -36,6 +36,13 @@ static constexpr u64 kIl2CppArrayHeaderSize = 0x20;
 // AVISO: 0 desabilita leitura de nome.
 static constexpr u64 kPlayerNameOff = 0;
 
+// Offsets alternativos de HP, testados em ordem se o principal falhar.
+// O principal é Player_TeamModeID + 4. Se devolver <0, >100 ou NaN,
+// tenta os candidatos.
+static const u64 kHealthFallbackOffsets[] = {
+    0x4A8ULL, 0x4ACULL, 0x4B0ULL, 0x440ULL, 0x438ULL,
+};
+
 struct PlayerRow {
     u64 address;
     u64 transform;
@@ -52,7 +59,15 @@ static task_t g_task = MACH_PORT_NULL;
 static std::mutex g_taskMu;
 static pid_t  g_pid  = -1;
 
+// Log only once per process when we detect rotation format.
+static std::atomic<bool> g_rotation_logged{false};
+
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
+
+static void grLog(const char* msg) {
+    FILE* f = fopen("/var/mobile/onInject.log", "a");
+    if (f) { fprintf(f, "[GameReader] %s\n", msg); fflush(f); fclose(f); }
+}
 
 static bool ReadRaw(task_t t, u64 addr, void* buf, u64 sz) {
     if (t == MACH_PORT_NULL || !buf || !sz || sz > 0x40000000ULL) return false;
@@ -326,11 +341,71 @@ static bool ReadVec3(task_t t, u64 addr, float& x, float& y, float& z) {
     x = v[0]; y = v[1]; z = v[2]; return true;
 }
 
-// AVISO: pode ser quaternion. Se o ESP projetar errado, é aqui.
-static bool ReadEuler(task_t t, u64 addr, float& pitch, float& yaw) {
-    float e[3];
-    if (!Rd(t, addr, e, sizeof(e))) return false;
-    pitch = e[0]; yaw = e[1]; return true;
+// ReadRotation — detecta quaternion vs Euler em runtime.
+// Unity Transform.rotation é Quaternion (x,y,z,w). Alguns alvos
+// (inclusive patches do FreeFire) expõem eulerAngles ou um proxy.
+//
+// Heurística: magnitude de 4 floats em [0.9, 1.1] + cada componente
+// em [-1.01, 1.01] = quaternion. Caso contrário, trata como (pitch, yaw, roll).
+//
+// isQuatOut: se não-nulo, recebe 1 se foi interpretado como quaternion.
+static bool ReadRotation(task_t t, u64 addr, float& pitch, float& yaw, int* isQuatOut) {
+    float v[4];
+    if (!Rd(t, addr, v, sizeof(v))) return false;
+
+    float mag = v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3];
+    bool looksQuat = (mag > 0.9f && mag < 1.1f)
+                  && fabsf(v[0]) <= 1.01f && fabsf(v[1]) <= 1.01f
+                  && fabsf(v[2]) <= 1.01f && fabsf(v[3]) <= 1.01f
+                  && mag > 0.0f;
+
+    if (looksQuat) {
+        // Unity: (x, y, z, w). Ordem armazenada = x,y,z,w.
+        float x = v[0], y = v[1], z = v[2], w = v[3];
+        // Normaliza (por segurança)
+        float inv = 1.0f / sqrtf(mag);
+        x *= inv; y *= inv; z *= inv; w *= inv;
+
+        const float R2D = 57.2957795f;
+        // Pitch (rotação em X) = asin(-2(yz - wx))
+        float sinp = -2.0f * (y*z - w*x);
+        if (sinp >  1.0f) sinp =  1.0f;
+        if (sinp < -1.0f) sinp = -1.0f;
+        pitch = asinf(sinp) * R2D;
+        // Yaw (rotação em Y) = atan2(2(wy + xz), 1 - 2(x² + y²))
+        yaw   = atan2f(2.0f * (w*y + x*z), 1.0f - 2.0f*(x*x + y*y)) * R2D;
+
+        if (isQuatOut) *isQuatOut = 1;
+        return true;
+    }
+
+    // Euler: (pitch, yaw, roll) como antes.
+    pitch = v[0];
+    yaw   = v[1];
+    if (isQuatOut) *isQuatOut = 0;
+    return true;
+}
+
+static bool ReadHealth(task_t t, u64 playerAddr, float& hpOut) {
+    // Primário: Player_TeamModeID + 4 (chute do offset.hpp)
+    float hp = -1.0f;
+    if (Rd(t, playerAddr + Offsets::Player_TeamModeID + 4, &hp, 4)) {
+        if (hp >= 0.0f && hp <= 100.0f && !std::isnan(hp)) {
+            hpOut = hp;
+            return true;
+        }
+    }
+    // Fallback: tenta offsets alternativos. Para no primeiro [0..100] válido.
+    for (u64 alt : kHealthFallbackOffsets) {
+        float cand = -1.0f;
+        if (!Rd(t, playerAddr + alt, &cand, 4)) continue;
+        if (cand >= 0.0f && cand <= 100.0f && !std::isnan(cand)) {
+            hpOut = cand;
+            return true;
+        }
+    }
+    hpOut = -1.0f;
+    return false;
 }
 
 static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& out) {
@@ -344,6 +419,10 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  4)) return 0;
     if (cnt < 1 || cnt > 512) return 0;
     out.reserve((size_t)cnt);
+
+    // Para log de formato de rotação, decidido no primeiro player válido.
+    int lastIsQuat = -1;
+
     for (u32 i = 0; i < cnt; ++i) {
         u64 p = 0;
         // Elementos em data + 0x20 + i*8, não data + i*8.
@@ -364,20 +443,20 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         if (!ReadVec3(t, tr + Offsets::Transform_Position, pr.x, pr.y, pr.z)) {
             continue;
         }
-        // Leitura de rotação — checa o retorno.
-        if (!ReadEuler(t, tr + Offsets::Transform_Rotation, pr.pitch, pr.yaw)) {
+        // Leitura de rotação — detecta quaternion vs Euler.
+        int isQuat = -1;
+        if (!ReadRotation(t, tr + Offsets::Transform_Rotation, pr.pitch, pr.yaw, &isQuat)) {
             continue;
         }
+        lastIsQuat = isQuat;
         pr.have_transform = true;
 
         int32_t team = 0, bot = 0;
         if (Rd(t, p + Offsets::Player_TeamModeID, &team, 4)) pr.team = team;
         if (Rd(t, p + Offsets::Player_IsClientBot, &bot,  4)) pr.is_bot = (bot != 0);
 
-        // AVISO: HP em TeamModeID + 4 é chute não confirmado.
-        float hp = -1.0f;
-        Rd(t, p + Offsets::Player_TeamModeID + 4, &hp, 4);
-        pr.health = hp;
+        // HP com fallback interno.
+        ReadHealth(t, p, pr.health);
 
         if (kPlayerNameOff) {
             u64 namePtr = 0;
@@ -386,6 +465,16 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
             }
         }
         out.push_back(pr);
+    }
+
+    // Log once per process se detectou quaternion.
+    if (lastIsQuat >= 0 && !g_rotation_logged.load(std::memory_order_relaxed)) {
+        if (g_rotation_logged.exchange(true, std::memory_order_relaxed) == false) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "rotation format = %s",
+                     lastIsQuat ? "QUATERNION (convertido para Euler)" : "EULER (usado direto)");
+            grLog(buf);
+        }
     }
 
     bool foundLocal = false;
