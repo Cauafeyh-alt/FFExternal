@@ -14,7 +14,8 @@ extern "C" int oll_inject(const char* target_proc, const char* dylib_path);
 static const char* kConfigPath = "/var/mobile/FFExternal.plist";
 static const char* kTargetProc = "FreeFire";
 static const char* kTapLog     = "/var/mobile/onInject.log";
-static const char* kOverlayOk  = "/var/mobile/Library/Preferences/FFOverlay_ok.txt";
+static const char* kOverlayOkPrefs = "/var/mobile/Library/Preferences/FFOverlay_ok.txt";
+static const char* kOverlayOkRoot  = "/var/mobile/FFOverlay_ok.txt";
 static const char* kFFBundleID = "com.dts.freefireth";
 
 static NSString *S(const char *c) { return c ? [NSString stringWithUTF8String:c] : @""; }
@@ -62,17 +63,40 @@ static NSString *findFFContainer(void) {
     return nil;
 }
 
+// Wipes every marker the overlay writes on load, so the next onInject()
+// cannot pick up a stale "loaded" from a previous run.
+static void clearOverlayMarkers(void) {
+    unlink(kOverlayOkPrefs);
+    unlink(kOverlayOkRoot);
+
+    @autoreleasepool {
+        NSString *base = @"/var/mobile/Containers/Data/Application";
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray<NSString*> *uuids = [fm contentsOfDirectoryAtPath:base error:nil];
+        for (NSString *u in uuids) {
+            NSString *dir  = [NSString stringWithFormat:@"%@/%@", base, u];
+            NSString *meta = [NSString stringWithFormat:@"%@/.com.apple.mobile_container_manager.metadata.plist", dir];
+            NSDictionary *m = [NSDictionary dictionaryWithContentsOfFile:meta];
+            if (!m) continue;
+            if (![m[@"MCMMetadataIdentifier"] isEqualToString:S(kFFBundleID)]) continue;
+            NSString *mk = [dir stringByAppendingPathComponent:@"Documents/FFOverlay_ok.txt"];
+            [fm removeItemAtPath:mk error:nil];
+        }
+    }
+}
+
 static BOOL overlayExists(void) {
-    if (access(kOverlayOk, F_OK) == 0) return YES;
-    
+    if (access(kOverlayOkPrefs, F_OK) == 0) return YES;
+    if (access(kOverlayOkRoot,  F_OK) == 0) return YES;
+
     NSString *ffDir = findFFContainer();
     if (ffDir) {
         NSString *probe = [NSString stringWithFormat:@"%@/Documents/FFOverlay_ok.txt", ffDir];
         if (access([probe UTF8String], F_OK) == 0) {
-            NSString *dest = @"/var/mobile/FFOverlay_ok.txt";
+            NSString *dest = S(kOverlayOkRoot);
             [[NSFileManager defaultManager] removeItemAtPath:dest error:nil];
             [[NSFileManager defaultManager] copyItemAtPath:probe toPath:dest error:nil];
-            chmod("/var/mobile/FFOverlay_ok.txt", 0644);
+            chmod(kOverlayOkRoot, 0644);
             tapLog("overlay: marcador copiado pra /var/mobile/");
             return YES;
         }
@@ -296,7 +320,7 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 - (void)onInject {
     tapLog("onInject: handler disparou");
     self.btnInject.enabled = NO;
-    unlink(kOverlayOk);
+    clearOverlayMarkers();
     [self updateStatus:@"copiando dylib pro container do FF..."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -308,9 +332,9 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
 
         NSString *tmpDir = [NSString stringWithFormat:@"%@/tmp", ffDir];
         NSString *destPath = [NSString stringWithFormat:@"%@/FFOverlay.dylib", tmpDir];
-        
+
         [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
-        
+
         NSString *src = [[NSBundle mainBundle] pathForResource:@"FFOverlay" ofType:@"dylib"];
         [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
         NSError *cpErr = nil;
@@ -320,29 +344,31 @@ static int localDylibPreflightCheck(const char *path, char *errbuf, size_t errle
             return;
         }
         chmod([destPath UTF8String], 0755);
-        
+
         [self updateStatus:@"dylib no container do FF. Injetando..."];
         tapLog([[NSString stringWithFormat:@"main: dylib copiada pra %@", destPath] UTF8String]);
 
         int r = oll_inject(kTargetProc, [destPath UTF8String]);
-        
+
         BOOL loaded = NO;
         for (int i = 0; i < 50; ++i) {
             if (overlayExists()) { loaded = YES; break; }
             usleep(100000);
         }
-        
+
         NSString *final;
         if (loaded) {
             final = @"OVERLAY CARREGOU!";
         } else if (r == -15) {
-            final = @"FALHOU: dlopen recusou (olhar log abaixo)";
+            final = @"FALHOU: pthread_create recusou (olhar log abaixo)";
+        } else if (r == -16) {
+            final = @"FALHOU: dlopen devolveu NULL (olhar log abaixo)";
         } else if (r == -14) {
             final = @"FALHOU: timeout da thread (olhar log abaixo)";
         } else {
             final = [NSString stringWithFormat:@"FALHOU\noll_inject = %d", r];
         }
-        
+
         NSString *logs = [self readInjectLog];
         NSString *output = [NSString stringWithFormat:@"%@\n\n--- LOG ---\n%@", final, logs];
         [self updateStatus:output];

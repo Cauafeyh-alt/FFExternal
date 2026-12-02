@@ -16,6 +16,7 @@ struct ThreadArgs {
     mach_vm_address_t path;
     mach_vm_address_t dlopen;
     mach_vm_address_t pthread_exit;
+    mach_vm_address_t result_slot;
 };
 
 extern "C" void oll_pthread_bootstrap();
@@ -90,8 +91,8 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     uint32_t done_flag = 0;
     mach_vm_size_t got = 0;
 
-    // --- declarações de tipos não-triviais: FORA do alcance do goto ---
-    ThreadArgs args = { 0, 0, 0 };
+    // --- non-trivial initializers must be outside the goto range ---
+    ThreadArgs args = { 0, 0, 0, 0 };
     uint64_t offset_thread_func = 0;
 
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
@@ -127,10 +128,10 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (mach_vm_allocate(task, &pthread_t_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
     if (mach_vm_allocate(task, &args_struct_addr, sizeof(ThreadArgs), VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
 
-    // --- agora inicializa, sem goto pulando por cima ---
     args.path         = path_addr;
     args.dlopen       = dlopen_addr;
     args.pthread_exit = (mach_vm_address_t)pthread_exit_fn;
+    args.result_slot  = result_slot;
 
     if (mach_vm_write(task, args_struct_addr, (vm_offset_t)&args, sizeof(ThreadArgs)) != KERN_SUCCESS) { ret = -7; goto out; }
 
@@ -150,25 +151,35 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     kr = thread_create_running(task, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT, &thread);
     if (kr != KERN_SUCCESS || thread == MACH_PORT_NULL) { thread = MACH_PORT_NULL; ret = -10; goto out; }
 
-    injectLog("injector: thread criada — aguardando pthread_create...");
+    injectLog("injector: thread criada — aguardando pthread_create/dlopen...");
 
     for (int i = 0; i < 150; ++i) {
         usleep(100000);
         got = 0;
         kr = mach_vm_read_overwrite(task, result_slot + 264, 4, (mach_vm_address_t)&done_flag, &got);
-        if (kr == KERN_SUCCESS && got == 4 && (done_flag == 1 || done_flag == 2)) {
-            if (done_flag == 1) {
-                injectLog("injector: pthread_create chamou thread_func com sucesso.");
-                ret = 0;
-            } else {
-                injectLog("injector: pthread_create falhou.");
-                ret = -15;
+        if (kr == KERN_SUCCESS && got == 4 && done_flag != 0) {
+            switch (done_flag) {
+                case 1:
+                    injectLog("injector: dlopen ok — dylib carregada.");
+                    ret = 0;
+                    break;
+                case 2:
+                    injectLog("injector: pthread_create falhou.");
+                    ret = -15;
+                    break;
+                case 3:
+                    injectLog("injector: dlopen devolveu NULL.");
+                    ret = -16;
+                    break;
+                default:
+                    injectLog("injector: flag desconhecida — continuando.");
+                    continue;
             }
             goto out;
         }
     }
 
-    injectLog("injector: timeout de 15s - pthread_create nao terminou (-14)");
+    injectLog("injector: timeout de 15s (-14)");
     ret = -14;
 
 out:

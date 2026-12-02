@@ -23,6 +23,11 @@ namespace oll {
 typedef uint64_t u64;
 typedef uint32_t u32;
 
+// Set to the real name field offset (u64 -> char* string) once confirmed
+// against the current Free Fire binary. 0 = disabled; ESP Name draws nothing
+// for that entity instead of emitting a fake P_xxxx tag.
+static constexpr u64 kPlayerNameOff = 0;
+
 struct PlayerRow {
     u64 address;
     u64 transform;
@@ -31,6 +36,7 @@ struct PlayerRow {
     float health;
     int   team;
     bool  is_bot;
+    char  name[32];
 };
 
 static task_t g_task = MACH_PORT_NULL;
@@ -57,6 +63,22 @@ static bool WriteRaw(task_t t, u64 addr, const void* buf, u64 sz) {
 static bool Rd(task_t t, u64 a, void* b, size_t s) { return ReadRaw(t,a,b,s); }
 static bool Wr(task_t t, u64 a, const void* b, size_t s) { return WriteRaw(t,a,b,s); }
 
+// Read a C-string from a remote pointer with sanity checks.
+static bool ReadCString(task_t t, u64 addr, char* out, size_t cap) {
+    if (!addr || addr < 0x100000000ULL || cap < 2) return false;
+    out[0] = 0;
+    size_t want = cap - 1;
+    if (!Rd(t, addr, out, want)) return false;
+    out[want] = 0;
+    size_t n = strnlen(out, want);
+    if (n < 2 || n > 24) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)out[i];
+        if (c < 0x20 || c == 0x7F) return false;
+    }
+    return true;
+}
+
 static pid_t FindFreeFirePID() {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t size = 0;
@@ -75,14 +97,39 @@ static pid_t FindFreeFirePID() {
     return pid;
 }
 
+static void InvalidateTask() {
+    std::lock_guard<std::mutex> lk(g_taskMu);
+    if (g_task != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), g_task);
+        g_task = MACH_PORT_NULL;
+    }
+    g_pid = -1;
+}
+
 static bool AttachTask() {
     std::lock_guard<std::mutex> lk(g_taskMu);
-    if (g_task != MACH_PORT_NULL) return true;
+
+    if (g_task != MACH_PORT_NULL) {
+        // Aliveness check: task_info is cheap and returns KERN_INVALID_ARGUMENT
+        // once the port is dead. Catches the case where the game was killed and
+        // the port was not explicitly deallocated.
+        struct task_basic_info info;
+        mach_msg_type_number_t info_count = TASK_BASIC_INFO_COUNT;
+        kern_return_t kr = task_info(g_task, TASK_BASIC_INFO,
+                                     (task_info_t)&info, &info_count);
+        if (kr == KERN_SUCCESS) return true;
+
+        mach_port_deallocate(mach_task_self(), g_task);
+        g_task = MACH_PORT_NULL;
+        g_pid = -1;
+    }
+
     pid_t pid = FindFreeFirePID();
     if (pid < 0) return false;
     task_t t = MACH_PORT_NULL;
     if (task_for_pid(mach_task_self(), pid, &t) != KERN_SUCCESS || t == MACH_PORT_NULL) return false;
-    g_task = t; g_pid = pid;
+    g_task = t;
+    g_pid  = pid;
     return true;
 }
 
@@ -218,12 +265,15 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     return mg;
 }
 
-static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u64& countOut) {
+// Il2Cpp List<T>: _items @ 0x10 (u64), _size @ 0x18 (int32), _version @ 0x1C (int32).
+// Reading _size as u64 pulls _version into the high dword, so we read it as u32.
+static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut) {
     firstOut = 0; countOut = 0;
     if (!listAddr || listAddr < 0x100000000ULL) return false;
-    u64 data = 0, cnt = 0;
+    u64 data = 0;
+    u32 cnt  = 0;
     if (!Rd(t, listAddr + Offsets::List_Data,  &data, 8) || !data) return false;
-    if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  8)) return false;
+    if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  4)) return false;    // 32-bit
     if (cnt < 1 || cnt > 512) return false;
     if (data < 0x100000000ULL) return false;
     u64 first = 0;
@@ -242,7 +292,7 @@ static u64 FindListFromMG(task_t t, u64 mg) {
         for (u64 lo : { (u64)Offsets::JM_PlayerList, (u64)Offsets::JM_PlayerList2 }) {
             u64 listAddr = 0;
             if (!Rd(t, cand + lo, &listAddr, 8) || !listAddr) continue;
-            u64 first = 0, cnt = 0;
+            u64 first = 0; u32 cnt = 0;
             if (LooksLikeList(t, listAddr, first, cnt)) return listAddr;
         }
     }
@@ -265,13 +315,15 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     out.clear();
     u64 listAddr = FindListFromMG(t, mg);
     if (!listAddr) return 0;
-    u64 data = 0, cnt = 0;
-    if (!Rd(t, listAddr + Offsets::List_Data, &data, 8) || !data) return 0;
-    if (!Rd(t, listAddr + Offsets::List_Count, &cnt, 8) || cnt < 1 || cnt > 512) return 0;
+    u64 data = 0;
+    u32 cnt  = 0;
+    if (!Rd(t, listAddr + Offsets::List_Data,  &data, 8) || !data) return 0;
+    if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  4)) return 0;        // 32-bit
+    if (cnt < 1 || cnt > 512) return 0;
     out.reserve((size_t)cnt);
-    for (u64 i = 0; i < cnt; ++i) {
+    for (u32 i = 0; i < cnt; ++i) {
         u64 p = 0;
-        if (!Rd(t, data + i*8, &p, 8) || !p) continue;
+        if (!Rd(t, data + (u64)i*8, &p, 8) || !p) continue;
         PlayerRow pr{};
         pr.address = p;
         u64 tr = 0;
@@ -286,6 +338,14 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         float hp = -1.0f;
         Rd(t, p + Offsets::Player_TeamModeID + 4, &hp, 4);
         pr.health = hp;
+
+        if (kPlayerNameOff) {
+            u64 namePtr = 0;
+            if (Rd(t, p + kPlayerNameOff, &namePtr, 8) &&
+                ReadCString(t, namePtr, pr.name, sizeof(pr.name))) {
+                // pr.name populated
+            }
+        }
         out.push_back(pr);
     }
 
@@ -294,7 +354,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         if (p.is_bot || !p.transform || p.health <= 0.0f) continue;
         float aim[2] = {0.0f, 0.0f};
         if (Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) {
-            if (!std::isnan(aim[0]) && !std::isnan(aim[1]) && 
+            if (!std::isnan(aim[0]) && !std::isnan(aim[1]) &&
                 !(aim[0] == 0.0f && aim[1] == 0.0f)) {
                 localOut = p.address;
                 foundLocal = true;
@@ -302,7 +362,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
             }
         }
     }
-    
     if (!foundLocal) {
         for (const auto& p : out) {
             if (!p.is_bot && p.health > 0.0f) { localOut = p.address; break; }
@@ -317,9 +376,19 @@ static void VecToAngles(float dx, float dy, float dz, float& pitch, float& yaw) 
     yaw   = atan2f(dx, dz)  * R2D;
     pitch = atan2f(-dy, horiz) * R2D;
 }
-static float AngleDist(float p1, float y1, float p2, float y2) {
-    float dp = p1-p2, dy = y1-y2; return sqrtf(dp*dp + dy*dy);
+
+// Wrap delta into [-180, +180] so the +179 -> -179 transition doesn't blow up.
+static inline float NormalizeDelta180(float d) {
+    while (d >  180.0f) d -= 360.0f;
+    while (d < -180.0f) d += 360.0f;
+    return d;
 }
+static float AngleDist(float p1, float y1, float p2, float y2) {
+    float dp = NormalizeDelta180(p1 - p2);
+    float dy = NormalizeDelta180(y1 - y2);
+    return sqrtf(dp*dp + dy*dy);
+}
+
 static bool W2S(float wx, float wy, float wz,
                 float cx, float cy, float cz, float pitch, float yaw,
                 float sw, float sh, float& ox, float& oy) {
@@ -359,9 +428,15 @@ void GameReader::Stop() { running_.store(false); }
 
 void GameReader::LoopThread() {
     float screenW = 0, screenH = 0;
+    int failStreak = 0;
+
     while (running_.load()) {
         task_t t = T();
-        if (!t) { AttachTask(); std::this_thread::sleep_for(std::chrono::milliseconds(500)); continue; }
+        if (!t) {
+            AttachTask();
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            continue;
+        }
         taskOk_.store(true);
 
         u64 mg = mg_.load();
@@ -369,6 +444,16 @@ void GameReader::LoopThread() {
             u64 gf = 0;
             mg = ResolveMatchGame(t, gf);
             mg_.store(mg); gf_.store(gf);
+            if (!mg) {
+                // Repeated resolve failure -> stale port, drop and re-attach.
+                if (++failStreak > 60) {
+                    InvalidateTask();
+                    failStreak = 0;
+                    AttachTask();
+                }
+            } else {
+                failStreak = 0;
+            }
         }
 
         if (mg) {
@@ -408,8 +493,14 @@ void GameReader::LoopThread() {
                     float dx = r.x - localRow->x, dy = r.y - localRow->y, dz = r.z - localRow->z;
                     e.distance = sqrtf(dx*dx + dy*dy + dz*dz);
                 } else e.distance = -1.0f;
-                snprintf(e.name, sizeof(e.name), "P_%llx",
-                         (unsigned long long)(r.address & 0xFFFF));
+                // Real name only. No P_xxxx fallback — empty string means
+                // Tweak.mm skips the draw.
+                if (r.name[0]) {
+                    strncpy(e.name, r.name, sizeof(e.name) - 1);
+                    e.name[sizeof(e.name) - 1] = 0;
+                } else {
+                    e.name[0] = 0;
+                }
                 ents.push_back(e);
             }
 
@@ -467,8 +558,8 @@ void GameReader::AimbotThread() {
             float cur[2] = { lp->pitch, lp->yaw };
             Rd(t, aimAddr, cur, sizeof(cur));
             float s = cfg.aimbot_smooth < 1.0f ? 1.0f : cfg.aimbot_smooth;
-            float np = cur[0] + (bestPitch - cur[0]) / s;
-            float ny = cur[1] + (bestYaw   - cur[1]) / s;
+            float np = NormalizeDelta180(NormalizeDelta180(bestPitch - cur[0]) / s + cur[0]);
+            float ny = NormalizeDelta180(NormalizeDelta180(bestYaw   - cur[1]) / s + cur[1]);
             float out[2] = { np, ny };
             Wr(t, aimAddr, out, sizeof(out));
         }
