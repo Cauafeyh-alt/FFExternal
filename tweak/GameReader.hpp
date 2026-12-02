@@ -33,6 +33,7 @@ struct FFEntity {
 class GameReader {
 public:
     static GameReader& Instance();
+    ~GameReader();
 
     void Start();
     void Stop();
@@ -46,6 +47,9 @@ public:
 
 private:
     GameReader() = default;
+    GameReader(const GameReader&) = delete;
+    GameReader& operator=(const GameReader&) = delete;
+
     void LoopThread();
     void AimbotThread();
 
@@ -59,7 +63,6 @@ private:
     std::atomic<bool> taskOk_{false};
     std::atomic<bool> running_{false};
 
-    // Threads gerenciadas para permitir join() seguro.
     std::thread loopThread_;
     std::thread aimbotThread_;
 };

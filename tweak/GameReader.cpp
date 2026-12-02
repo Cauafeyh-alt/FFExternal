@@ -23,7 +23,7 @@ namespace oll {
 typedef uint64_t u64;
 typedef uint32_t u32;
 
-// AVISO: Offset do nome do jogador (u64 -> char*). 0 desabilita.
+// AVISO: 0 desabilita leitura de nome.
 static constexpr u64 kPlayerNameOff = 0;
 
 struct PlayerRow {
@@ -94,6 +94,24 @@ static pid_t FindFreeFirePID() {
     return pid;
 }
 
+// Pega a task port atual. Refcount +1 — o chamador DEVE liberar
+// com mach_port_deallocate(mach_task_self(), t) quando terminar.
+// Isso impede que InvalidateTask() mate a porta em uso.
+static task_t T() {
+    std::lock_guard<std::mutex> lk(g_taskMu);
+    if (g_task == MACH_PORT_NULL) return MACH_PORT_NULL;
+    if (mach_port_mod_refs(mach_task_self(), g_task, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS) {
+        return MACH_PORT_NULL;
+    }
+    return g_task;
+}
+
+static void ReleaseTask(task_t t) {
+    if (t != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), t);
+    }
+}
+
 static void InvalidateTask() {
     std::lock_guard<std::mutex> lk(g_taskMu);
     if (g_task != MACH_PORT_NULL) {
@@ -126,8 +144,6 @@ static bool AttachTask() {
     g_pid  = pid;
     return true;
 }
-
-static task_t T() { std::lock_guard<std::mutex> lk(g_taskMu); return g_task; }
 
 struct Range { u64 base, size; };
 
@@ -297,7 +313,7 @@ static bool ReadVec3(task_t t, u64 addr, float& x, float& y, float& z) {
     x = v[0]; y = v[1]; z = v[2]; return true;
 }
 
-// AVISO: Pode ser quaternion na versão atual do jogo. Se o ESP projetar errado, é aqui.
+// AVISO: pode ser quaternion. Se o ESP projetar errado, é aqui.
 static bool ReadEuler(task_t t, u64 addr, float& pitch, float& yaw) {
     float e[3];
     if (!Rd(t, addr, e, sizeof(e))) return false;
@@ -330,7 +346,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         if (Rd(t, p + Offsets::Player_TeamModeID, &team, 4)) pr.team = team;
         if (Rd(t, p + Offsets::Player_IsClientBot, &bot,  4)) pr.is_bot = (bot != 0);
         
-        // AVISO: TeamModeID + 4 para a vida é um chute. Pode precisar de outro offset.
+        // AVISO: HP em TeamModeID + 4 é chute.
         float hp = -1.0f;
         Rd(t, p + Offsets::Player_TeamModeID + 4, &hp, 4);
         pr.health = hp;
@@ -406,6 +422,12 @@ static bool W2S(float wx, float wy, float wz,
 
 GameReader& GameReader::Instance() { static GameReader g; return g; }
 
+GameReader::~GameReader() {
+    Stop();
+    // Garante que a porta não vaze se Stop() foi chamado antes.
+    InvalidateTask();
+}
+
 void GameReader::SetConfig(const FFConfig& c) { std::lock_guard<std::mutex> lk(mu_); cfg_ = c; }
 FFConfig GameReader::GetConfig() const { std::lock_guard<std::mutex> lk(mu_); return cfg_; }
 std::vector<FFEntity> GameReader::GetSnapshot() const { std::lock_guard<std::mutex> lk(mu_); return entities_; }
@@ -450,6 +472,10 @@ void GameReader::LoopThread() {
                     InvalidateTask();
                     failStreak = 0;
                     AttachTask();
+                    // Limpa snapshot para não desenhar dado velho.
+                    std::lock_guard<std::mutex> lk(mu_);
+                    entities_.clear();
+                    count_.store(0);
                 }
             } else {
                 failStreak = 0;
@@ -510,6 +536,8 @@ void GameReader::LoopThread() {
             entities_.clear();
             count_.store(0);
         }
+
+        ReleaseTask(t);
         std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
 }
@@ -520,19 +548,39 @@ void GameReader::AimbotThread() {
         if (!t) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); continue; }
         FFConfig cfg = GetConfig();
         u64 local = local_.load();
-        if (!cfg.aimbot || !local) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
+        if (!cfg.aimbot || !local) {
+            ReleaseTask(t);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
 
         u64 mg = mg_.load();
-        if (!mg) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
+        if (!mg) {
+            ReleaseTask(t);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
 
         u64 localOut = 0;
         std::vector<PlayerRow> rows;
-        if (WalkPlayers(t, mg, localOut, rows) <= 0) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
-        if (localOut != local) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
+        if (WalkPlayers(t, mg, localOut, rows) <= 0) {
+            ReleaseTask(t);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+        if (localOut != local) {
+            ReleaseTask(t);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
 
         const PlayerRow* lp = nullptr;
         for (const auto& r : rows) if (r.address == local) { lp = &r; break; }
-        if (!lp || !lp->transform) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
+        if (!lp || !lp->transform) {
+            ReleaseTask(t);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
 
         float bestAng = cfg.aimbot_fov;
         u64 bestP = 0;
@@ -562,6 +610,7 @@ void GameReader::AimbotThread() {
             float out[2] = { np, ny };
             Wr(t, aimAddr, out, sizeof(out));
         }
+        ReleaseTask(t);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }

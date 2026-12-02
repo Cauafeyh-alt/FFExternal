@@ -10,19 +10,18 @@
     .private_extern _oll_pthread_bootstrap_size
 
 // x0 = pthread_t slot, x1 = NULL, x2 = thread_func, x3 = args_struct,
-// x4 = pthread_create, x5 = result_slot, x6 = pause
+// x4 = pthread_create, x5 = result_slot, x6 = usleep
 _oll_pthread_bootstrap:
     stp     x19, x20, [sp, #-16]!
     stp     x21, x30, [sp, #-16]!
 
     mov     x19, x4          // pthread_create
     mov     x20, x5          // result_slot
-    mov     x21, x6          // pause
+    mov     x21, x6          // usleep
 
     blr     x19              // pthread_create(...)
     cbnz    w0, set_fail
 
-    // Thread criada. O resultado (sucesso/falha) será escrito pela _oll_thread_func.
     b       park
 
 set_fail:
@@ -30,7 +29,11 @@ set_fail:
     str     w0, [x20, #264]  // flag = 2 (pthread_create falhou)
 
 park:
-    blr     x21              // pause()
+    // Bootstrap park: sleep curto, sem ler flag. Vai ser morto
+    // com thread_terminate() pelo injetor. usleep é seguro de
+    // interromper — a thread vai estar num syscall, não presa.
+    mov     x0, #100000      // 100 ms
+    blr     x21              // usleep
     b       park
 
 // x0 = args_struct { path, dlopen, pthread_exit, result_slot }
@@ -56,13 +59,15 @@ _oll_thread_func:
 
 dlopen_fail:
     mov     w1, #3
-    str     w1, [x22, #264]      // flag = 3 (dlopen retornou NULL)
+    str     w1, [x22, #264]      // flag = 3 (dlopen NULL)
 
-// Espera o injetor mandar desligar para não liberar a memória com a thread viva.
+// Loop com usleep — cada tick checa shutdown_flag @ +260.
+// O injetor escreve 1 e essa thread sai sozinha no próximo tick.
 wait_exit:
-    ldr     w2, [x22, #260]      // shutdown_flag
+    ldr     w2, [x22, #260]
     cbnz    w2, do_exit
-    blr     x21                  // pause()
+    mov     x0, #50000           // 50 ms
+    blr     x21                  // usleep
     b       wait_exit
 
 do_exit:

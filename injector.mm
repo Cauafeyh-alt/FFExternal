@@ -87,7 +87,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     void* pthread_create_fn = NULL;
     void* pthread_exit_fn = NULL;
-    void* pause_fn = NULL;
+    void* usleep_fn = NULL;
     uint32_t done_flag = 0;
     mach_vm_size_t got = 0;
 
@@ -108,9 +108,9 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     dlopen_addr = (mach_vm_address_t)(uintptr_t)dlsym(RTLD_DEFAULT, "dlopen");
     pthread_create_fn = resolve_sym("pthread_create");
     pthread_exit_fn = resolve_sym("pthread_exit");
-    pause_fn = resolve_sym("pause");
+    usleep_fn = resolve_sym("usleep");
 
-    if (!dlopen_addr || !pthread_create_fn || !pthread_exit_fn || !pause_fn) { ret = -3; goto out; }
+    if (!dlopen_addr || !pthread_create_fn || !pthread_exit_fn || !usleep_fn) { ret = -3; goto out; }
 
     path_len = strlen(dylib_path) + 1;
     if (mach_vm_allocate(task, &path_addr, (mach_vm_size_t)path_len, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -4; goto out; }
@@ -143,7 +143,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     state.__x[3] = (uint64_t)args_struct_addr;
     state.__x[4] = (uint64_t)(uintptr_t)pthread_create_fn;
     state.__x[5] = (uint64_t)result_slot;
-    state.__x[6] = (uint64_t)(uintptr_t)pause_fn;
+    state.__x[6] = (uint64_t)(uintptr_t)usleep_fn;
     state.__sp = (uint64_t)(stack_addr + stack_size - 64);
     state.__lr = 0;
 
@@ -181,21 +181,21 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    // Se o bootstrap foi criado, precisamos desligar as duas threads.
     if (thread != MACH_PORT_NULL) {
-        // 1. Manda a thread filha (_oll_thread_func) sair do pause e chamar pthread_exit.
-        // Escreve 1 no offset 260 (shutdown_flag).
+        // 1. Sinaliza shutdown para a auxiliar — ela lê +260 a cada 50 ms
+        //    em usleep, então vai sair sozinha no próximo tick.
         uint32_t shutdown = 1;
         if (result_slot) {
             mach_vm_write(task, result_slot + 260, (vm_offset_t)&shutdown, 4);
         }
-        
-        // 2. Espera 200ms para a thread filha ler a flag e invocar pthread_exit.
-        usleep(200000);
 
-        // 3. Mata a thread de bootstrap, que está presa no loop principal.
+        // 2. Dá tempo da auxiliar ler a flag, chamar pthread_exit e o kernel
+        //    liberar a stack dela. 400 ms = 8 ticks de 50 ms, folga.
+        usleep(400000);
+
+        // 3. Mata a bootstrap (park com usleep — syscall interrompível).
         thread_terminate(thread);
-        
+
         thread_basic_info_data_t tinfo;
         mach_msg_type_number_t tcount = THREAD_BASIC_INFO_COUNT;
         for (int i = 0; i < 50; ++i) {
@@ -207,8 +207,6 @@ out:
         thread = MACH_PORT_NULL;
     }
 
-    // 4. Agora que as duas threads foram sinalizadas e a de bootstrap morreu,
-    // é seguro desalocar tudo.
     if (task != MACH_PORT_NULL) {
         if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
         if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
