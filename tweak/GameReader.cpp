@@ -50,11 +50,11 @@ static pid_t  g_pid  = -1;
 
 static std::atomic<bool> g_rotation_logged{false};
 static std::atomic<bool> g_mg_logged{false};
+static std::atomic<bool> g_list_fail_logged{false};
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
 
-// Log vai pro container do FF, único lugar acessível no sandbox.
 static void grLog(const char* msg) {
     const char* home = getenv("HOME");
     if (!home) return;
@@ -97,24 +97,6 @@ static bool ReadCString(task_t t, u64 addr, char* out, size_t cap) {
     return true;
 }
 
-static pid_t FindFreeFirePID() {
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
-    size_t size = 0;
-    if (sysctl(mib, 4, NULL, &size, NULL, 0) < 0) return -1;
-    struct kinfo_proc *procs = (struct kinfo_proc*)malloc(size);
-    if (!procs) return -1;
-    if (sysctl(mib, 4, procs, &size, NULL, 0) < 0) { free(procs); return -1; }
-    size_t n = size / sizeof(struct kinfo_proc);
-    pid_t pid = -1;
-    for (size_t i = 0; i < n; ++i) {
-        const char* nm = procs[i].kp_proc.p_comm;
-        if (strstr(nm, "FreeFire") || strstr(nm, "freefire") ||
-            strstr(nm, "Garena")   || strstr(nm, "garena")) { pid = procs[i].kp_proc.p_pid; break; }
-    }
-    free(procs);
-    return pid;
-}
-
 static task_t T() {
     std::lock_guard<std::mutex> lk(g_taskMu);
     if (g_task == MACH_PORT_NULL) return MACH_PORT_NULL;
@@ -139,24 +121,11 @@ static void InvalidateTask() {
 
 static bool AttachTask() {
     std::lock_guard<std::mutex> lk(g_taskMu);
-
-    if (g_task != MACH_PORT_NULL) {
-        struct task_basic_info info;
-        mach_msg_type_number_t info_count = TASK_BASIC_INFO_COUNT;
-        kern_return_t kr = task_info(g_task, TASK_BASIC_INFO,
-                                     (task_info_t)&info, &info_count);
-        if (kr == KERN_SUCCESS) return true;
-        mach_port_deallocate(mach_task_self(), g_task);
-        g_task = MACH_PORT_NULL;
-        g_pid = -1;
+    if (g_task == MACH_PORT_NULL) {
+        g_task = mach_task_self();
+        g_pid  = getpid();
+        grLog("AttachTask: injetado no proprio FF, usando mach_task_self()");
     }
-
-    // Quando a dylib é injetada pelo TrollFools, ela roda DENTRO do FreeFire.
-    // Chamar task_for_pid no próprio PID exige task_for_pid-allow, que o FF
-    // não tem. Usar mach_task_self() bypassa a checagem de entitlement.
-    g_task = mach_task_self();
-    g_pid  = getpid();
-    grLog("AttachTask: injetado no proprio FF, usando mach_task_self()");
     return true;
 }
 
@@ -290,7 +259,9 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     return mg;
 }
 
-static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut) {
+// Verifica se um ponteiro aponta pra uma lista Il2CppArray plausível.
+// Agora testa ambas as posições do header: +0x10 e +0x20.
+static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut, const char* label) {
     firstOut = 0; countOut = 0;
     if (!listAddr || listAddr < 0x100000000ULL) return false;
     u64 data = 0;
@@ -300,25 +271,47 @@ static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut) 
     if (cnt < 1 || cnt > 512) return false;
     if (data < 0x100000000ULL) return false;
 
-    u64 first = 0;
-    if (!Rd(t, data + kIl2CppArrayHeaderSize, &first, 8)) return false;
-    if (first < 0x100000000ULL) return false;
-    int32_t bot = -1;
-    if (!Rd(t, first + Offsets::Player_IsClientBot, &bot, 4)) return false;
-    if (bot != 0 && bot != 1) return false;
-    firstOut = first; countOut = cnt; return true;
+    // Tenta os dois headers (0x10 e 0x20)
+    const u64 tryHeaders[] = { kIl2CppArrayHeaderSize, 0x10ULL };
+    for (u64 hdr : tryHeaders) {
+        u64 first = 0;
+        if (!Rd(t, data + hdr, &first, 8)) continue;
+        if (first < 0x100000000ULL) continue;
+        int32_t bot = -1;
+        if (!Rd(t, first + Offsets::Player_IsClientBot, &bot, 4)) continue;
+        if (bot != 0 && bot != 1) continue;
+        
+        firstOut = first; countOut = cnt; 
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s: OK (hdr=0x%llx, data=0x%llx, cnt=%u, first=0x%llx)", 
+                 label, (unsigned long long)hdr, (unsigned long long)data, cnt, (unsigned long long)first);
+        grLog(buf);
+        return true;
+    }
+    return false;
 }
 
 static u64 FindListFromMG(task_t t, u64 mg) {
     if (!mg) return 0;
+    int probed = 0;
     for (u64 off = Offsets::JM_Candidate_Min; off <= Offsets::JM_Candidate_Max; off += Offsets::JM_Candidate_Step) {
         u64 cand = 0;
         if (!Rd(t, mg + off, &cand, 8) || cand < 0x100000000ULL) continue;
+        probed++;
         for (u64 lo : { (u64)Offsets::JM_PlayerList, (u64)Offsets::JM_PlayerList2 }) {
             u64 listAddr = 0;
             if (!Rd(t, cand + lo, &listAddr, 8) || !listAddr) continue;
             u64 first = 0; u32 cnt = 0;
-            if (LooksLikeList(t, listAddr, first, cnt)) return listAddr;
+            char lbl[128]; 
+            snprintf(lbl, sizeof(lbl), "FindList MG+0x%llx -> +0x%llx", (unsigned long long)off, (unsigned long long)lo);
+            if (LooksLikeList(t, listAddr, first, cnt, lbl)) return listAddr;
+        }
+    }
+    if (probed > 0 && !g_list_fail_logged.load(std::memory_order_relaxed)) {
+        if (g_list_fail_logged.exchange(true, std::memory_order_relaxed) == false) {
+            char buf[128]; 
+            snprintf(buf, sizeof(buf), "FindList: nenhum candidato válido (probed %d offsets)", probed);
+            grLog(buf);
         }
     }
     return 0;
@@ -435,6 +428,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     out.reserve((size_t)cnt);
 
     int lastIsQuat = -1;
+    int valid_count = 0;
 
     for (u32 i = 0; i < cnt; ++i) {
         u64 p = 0;
@@ -468,13 +462,22 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
             }
         }
         out.push_back(pr);
+        valid_count++;
     }
 
-    if (lastIsQuat >= 0 && !g_rotation_logged.load(std::memory_order_relaxed)) {
+    if (valid_count > 0) {
+        if (lastIsQuat >= 0 && !g_rotation_logged.load(std::memory_order_relaxed)) {
+            if (g_rotation_logged.exchange(true, std::memory_order_relaxed) == false) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "rotation format = %s",
+                         lastIsQuat ? "QUATERNION (convertido para Euler)" : "EULER (usado direto)");
+                grLog(buf);
+            }
+        }
+    } else if (cnt > 0 && !g_rotation_logged.load(std::memory_order_relaxed)) {
         if (g_rotation_logged.exchange(true, std::memory_order_relaxed) == false) {
             char buf[128];
-            snprintf(buf, sizeof(buf), "rotation format = %s",
-                     lastIsQuat ? "QUATERNION (convertido para Euler)" : "EULER (usado direto)");
+            snprintf(buf, sizeof(buf), "WalkPlayers: lista tem %u itens mas nenhum virou PlayerRow (transforms falharam)", cnt);
             grLog(buf);
         }
     }
