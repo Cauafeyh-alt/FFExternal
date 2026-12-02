@@ -23,6 +23,16 @@ namespace oll {
 typedef uint64_t u64;
 typedef uint32_t u32;
 
+// Il2CppArray layout on ARM64:
+//   +0x00  klass*        (8)
+//   +0x08  monitor*      (8)
+//   +0x10  bounds*       (8)
+//   +0x18  max_length    (8)
+//   +0x20  elements[0]
+// List<T>._items points at the array header, so elements start at
+// _items + 0x20, NOT at _items.
+static constexpr u64 kIl2CppArrayHeaderSize = 0x20;
+
 // AVISO: 0 desabilita leitura de nome.
 static constexpr u64 kPlayerNameOff = 0;
 
@@ -34,6 +44,7 @@ struct PlayerRow {
     float health;
     int   team;
     bool  is_bot;
+    bool  have_transform;
     char  name[32];
 };
 
@@ -94,9 +105,6 @@ static pid_t FindFreeFirePID() {
     return pid;
 }
 
-// Pega a task port atual. Refcount +1 — o chamador DEVE liberar
-// com ReleaseTask(t) quando terminar. Impede que InvalidateTask()
-// mate a porta em uso por outra thread.
 static task_t T() {
     std::lock_guard<std::mutex> lk(g_taskMu);
     if (g_task == MACH_PORT_NULL) return MACH_PORT_NULL;
@@ -275,6 +283,8 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     return mg;
 }
 
+// Il2CppArray: elementos em data + 0x20. O _items aponta pro header,
+// não pro primeiro elemento.
 static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut) {
     firstOut = 0; countOut = 0;
     if (!listAddr || listAddr < 0x100000000ULL) return false;
@@ -284,8 +294,11 @@ static bool LooksLikeList(task_t t, u64 listAddr, u64& firstOut, u32& countOut) 
     if (!Rd(t, listAddr + Offsets::List_Count, &cnt,  4)) return false;
     if (cnt < 1 || cnt > 512) return false;
     if (data < 0x100000000ULL) return false;
+
+    // Primeiro elemento em data + 0x20.
     u64 first = 0;
-    if (!Rd(t, data, &first, 8) || first < 0x100000000ULL) return false;
+    if (!Rd(t, data + kIl2CppArrayHeaderSize, &first, 8)) return false;
+    if (first < 0x100000000ULL) return false;
     int32_t bot = -1;
     if (!Rd(t, first + Offsets::Player_IsClientBot, &bot, 4)) return false;
     if (bot != 0 && bot != 1) return false;
@@ -313,8 +326,7 @@ static bool ReadVec3(task_t t, u64 addr, float& x, float& y, float& z) {
     x = v[0]; y = v[1]; z = v[2]; return true;
 }
 
-// AVISO: pode ser quaternion na build atual do jogo.
-// Se o ESP projetar errado, é aqui.
+// AVISO: pode ser quaternion. Se o ESP projetar errado, é aqui.
 static bool ReadEuler(task_t t, u64 addr, float& pitch, float& yaw) {
     float e[3];
     if (!Rd(t, addr, e, sizeof(e))) return false;
@@ -334,15 +346,30 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     out.reserve((size_t)cnt);
     for (u32 i = 0; i < cnt; ++i) {
         u64 p = 0;
-        if (!Rd(t, data + (u64)i*8, &p, 8) || !p) continue;
+        // Elementos em data + 0x20 + i*8, não data + i*8.
+        if (!Rd(t, data + kIl2CppArrayHeaderSize + (u64)i*8, &p, 8) || !p) continue;
+        if (p < 0x100000000ULL) continue;
+
         PlayerRow pr{};
         pr.address = p;
+
         u64 tr = 0;
-        if (Rd(t, p + Offsets::Player_MainCameraTransform, &tr, 8) && tr) {
-            pr.transform = tr;
-            ReadVec3(t, tr + Offsets::Transform_Position, pr.x, pr.y, pr.z);
-            ReadEuler(t, tr + Offsets::Transform_Rotation, pr.pitch, pr.yaw);
+        if (!Rd(t, p + Offsets::Player_MainCameraTransform, &tr, 8) || !tr) {
+            // Sem transform, player não serve pra ESP. Pula.
+            continue;
         }
+        pr.transform = tr;
+
+        // Leitura de posição — checa o retorno.
+        if (!ReadVec3(t, tr + Offsets::Transform_Position, pr.x, pr.y, pr.z)) {
+            continue;
+        }
+        // Leitura de rotação — checa o retorno.
+        if (!ReadEuler(t, tr + Offsets::Transform_Rotation, pr.pitch, pr.yaw)) {
+            continue;
+        }
+        pr.have_transform = true;
+
         int32_t team = 0, bot = 0;
         if (Rd(t, p + Offsets::Player_TeamModeID, &team, 4)) pr.team = team;
         if (Rd(t, p + Offsets::Player_IsClientBot, &bot,  4)) pr.is_bot = (bot != 0);
@@ -363,7 +390,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
 
     bool foundLocal = false;
     for (const auto& p : out) {
-        if (p.is_bot || !p.transform || p.health <= 0.0f) continue;
+        if (p.is_bot || !p.have_transform || p.health <= 0.0f) continue;
         float aim[2] = {0.0f, 0.0f};
         if (Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) {
             if (!std::isnan(aim[0]) && !std::isnan(aim[1]) &&
@@ -376,7 +403,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     }
     if (!foundLocal) {
         for (const auto& p : out) {
-            if (!p.is_bot && p.health > 0.0f) { localOut = p.address; break; }
+            if (!p.is_bot && p.have_transform && p.health > 0.0f) { localOut = p.address; break; }
         }
     }
     return (int)out.size();
@@ -455,7 +482,6 @@ void GameReader::LoopThread() {
         task_t t = T();
         if (!t) {
             taskOk_.store(false);
-            // SEM task port: limpa snapshot pra não desenhar lixo na tela.
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 entities_.clear();
@@ -499,12 +525,14 @@ void GameReader::LoopThread() {
 
             std::vector<FFEntity> ents;
             const PlayerRow* localRow = nullptr;
-            for (const auto& r : rows) if (r.address == local) { localRow = &r; break; }
+            for (const auto& r : rows) {
+                if (r.address == local) { localRow = &r; break; }
+            }
 
             for (const auto& r : rows) {
                 if (r.address == local) continue;
                 if (r.health <= 0.0f) continue;
-                if (!r.transform) continue;
+                if (!r.have_transform) continue;
                 FFEntity e{};
                 e.address = r.address;
                 e.health  = r.health;
@@ -581,7 +609,7 @@ void GameReader::AimbotThread() {
 
         const PlayerRow* lp = nullptr;
         for (const auto& r : rows) if (r.address == local) { lp = &r; break; }
-        if (!lp || !lp->transform) {
+        if (!lp || !lp->have_transform) {
             ReleaseTask(t);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
@@ -596,7 +624,7 @@ void GameReader::AimbotThread() {
             if (r.is_bot) continue;
             if (r.team == lp->team) continue;
             if (r.health <= 0.0f) continue;
-            if (!r.transform) continue;
+            if (!r.have_transform) continue;
             float dx = r.x - lp->x;
             float dy = (r.y + 1.5f) - lp->y;
             float dz = r.z - lp->z;

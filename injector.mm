@@ -170,15 +170,16 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
+    // Sempre checa se a bootstrap foi criada. Se não foi (falha antes do
+    // thread_create_running), `thread` é MACH_PORT_NULL e não há o que matar.
     if (thread != MACH_PORT_NULL) {
-        bool aux_finished = false;
-
         if (result_slot && task != MACH_PORT_NULL) {
-            // 1. Sinaliza shutdown=1 em +260. Aux thread vê em ≤50 ms.
+            // 1. shutdown=1 em +260
             uint32_t shutdown = 1;
             mach_vm_write(task, result_slot + 260, (vm_offset_t)&shutdown, 4);
 
-            // 2. Polla finished=4 em +268 (2 s máx). Prova real de morte.
+            // 2. Polla finished=4 em +268 (2 s máx)
+            bool aux_finished = false;
             for (int i = 0; i < 200; ++i) {
                 uint32_t fin = 0;
                 mach_vm_size_t fgot = 0;
@@ -190,41 +191,34 @@ out:
                 }
                 usleep(10000);
             }
+
             if (aux_finished) {
-                injectLog("injector: aux thread confirmou shutdown.");
-                // Bônus de segurança: 30 ms pro pthread_exit acabar de sair da stub_remote.
-                usleep(30000);
+                injectLog("injector: aux thread marcou finished.");
+                // 3. Grace generosa: 2 s pra pthread_exit acabar, kernel
+                //    liberar a stack do pool, e a região stub_remote sair
+                //    do PC da thread auxiliar.
+                usleep(2000000);
             } else {
-                injectLog("injector: aux thread NAO confirmou shutdown (vai vazar).");
+                injectLog("injector: aux thread NÃO marcou finished — pode estar travada em dlopen.");
             }
         }
 
-        // 3. Mata a bootstrap (usleep syscall, interrompível).
+        // 4. Mata a bootstrap (usleep syscall, interrompível).
         thread_terminate(thread);
         usleep(50000);
         mach_port_deallocate(mach_task_self(), thread);
         thread = MACH_PORT_NULL;
+    }
 
-        // 4. Cleanup escopado pelo que a aux thread realmente soltou.
-        if (task != MACH_PORT_NULL) {
-            if (aux_finished) {
-                // Seguro: ninguém mais está executando stub_remote.
-                if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
-                if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
-                if (result_slot)      mach_vm_deallocate(task, result_slot,      272);
-                if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
-                if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
-                if (stack_addr)       mach_vm_deallocate(task, stack_addr,       stack_size);
-            } else {
-                // Aux ainda viva (dlopen travado). Só é seguro soltar
-                // o que ela certamente já largou: nossa stack (do bootstrap)
-                // e o slot de pthread_t (escrito uma vez por pthread_create).
-                if (pthread_t_slot) mach_vm_deallocate(task, pthread_t_slot, 8);
-                if (stack_addr)     mach_vm_deallocate(task, stack_addr,     stack_size);
-                injectLog("injector: ~600 B vazados (stub/args/result/path).");
-            }
-            mach_port_deallocate(mach_task_self(), task);
-        }
+    // 5. Cleanup das alocações — FORA do `if (thread)`, roda em TODO caminho.
+    if (task != MACH_PORT_NULL) {
+        if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
+        if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
+        if (result_slot)      mach_vm_deallocate(task, result_slot,      272);
+        if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
+        if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
+        if (stack_addr)       mach_vm_deallocate(task, stack_addr,       stack_size);
+        mach_port_deallocate(mach_task_self(), task);
     }
 
     snprintf(buf, sizeof(buf), "injector: retornando %d", ret);
