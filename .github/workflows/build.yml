@@ -26,12 +26,30 @@ jobs:
           fi
           echo "ldid em: $(command -v ldid)"
 
-      - name: Verify tree (leitura apenas)
+      - name: Verify tree (sem rot de obfuscação no código)
         run: |
           set -e
-          echo "== grep strpZE (rot de obfuscação no source) =="
-          ! grep -rn "strpZE" --include="*.mm" --include="*.m" --include="*.h" --include="*.cpp" --include="*.hpp" . \
-            || (echo "ERRO: rot de obfuscação encontrado no source"; exit 1)
+          echo "== scan de rot strpZE =="
+          HITS_CODE=0
+          HITS_COMMENT=0
+          for f in $(find . -type f \( -name '*.mm' -o -name '*.m' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' \) ! -path './build/*'); do
+            while IFS= read -r line; do
+              code="${line%%//*}"
+              if printf '%s' "$code" | grep -q 'strpZE'; then
+                echo "CODE HIT: $f :: $line"
+                HITS_CODE=$((HITS_CODE+1))
+              elif printf '%s' "$line" | grep -q 'strpZE'; then
+                echo "comment hit (permitido): $f"
+                HITS_COMMENT=$((HITS_COMMENT+1))
+              fi
+            done < "$f"
+          done
+          echo "code hits=$HITS_CODE comment hits=$HITS_COMMENT"
+          if [ "$HITS_CODE" -ne 0 ]; then
+            echo "ERRO: rot de obfuscação no código (não em comentário)"
+            exit 1
+          fi
+          echo "OK: nenhuma rot no código"
 
       - name: Verify sources present
         run: |

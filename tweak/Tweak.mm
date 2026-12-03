@@ -1,6 +1,6 @@
 // tweak/Tweak.mm — overlay in-process do FreeFire
 // Config lida do App Group compartilhado com o FFExternal.app.
-// Usa stringWithFormat em vez de strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63.
+// Config via NSFileManager/NSPathUtilities — sem helpers de ofuscação.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>

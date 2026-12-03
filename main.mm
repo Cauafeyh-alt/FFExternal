@@ -1,7 +1,7 @@
 // main.mm — FFExternal.app
 // App standalone: configura os switches e escreve no App Group.
 // Fallback: /var/mobile (mesmo caminho do Tweak.mm se App Group falhar).
-// Usa stringWithFormat em vez de strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63.
+// Config via NSFileManager/NSPathUtilities — sem helpers de ofuscação.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
