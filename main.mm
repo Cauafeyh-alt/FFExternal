@@ -1,6 +1,7 @@
 // main.mm — FFExternal.app
 // App standalone: configura os switches e escreve no App Group.
-// A injeção em si é feita pelo TrollFools (LC_LOAD_WEAK_DYLIB).
+// Fallback: /var/mobile (mesmo caminho do Tweak.mm se App Group falhar).
+// Usa stringWithFormat em vez de strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -8,10 +9,9 @@
 static NSString *const kAppGroupID  = @"group.com.ollie.ffexternal";
 static NSString *const kPlistName   = @"FFExternal.plist";
 
-// chaves unificadas com a overlay
-static NSString *const kKeyESP        = @"esp_box";
-static NSString *const kKeyAimbot     = @"aimbot";
-static NSString *const kKeyAimbotFOV  = @"aimbot_fov";
+static NSString *const kKeyESP       = @"esp_box";
+static NSString *const kKeyAimbot    = @"aimbot";
+static NSString *const kKeyAimbotFOV = @"aimbot_fov";
 
 #pragma mark - Helpers de disco
 
@@ -19,16 +19,15 @@ static NSString *GroupDir(void) {
     NSURL *url = [[NSFileManager defaultManager]
                   containerURLForSecurityApplicationGroupIdentifier:kAppGroupID];
     if (url) return url.path;
-    // fallback: Documents do app se App Group falhar
-    return [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    return @"/var/mobile";
 }
 
 static NSString *PlistPath(void) {
-    return [GroupDir() stringByAppendingPathComponent:kPlistName];
+    return [NSString stringWithFormat:@"%@/%@", GroupDir(), kPlistName];
 }
 
 static NSString *MarkerPath(NSString *fileName) {
-    return [GroupDir() stringByAppendingPathComponent:fileName];
+    return [NSString stringWithFormat:@"%@/%@", GroupDir(), fileName];
 }
 
 static NSMutableDictionary *LoadConfig(void) {
@@ -121,7 +120,7 @@ static void WriteMarker(NSString *fileName) {
     y += 100;
 
     scroll.contentSize = CGSizeMake(self.view.bounds.size.width, y);
-    [self logStatus:[NSString stringWithFormat:@"Pronto. Plist: %@", PlistPath()]];
+    [self logStatus:[NSString stringWithFormat:@"Plist: %@", PlistPath()]];
 }
 
 - (UISwitch *)addSwitchRow:(NSString *)label y:(CGFloat)y w:(CGFloat)w in:(UIScrollView *)scroll {
@@ -172,12 +171,12 @@ static void WriteMarker(NSString *fileName) {
 
 - (void)markOverlay {
     WriteMarker(@"FFOverlay_ok.txt");
-    [self logStatus:@"Marker Overlay escrito no App Group"];
+    [self logStatus:@"Marker Overlay escrito"];
 }
 
 - (void)markProbe {
     WriteMarker(@"FFProbe_ok.txt");
-    [self logStatus:@"Marker Probe escrito no App Group"];
+    [self logStatus:@"Marker Probe escrito"];
 }
 
 - (void)logStatus:(NSString *)msg {

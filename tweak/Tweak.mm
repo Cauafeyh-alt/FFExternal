@@ -1,5 +1,6 @@
 // tweak/Tweak.mm — overlay in-process do FreeFire
 // Config lida do App Group compartilhado com o FFExternal.app.
+// Usa stringWithFormat em vez de strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -23,8 +24,6 @@ static bool g_wrote_ok = false;
 
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
 
-// Container do App Group — compartilhado com FFExternal.app.
-// Fallback: /var/mobile (TrollStore sem App Group configurado).
 static NSString *GroupDir(void) {
     NSURL *url = [[NSFileManager defaultManager]
                   containerURLForSecurityApplicationGroupIdentifier:kAppGroupID];
@@ -33,7 +32,7 @@ static NSString *GroupDir(void) {
 }
 
 static void oll_write_ok(void) {
-    NSString *path = [GroupDir() stringByAppendingPathComponent:@"FFOverlay_ok.txt"];
+    NSString *path = [NSString stringWithFormat:@"%@/%@", GroupDir(), @"FFOverlay_ok.txt"];
     NSError *err = nil;
     BOOL ok = [@"FFOverlay carregou\n" writeToFile:path
                                        atomically:YES
@@ -136,10 +135,8 @@ static void oll_write_ok(void) {
 }
 @end
 
-// Lê o plist do App Group, com fallback em /var/mobile.
-// Chaves batem exatamente com o que o FFExternal.app escreve.
 static void FFReadSharedConfig(oll::FFConfig& out) {
-    NSString *path = [GroupDir() stringByAppendingPathComponent:kPlistName];
+    NSString *path = [NSString stringWithFormat:@"%@/%@", GroupDir(), kPlistName];
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
     if (!d) {
         d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/FFExternal.plist"];
