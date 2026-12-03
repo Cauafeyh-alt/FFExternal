@@ -158,9 +158,115 @@ static std::vector<Range> Regions(task_t t) {
     return out;
 }
 
+// FUNÇÕES DO MATCHGAME (Restauradas)
+static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::vector<Range>& ranges) {
+    if (!needle || !*needle) return 0;
+    size_t nl = strlen(needle);
+    const size_t CHUNK = 4*1024*1024;
+    std::vector<uint8_t> buf(CHUNK);
+    auto now = [](){ return (u64)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    for (const auto& r : ranges) {
+        if (now() > deadlineMs) return 0;
+        if (r.size < nl || r.size > 0x40000000ULL) continue;
+        u64 off = 0;
+        while (off < r.size) {
+            if (now() > deadlineMs) return 0;
+            size_t toRead = (size_t)std::min<u64>(CHUNK, r.size - off);
+            if (!toRead) break;
+            if (!ReadRaw(t, r.base+off, buf.data(), toRead)) { off += toRead; continue; }
+            if (toRead >= nl) {
+                const uint8_t* end = buf.data() + (toRead - nl);
+                const uint8_t* p = buf.data();
+                while (p <= end) {
+                    const void* hit = memchr(p, (uint8_t)needle[0], (size_t)(end-p)+1);
+                    if (!hit) break;
+                    const uint8_t* hp = (const uint8_t*)hit;
+                    if (memcmp(hp, needle, nl) == 0) return r.base + off + (u64)(hp - buf.data());
+                    p = hp + 1;
+                }
+            }
+            off += toRead;
+        }
+    }
+    return 0;
+}
+
+static bool FindQword(task_t t, u64 val, u64 deadlineMs, const std::vector<Range>& ranges, u64& out) {
+    out = 0;
+    const size_t CHUNK = 8*1024*1024;
+    std::vector<u64> qbuf(CHUNK/8);
+    auto now = [](){ return (u64)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    for (const auto& r : ranges) {
+        if (now() > deadlineMs) return false;
+        if (r.size < 8 || r.size > 0x40000000ULL) continue;
+        u64 off = 0;
+        while (off < r.size) {
+            if (now() > deadlineMs) return false;
+            u64 abs = r.base + off;
+            if (abs & 7ULL) { off += (8 - (abs & 7ULL)); continue; }
+            u64 remain = r.size - off;
+            size_t toRead = (size_t)std::min<u64>(CHUNK, remain) & ~(size_t)7;
+            if (toRead < 8) break;
+            if (!ReadRaw(t, abs, qbuf.data(), toRead)) { off += toRead; continue; }
+            size_t nq = toRead / 8;
+            for (size_t i = 0; i < nq; ++i) if (qbuf[i] == val) { out = abs + (u64)i*8; return true; }
+            off += toRead;
+        }
+    }
+    return false;
+}
+
+static bool ValidateMG(task_t t, u64 mg) {
+    if (!mg || mg < 0x100000000ULL) return false;
+    u64 m = 0;
+    return Rd(t, mg + 0x90, &m, 8) && m > 0x100000000ULL;
+}
+
+static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) {
+    static const u64 nameOffs[]  = { 0x10, 0x18, 0x08, 0x20 };
+    static const u64 sfOffs[]    = { 0xB8,0xB0,0xC0,0xA8,0xC8,0xD0,0xD8,0xE0,0xE8,0x08,0x10,0x18,0x20 };
+    for (u64 no : nameOffs) {
+        if (namePtr < no) continue;
+        u64 cb = namePtr - no;
+        for (u64 so : sfOffs) {
+            u64 sfAddr = SafeAdd(cb, so);
+            u64 sf = 0;
+            if (!Rd(t, sfAddr, &sf, 8) || sf < 0x100000000ULL) continue;
+            u64 curGame = 0, curMatch = 0;
+            if (!Rd(t, sf+0x0, &curGame, 8)) continue;
+            if (!Rd(t, sf+0x8, &curMatch, 8)) continue;
+            if (!curMatch || !ValidateMG(t, curMatch)) continue;
+            classBase = cb; staticFields = sf; return true;
+        }
+    }
+    return false;
+}
+
+static u64 ResolveMatchGame(task_t t, u64& gfOut) {
+    gfOut = 0;
+    auto ranges = Regions(t);
+    if (ranges.empty()) return 0;
+    u64 deadline = (u64)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() + 45000ULL;
+
+    u64 gfStr = FindString(t, "GameFacade", deadline, ranges);
+    if (!gfStr) return 0;
+
+    u64 namePtr = 0;
+    if (!FindQword(t, gfStr, deadline, ranges, namePtr)) return 0;
+
+    u64 cb = 0, sf = 0;
+    if (!ResolveGF(t, namePtr, cb, sf)) return 0;
+
+    u64 mg = 0;
+    if (!Rd(t, sf+0x8, &mg, 8) || !ValidateMG(t, mg)) return 0;
+    gfOut = sf;
+    return mg;
+}
+
 // --- VALIDADOR ESTRITO ---
-// Um Player real precisa ter um Transform com Vector3 no mapa.
-// Rejeitamos tudo que for exatamente (0,0,0) ou fora dos limites.
 static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
     if (!p || p < 0x100000000ULL) return false;
     
@@ -168,15 +274,13 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
         u64 tr = 0;
         if (!Rd(t, p + poff, &tr, 8)) continue;
         if (tr < 0x100000000ULL) continue;
-        if (tr == p || tr == p + 8) continue; // self-reference
+        if (tr == p || tr == p + 8) continue;
 
         for (u64 v_off : {0x90ULL, 0x38ULL, 0x0ULL}) {
             float pos[3];
             if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
             if (std::isnan(pos[0]) || std::isnan(pos[1]) || std::isnan(pos[2])) continue;
             if (std::isinf(pos[0]) || std::isinf(pos[1]) || std::isinf(pos[2])) continue;
-            
-            // Rejeita 0,0,0 (inclui -0.0) e lixo fora do mapa
             if (fabsf(pos[0]) < 0.1f && fabsf(pos[1]) < 0.1f && fabsf(pos[2]) < 0.1f) continue;
             if (fabsf(pos[0]) > 2000 || fabsf(pos[1]) > 2000 || fabsf(pos[2]) > 2000) continue;
             
@@ -188,7 +292,6 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
     return false;
 }
 
-// Valida uma lista conferindo até 5 itens. Exige 2 players válidos.
 static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off) {
     if (!listAddr || listAddr < 0x100000000ULL) return false;
     
@@ -218,10 +321,8 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
     return valid_count >= 2;
 }
 
-// 1. Busca rápida direto no MatchGame e no M_Match (até 256KB)
 static u64 FindListFromMG(task_t t, u64 mg) {
     if (!mg) return 0;
-
     std::vector<u64> bases = { mg };
     u64 matchObj = 0;
     if (Rd(t, mg + 0x90, &matchObj, 8) && matchObj > 0x100000000ULL) {
@@ -237,7 +338,7 @@ static u64 FindListFromMG(task_t t, u64 mg) {
             if (ValidateList(t, listAddr, tr_off, pos_off)) {
                 if (!g_global_scan_logged.exchange(true)) {
                     char buf[256];
-                    snprintf(buf, sizeof(buf), "LISTA ENCONTRADA! base+0x%llx (size validada) | TransfOff=0x%llx | PosOff=0x%llx",
+                    snprintf(buf, sizeof(buf), "LISTA ENCONTRADA! base+0x%llx | TransfOff=0x%llx | PosOff=0x%llx",
                         (unsigned long long)off, (unsigned long long)tr_off, (unsigned long long)pos_off);
                     grLog(buf);
                 }
@@ -250,13 +351,12 @@ static u64 FindListFromMG(task_t t, u64 mg) {
     return 0;
 }
 
-// 2. Fallback: Varredura Global na memória inteira
 static u64 FindPlayerListGlobal(task_t t) {
     auto ranges = Regions(t);
     if (ranges.empty()) return 0;
 
     if (!g_global_scan_logged.exchange(true)) {
-        grLog("Iniciando varredura global (filtro estrito)...");
+        grLog("Iniciando varredura global...");
     }
 
     const size_t CHUNK_SIZE = 4 * 1024 * 1024;
@@ -264,14 +364,12 @@ static u64 FindPlayerListGlobal(task_t t) {
 
     for (const auto& r : ranges) {
         if (r.size < 0x1000) continue;
-
         for (u64 off = 0; off < r.size; off += CHUNK_SIZE) {
             size_t to_read = (size_t)std::min<u64>(CHUNK_SIZE, r.size - off);
             if (!ReadRaw(t, r.base + off, buffer.data(), to_read)) continue;
 
             for (size_t i = 0; i < to_read - 0x20; i += 8) {
                 u64 list_addr = r.base + off + i;
-                
                 u64 items = 0;
                 u32 size = 0;
                 memcpy(&items, buffer.data() + i + 0x10, 8);
@@ -283,10 +381,9 @@ static u64 FindPlayerListGlobal(task_t t) {
                 u64 tr_off = 0, pos_off = 0;
                 if (ValidateList(t, list_addr, tr_off, pos_off)) {
                     char buf[256];
-                    snprintf(buf, sizeof(buf), "GLOBAL SCAN: Lista achada em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx",
+                    snprintf(buf, sizeof(buf), "GLOBAL: Lista em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx",
                         (unsigned long long)list_addr, size, (unsigned long long)tr_off, (unsigned long long)pos_off);
                     grLog(buf);
-                    
                     g_transform_off = tr_off;
                     g_position_off = pos_off;
                     return list_addr;
@@ -405,11 +502,8 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     u64 listAddr = g_cached_list_addr;
     
     if (!listAddr) {
-        // Tenta MatchGame primeiro (rápido)
         listAddr = FindListFromMG(t, mg);
-        // Se falhar, tenta Global (lento)
         if (!listAddr) listAddr = FindPlayerListGlobal(t);
-        
         if (!listAddr) return 0;
         g_cached_list_addr = listAddr;
     }
