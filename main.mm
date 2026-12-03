@@ -2,14 +2,6 @@
 // App standalone: config dos switches, botão de injeção, markers REAIS.
 // Config via dual-write (container do App Group + /var/mobile) pra que o
 // processo do FreeFire (sem entitlement) leia o mesmo estado.
-//
-// Marker "real":
-//   - Overlay OK só depois de oll_inject retornar 0 E o dylib ter escrito
-//     FFOverlay_ok.txt via própria constructor (Tweak.mm já faz isso).
-//   - Probe OK só depois de oll_inject retornar 0 E o probe ter escrito
-//     FFProbe_ok.txt via própria constructor (FFProbe.mm já faz isso).
-//   - Botões "Marcar manual" continuam existindo mas escrevem num arquivo
-//     distinto (MANUAL) pra não gerar falso positivo.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -50,15 +42,14 @@ static NSString *PlistPath(void) {
 }
 
 // Localiza o .app bundle atual e devolve o caminho absoluto do dylib.
-// Usa strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63 — API padrão da Foundation.
+// Concatenação direta de path via format string — resultado idêntico.
 static NSString *DylibPathInBundle(NSString *name) {
     NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
-    NSString *p = [bundlePath strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:name];
+    NSString *p = [NSString stringWithFormat:@"%@/%@", bundlePath, name];
     if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return p;
     return nil;
 }
 
-// Verifica presença do marker escrito pela PRÓPRIA dylib (constructor).
 static BOOL MarkerExistsReal(NSString *fileName) {
     NSMutableArray<NSString *> *dirs = [NSMutableArray array];
     NSString *c = GroupDirContainer();
