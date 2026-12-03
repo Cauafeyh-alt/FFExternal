@@ -421,7 +421,7 @@ static void WriteManualMarker(NSString *fileName) {
         [report appendFormat:@"UID: %d (esperado 501 mobile, 0 root)\n", (int)uid];
 
         // 2. PID lookup exato (espelha a lógica do injector)
-        pid_t self = getpid();
+        pid_t selfPid = getpid();
         pid_t target_pid = -1;
         int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
         size_t size = 0;
@@ -432,7 +432,7 @@ static void WriteManualMarker(NSString *fileName) {
                 for (size_t i = 0; i < n; ++i) {
                     const char *nm = procs[i].kp_proc.p_comm;
                     pid_t p = procs[i].kp_proc.p_pid;
-                    if (nm && p != self && strcmp(nm, [kTargetProc UTF8String]) == 0) {
+                    if (nm && p != selfPid && strcmp(nm, [kTargetProc UTF8String]) == 0) {
                         target_pid = p;
                         break;
                     }
