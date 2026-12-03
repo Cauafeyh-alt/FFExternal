@@ -27,17 +27,8 @@ typedef uint64_t u64;
 typedef uint32_t u32;
 
 static constexpr u64 kIl2CppArrayHeaderSize [[maybe_unused]] = 0x20;
-
-// ESP name: offset do campo NSString*/char* dentro do player é
-// desconhecido e varia por versão. Em vez de hardcoded (=0), resolvemos
-// em runtime com o mesmo padrão dos outros offsets. Varre os candidatos
-// 0x20..0x300 (step 8), lê um qword, tenta ler uma string ASCII/UTF-8 de
-// 2..24 bytes imprimíveis. Se 2+ players do mesmo dump apontam pra
-// candidatos com o MESMO offset válido, cacheia. Assim que
-// g_name_off.load() != 0, a leitura de nome no WalkPlayers funciona.
 static std::atomic<u64> g_name_off{0};
 
-// Offsets dinâmicos — só lidos/escritos sob g_stateMu.
 static u64 g_transform_off = Offsets::Player_MainCameraTransform;
 static u64 g_position_off  = Offsets::Transform_Position;
 
@@ -66,7 +57,6 @@ static std::atomic<bool> g_mg_logged{false};
 static std::atomic<bool> g_global_scan_logged{false};
 static std::atomic<bool> g_name_scan_logged{false};
 
-// MUTEX: protege g_lastAimRot, g_cached_list_addr, g_transform_off, g_position_off, g_last_scan_time
 static std::mutex g_stateMu;
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 static u64 g_cached_list_addr = 0;
@@ -303,8 +293,6 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
     return false;
 }
 
-// TryResolveNameOffset — testa se p+off contém um ponteiro para uma string
-// ASCII/UTF-8 de 2..24 bytes imprimíveis. Retorna true + preenche out_off.
 static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* out_str, size_t cap) {
     if (!playerAddr || playerAddr < 0x100000000ULL) return false;
     for (u64 off = 0x20; off <= 0x300; off += 8) {
@@ -325,9 +313,6 @@ static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* o
     return false;
 }
 
-// ResolveNameOffsetForList — pega os primeiros 3 players da lista, para
-// cada um resolve um candidato de nome. Se 2+ concordam no mesmo offset,
-// cacheia em g_name_off.
 static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAddrs) {
     if (g_name_off.load() != 0) return;
     std::unordered_map<u64, int> votes;
@@ -385,8 +370,6 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
     return valid_count >= 2;
 }
 
-// Escreve g_transform_off/g_position_off sob g_stateMu.
-// NÃO chamar com g_stateMu já trancado (não é recursive_mutex).
 static void SetOffsetsLocked(u64 tr_off, u64 pos_off) {
     std::lock_guard<std::mutex> lk(g_stateMu);
     g_transform_off = tr_off;
@@ -530,7 +513,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     u64 bestDeltaAddr = 0;
     float bestDelta = 0.5f;
     for (const auto& p : rows) {
-        if (p.is_bot || !p.have_transform || p.health <= 0.0f) continue;
+        if (p.is_bot || !p.have_transform) continue; // removida dependência de health
         float aim[2] = {0.0f, 0.0f};
         if (!Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) continue;
         if (std::isnan(aim[0]) || std::isnan(aim[1])) continue;
@@ -551,7 +534,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     if (bestDeltaAddr) return bestDeltaAddr;
 
     for (const auto& p : rows) {
-        if (p.is_bot || !p.have_transform || p.health <= 0.0f) continue;
+        if (p.is_bot || !p.have_transform) continue; // removida dependência de health
         float aim[2] = {0.0f, 0.0f};
         if (Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) {
             if (!std::isnan(aim[0]) && !std::isnan(aim[1]) &&
@@ -561,7 +544,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
         }
     }
     for (const auto& p : rows) {
-        if (!p.is_bot && p.have_transform && p.health > 0.0f) return p.address;
+        if (!p.is_bot && p.have_transform) return p.address;
     }
     for (const auto& p : rows) {
         if (p.have_transform) return p.address;
@@ -585,7 +568,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     if (!listAddr) {
         listAddr = FindListFromMG(t, mg);
         if (!listAddr) {
-            // Rate limit decidido fora do lock; scan executado fora do lock.
             bool should_scan = false;
             {
                 std::lock_guard<std::mutex> lk(g_stateMu);
@@ -608,7 +590,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         }
         if (!listAddr) return 0;
 
-        // Re-lê offsets do cache (podem ter sido atualizados pela scan).
         {
             std::lock_guard<std::mutex> lk(g_stateMu);
             tr_off = g_transform_off;
@@ -822,7 +803,7 @@ void GameReader::LoopThread() {
 
             for (const auto& r : rows) {
                 if (r.address == local) continue;
-                if (r.health <= 0.0f) continue;
+                // if (r.health <= 0.0f) continue; // OFFSET DE HEALTH PODE ESTAR ERRADO. Desenha todos.
                 if (!r.have_transform) continue;
                 FFEntity e{};
                 e.address = r.address;
@@ -916,7 +897,7 @@ void GameReader::AimbotThread() {
             if (r.address == local) continue;
             if (r.is_bot) continue;
             if (r.team == lp->team) continue;
-            if (r.health <= 0.0f) continue;
+            // if (r.health <= 0.0f) continue; // removida dependência de health
             if (!r.have_transform) continue;
             float dx = r.x - lp->x;
             float dy = (r.y + 1.5f) - lp->y;

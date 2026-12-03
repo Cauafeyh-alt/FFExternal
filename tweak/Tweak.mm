@@ -1,10 +1,10 @@
 // tweak/Tweak.mm — overlay in-process do FreeFire
-// Config lida do App Group compartilhado com o FFExternal.app.
-// Config via NSFileManager/NSPathUtilities — sem helpers de ofuscação.
+// Config via NSFileManager/NSPathUtilities.
 //
-// Marker REAL: FFOverlay_ok.txt só é escrito quando GameReader tem task
-// port vivo E pelo menos um snapshot de player. Não é escrita cega — é
-// prova de que a dylib executou, attachou task, e leu player.
+// Correções:
+//   - UIWindowScene (iOS 13+) para o overlay aparecer de fato.
+//   - Polling do config inalterado.
+//   - Marker só depois de snapshot.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -36,7 +36,6 @@ static NSString *GroupDir(void) {
     return kFallback;
 }
 
-// Marker real: só escreve quando o leitor está de fato populado.
 static void oll_write_ok(void) {
     NSString *paths[2] = {
         [NSString stringWithFormat:@"%@/FFOverlay_ok.txt", GroupDir()],
@@ -170,7 +169,6 @@ static void FFSyncConfigLoop(void) {
         FFReadSharedConfig(cfg);
         oll::GameReader::Instance().SetConfig(cfg);
 
-        // Marker real: task port vivo E snapshot não-vazio.
         if (!g_wrote_ok
             && oll::GameReader::Instance().HaveTaskPort()
             && !oll::GameReader::Instance().GetSnapshot().empty()) {
@@ -189,7 +187,29 @@ static void oll_boot_overlay(void) {
 
     oll::GameReader::Instance().Start();
 
-    g_overlayWin = [[UIWindow alloc] initWithFrame:sb];
+    // UIWindowScene obrigatório no iOS 13+. Sem isso, o UIWindow não renderiza.
+    UIWindowScene *activeScene = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]] &&
+                s.activationState == UISceneActivationStateForegroundActive) {
+                activeScene = (UIWindowScene *)s;
+                break;
+            }
+        }
+    }
+
+    if (@available(iOS 13.0, *)) {
+        if (activeScene) {
+            g_overlayWin = [[UIWindow alloc] initWithWindowScene:activeScene];
+            g_overlayWin.frame = activeScene.coordinateSpace.bounds;
+        } else {
+            g_overlayWin = [[UIWindow alloc] initWithFrame:sb];
+        }
+    } else {
+        g_overlayWin = [[UIWindow alloc] initWithFrame:sb];
+    }
+
     g_overlayWin.windowLevel = UIWindowLevelAlert + 1000;
     g_overlayWin.backgroundColor = [UIColor clearColor];
     g_overlayWin.rootViewController = [[FFOverlayVC alloc] init];
