@@ -277,7 +277,8 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
         if (tr < 0x100000000ULL) continue;
         if (tr == p || tr == p + 8) continue;
 
-        for (u64 v_off : {0x90ULL, 0x38ULL, 0x0ULL}) {
+        // Removido o 0x0ULL. Posição é 0x90 ou 0x38. O 0x0 lia matrix, não vec3.
+        for (u64 v_off : {0x90ULL, 0x38ULL}) {
             float pos[3];
             if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
             if (std::isnan(pos[0]) || std::isnan(pos[1]) || std::isnan(pos[2])) continue;
@@ -513,7 +514,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     u64 bestDeltaAddr = 0;
     float bestDelta = 0.5f;
     for (const auto& p : rows) {
-        if (p.is_bot || !p.have_transform) continue; // removida dependência de health
+        if (p.is_bot || !p.have_transform) continue;
         float aim[2] = {0.0f, 0.0f};
         if (!Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) continue;
         if (std::isnan(aim[0]) || std::isnan(aim[1])) continue;
@@ -534,7 +535,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     if (bestDeltaAddr) return bestDeltaAddr;
 
     for (const auto& p : rows) {
-        if (p.is_bot || !p.have_transform) continue; // removida dependência de health
+        if (p.is_bot || !p.have_transform) continue;
         float aim[2] = {0.0f, 0.0f};
         if (Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) {
             if (!std::isnan(aim[0]) && !std::isnan(aim[1]) &&
@@ -803,7 +804,6 @@ void GameReader::LoopThread() {
 
             for (const auto& r : rows) {
                 if (r.address == local) continue;
-                // if (r.health <= 0.0f) continue; // OFFSET DE HEALTH PODE ESTAR ERRADO. Desenha todos.
                 if (!r.have_transform) continue;
                 FFEntity e{};
                 e.address = r.address;
@@ -897,7 +897,6 @@ void GameReader::AimbotThread() {
             if (r.address == local) continue;
             if (r.is_bot) continue;
             if (r.team == lp->team) continue;
-            // if (r.health <= 0.0f) continue; // removida dependência de health
             if (!r.have_transform) continue;
             float dx = r.x - lp->x;
             float dy = (r.y + 1.5f) - lp->y;
