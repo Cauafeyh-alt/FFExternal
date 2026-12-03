@@ -71,7 +71,7 @@ static void clearOverlayMarkers(void) {
             NSDictionary *m = [NSDictionary dictionaryWithContentsOfFile:meta];
             if (!m) continue;
             if (![m[@"MCMMetadataIdentifier"] isEqualToString:S(kFFBundleID)]) continue;
-            NSString *mk = [dir stringByAppendingPathComponent:@"Documents/FFOverlay_ok.txt"];
+            NSString *mk = [dir strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"Documents/FFOverlay_ok.txt"];
             [fm removeItemAtPath:mk error:nil];
         }
     }
@@ -91,7 +91,7 @@ static void clearProbeMarkers(void) {
             NSDictionary *m = [NSDictionary dictionaryWithContentsOfFile:meta];
             if (!m) continue;
             if (![m[@"MCMMetadataIdentifier"] isEqualToString:S(kFFBundleID)]) continue;
-            NSString *mk = [dir stringByAppendingPathComponent:@"Documents/FFProbe_ok.txt"];
+            NSString *mk = [dir strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"Documents/FFProbe_ok.txt"];
             [fm removeItemAtPath:mk error:nil];
         }
     }
@@ -390,8 +390,6 @@ static NSString *describeInjectResult(int r, BOOL loaded) {
     return last;
 }
 
-// Inicia uma operação: desabilita os dois botões e marca operationRunning.
-// Se já estiver rodando, retorna NO — o caller deve abortar.
 - (BOOL)beginOperation {
     if (self.operationRunning) return NO;
     self.operationRunning = YES;
@@ -400,11 +398,13 @@ static NSString *describeInjectResult(int r, BOOL loaded) {
     return YES;
 }
 
-// Finaliza uma operação: reativa os botões e limpa o flag.
+// CORRIGIDO: Toda alteração de UI (estado e botões) agora despacha para a main queue.
 - (void)endOperation {
-    self.operationRunning = NO;
-    self.btnInject.enabled = YES;
-    self.btnProbe.enabled = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.operationRunning = NO;
+        self.btnInject.enabled = YES;
+        self.btnProbe.enabled = YES;
+    });
 }
 
 - (void)onInject {
@@ -485,8 +485,6 @@ static NSString *describeInjectResult(int r, BOOL loaded) {
     });
 }
 
-// setStatus só atualiza o texto — NÃO mexe nos botões.
-// Quem controla o estado dos botões é beginOperation/endOperation.
 - (void)setStatus:(NSString *)text {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.lbStatus.text = text;

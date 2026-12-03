@@ -29,6 +29,7 @@ typedef uint32_t u32;
 static constexpr u64 kIl2CppArrayHeaderSize = 0x20;
 static constexpr u64 kPlayerNameOff = 0;
 
+// Offsets dinâmicos
 static u64 g_transform_off = Offsets::Player_MainCameraTransform;
 static u64 g_position_off  = Offsets::Transform_Position;
 
@@ -55,9 +56,12 @@ static pid_t  g_pid  = -1;
 static std::atomic<bool> g_rotation_logged{false};
 static std::atomic<bool> g_mg_logged{false};
 static std::atomic<bool> g_global_scan_logged{false};
-static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 
+// MUTEX: Protege g_lastAimRot, g_cached_list_addr, g_transform_off, g_position_off
+static std::mutex g_stateMu;
+static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 static u64 g_cached_list_addr = 0;
+static auto g_last_scan_time = std::chrono::steady_clock::now();
 
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
 
@@ -158,7 +162,7 @@ static std::vector<Range> Regions(task_t t) {
     return out;
 }
 
-// FUNÇÕES DO MATCHGAME (Restauradas)
+// Funções de MatchGame (mantidas)
 static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::vector<Range>& ranges) {
     if (!needle || !*needle) return 0;
     size_t nl = strlen(needle);
@@ -266,7 +270,7 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     return mg;
 }
 
-// --- VALIDADOR ESTRITO ---
+// Validação e Scanner
 static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
     if (!p || p < 0x100000000ULL) return false;
     
@@ -499,26 +503,47 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     localOut = 0;
     out.clear();
 
-    u64 listAddr = g_cached_list_addr;
-    
+    u64 listAddr = 0;
+    u64 tr_off = 0, pos_off = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_stateMu);
+        listAddr = g_cached_list_addr;
+        tr_off = g_transform_off;
+        pos_off = g_position_off;
+    }
+
     if (!listAddr) {
         listAddr = FindListFromMG(t, mg);
-        if (!listAddr) listAddr = FindPlayerListGlobal(t);
+        if (!listAddr) {
+            // RATE LIMITING: Só varre a memória global a cada 5 segundos para não travar o jogo
+            auto now = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lk(g_stateMu);
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - g_last_scan_time).count() >= 5) {
+                g_last_scan_time = now;
+                listAddr = FindPlayerListGlobal(t);
+                if (listAddr) g_cached_list_addr = listAddr;
+            }
+        } else {
+            std::lock_guard<std::mutex> lk(g_stateMu);
+            g_cached_list_addr = listAddr;
+        }
         if (!listAddr) return 0;
-        g_cached_list_addr = listAddr;
     }
 
     u64 items = 0;
     u32 cnt  = 0;
     if (!Rd(t, listAddr + 0x10, &items, 8) || !items) {
+        std::lock_guard<std::mutex> lk(g_stateMu);
         g_cached_list_addr = 0;
         return 0;
     }
     if (!Rd(t, listAddr + 0x18, &cnt,  4)) {
+        std::lock_guard<std::mutex> lk(g_stateMu);
         g_cached_list_addr = 0;
         return 0;
     }
     if (cnt < 1 || cnt > 100) {
+        std::lock_guard<std::mutex> lk(g_stateMu);
         g_cached_list_addr = 0;
         return 0;
     }
@@ -536,10 +561,10 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         pr.address = p;
 
         u64 tr = 0;
-        if (!Rd(t, p + g_transform_off, &tr, 8) || !tr) continue;
+        if (!Rd(t, p + tr_off, &tr, 8) || !tr) continue;
         pr.transform = tr;
 
-        if (!ReadVec3(t, tr + g_position_off, pr.x, pr.y, pr.z)) continue;
+        if (!ReadVec3(t, tr + pos_off, pr.x, pr.y, pr.z)) continue;
 
         int isQuat = -1;
         if (!ReadRotation(t, tr + Offsets::Transform_Rotation, pr.pitch, pr.yaw, &isQuat)) continue;
@@ -573,7 +598,11 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         }
     }
 
-    localOut = PickLocalPlayer(t, out);
+    // Local Player com mutex na leitura/escrita do cache
+    {
+        std::lock_guard<std::mutex> lk(g_stateMu);
+        localOut = PickLocalPlayer(t, out);
+    }
     return (int)out.size();
 }
 
