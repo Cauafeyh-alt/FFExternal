@@ -6,6 +6,9 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #include <time.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 
 extern "C" int oll_inject(const char* target_proc, const char* dylib_path);
 
@@ -82,7 +85,6 @@ static BOOL MarkerExistsAny(NSString *fileName) {
     return NO;
 }
 
-// Usa NSDate para precisão de milissegundos, evitando falso positivo por segundo exato.
 static BOOL MarkerExistsFresh(NSString *fileName, NSDate *sinceDate) {
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *p in MarkerSearchPaths(fileName)) {
@@ -95,7 +97,6 @@ static BOOL MarkerExistsFresh(NSString *fileName, NSDate *sinceDate) {
     return NO;
 }
 
-// Retorna NSError caso o unlink falhe, para o log da UI saber.
 static NSError* DeleteMarkers(NSString *fileName) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSError *firstError = nil;
@@ -161,6 +162,7 @@ static void WriteManualMarker(NSString *fileName) {
 @property (nonatomic, strong) UILabel    *statusLabel;
 @property (nonatomic, strong) UIButton   *injectBtn;
 @property (nonatomic, strong) UIButton   *probeBtn;
+@property (nonatomic, strong) UIButton   *diagBtn;
 @property (nonatomic, assign) BOOL        isInjecting;
 @end
 
@@ -217,6 +219,12 @@ static void WriteManualMarker(NSString *fileName) {
     self.probeBtn = [self buttonWithTitle:@"Injetar Probe agora"
                                    action:@selector(injectProbeTapped)
                                         y:y w:w in:scroll];
+    y += 60;
+
+    self.diagBtn = [self buttonWithTitle:@"Rodar Diagnóstico (Device)"
+                                  action:@selector(runDiagnosticsTapped)
+                                       y:y w:w in:scroll];
+    self.diagBtn.backgroundColor = [UIColor colorWithRed:0.20 green:0.20 blue:0.50 alpha:1.0];
     y += 60;
 
     [self buttonWithTitle:@"Verificar markers reais (fresco)"
@@ -310,6 +318,7 @@ static void WriteManualMarker(NSString *fileName) {
     self.isInjecting = YES;
     self.injectBtn.enabled = NO;
     self.probeBtn.enabled  = NO;
+    self.diagBtn.enabled   = NO;
 
     self.config[kKeyESP]       = @(self.espSwitch.on);
     self.config[kKeyAimbot]    = @(self.aimSwitch.on);
@@ -339,6 +348,7 @@ static void WriteManualMarker(NSString *fileName) {
             self.isInjecting = NO;
             self.injectBtn.enabled = YES;
             self.probeBtn.enabled  = YES;
+            self.diagBtn.enabled   = YES;
             done(r, path, fresh);
         });
     });
@@ -394,6 +404,79 @@ static void WriteManualMarker(NSString *fileName) {
         case -99: return @"injeção concorrente bloqueada";
         default: return @"desconhecido";
     }
+}
+
+#pragma mark - Diagnóstico Device
+
+- (void)runDiagnosticsTapped {
+    if (self.isInjecting) return;
+    self.diagBtn.enabled = NO;
+    [self logStatus:@"Rodando diagnóstico (uid, find_pid, task_for_pid, log)..."];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableString *report = [NSMutableString string];
+
+        // 1. UID / euid
+        uid_t uid = getuid();
+        [report appendFormat:@"UID: %d (esperado 501 mobile, 0 root)\n", (int)uid];
+
+        // 2. PID lookup exato (espelha a lógica do injector)
+        pid_t self = getpid();
+        pid_t target_pid = -1;
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+        size_t size = 0;
+        if (sysctl(mib, 4, NULL, &size, NULL, 0) == 0) {
+            struct kinfo_proc *procs = (struct kinfo_proc *)malloc(size);
+            if (procs && sysctl(mib, 4, procs, &size, NULL, 0) == 0) {
+                size_t n = size / sizeof(struct kinfo_proc);
+                for (size_t i = 0; i < n; ++i) {
+                    const char *nm = procs[i].kp_proc.p_comm;
+                    pid_t p = procs[i].kp_proc.p_pid;
+                    if (nm && p != self && strcmp(nm, [kTargetProc UTF8String]) == 0) {
+                        target_pid = p;
+                        break;
+                    }
+                }
+                free(procs);
+            }
+        }
+        [report appendFormat:@"PID (%@): %d\n", kTargetProc, (int)target_pid];
+
+        // 3. task_for_pid test (só se achou o PID)
+        if (target_pid > 0) {
+            task_t task = MACH_PORT_NULL;
+            kern_return_t kr = task_for_pid(mach_task_self(), target_pid, &task);
+            [report appendFormat:@"task_for_pid: %d (%@)\n",
+                (int)kr,
+                (kr == KERN_SUCCESS ? @"OK, entitlement aceito" : @"FALHOU, sem permissão")];
+            if (kr == KERN_SUCCESS && task != MACH_PORT_NULL) {
+                mach_port_deallocate(mach_task_self(), task);
+            }
+        } else {
+            [report appendString:@"task_for_pid: pulado (PID não encontrado)\n"];
+        }
+
+        // 4. onInject.log últimas 15 linhas
+        [report appendString:@"\n--- Últimas linhas do onInject.log ---\n"];
+        NSString *log = [NSString stringWithContentsOfFile:@"/var/mobile/onInject.log"
+                                                  encoding:NSUTF8StringEncoding
+                                                     error:nil];
+        if (log.length == 0) {
+            [report appendString:@"(vazio ou inacessível)\n"];
+        } else {
+            NSArray<NSString *> *lines = [log componentsSeparatedByString:@"\n"];
+            NSUInteger start = lines.count > 15 ? lines.count - 15 : 0;
+            for (NSUInteger i = start; i < lines.count; ++i) {
+                NSString *ln = lines[i];
+                if (ln.length > 0) [report appendFormat:@"  %@\n", ln];
+            }
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.diagBtn.enabled = YES;
+            [self logStatus:report];
+        });
+    });
 }
 
 - (void)checkMarkersTapped {
