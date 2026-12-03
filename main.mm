@@ -2,16 +2,6 @@
 // App standalone: config dos switches, botão de injeção, markers REAIS.
 // Config via dual-write (container do App Group + /var/mobile) pra que o
 // processo do FreeFire (sem entitlement) leia o mesmo estado.
-//
-// Markers:
-//   - Deletados ANTES de cada injeção (evita falso positivo de execução
-//     anterior).
-//   - Depois de oll_inject retornar 0, polling de marker FRESCO por mtime
-//     (não só existência) por até 15 s. Overlay construtor tem delay de
-//     3 s + precisa de snapshot de players, então o poll cobre.
-//   - Probe também pode gravar em HOME/Documents do processo do FF —
-//     varremos o container do FF via glob (entitlement no-container
-//     permite) e consideramos válido.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -55,8 +45,7 @@ static NSString *PlistPath(void) {
     return PlistPathIn(GroupDir());
 }
 
-// Concatenação via format string — sem o seletor de path-join que o
-// transformer do Codespace reescreve.
+// Localiza o .app bundle atual e devolve o caminho absoluto do dylib.
 static NSString *DylibPathInBundle(NSString *name) {
     NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
     NSString *p = [NSString stringWithFormat:@"%@/%@", bundlePath, name];
@@ -68,9 +57,9 @@ static NSString *DylibPathInBundle(NSString *name) {
 // Inclui:
 //   - container do App Group (app)
 //   - /var/mobile (fallback que a dylib usa por não ter entitlement)
+//   - /var/mobile/Library/Preferences (usado pelo branch 2 do FFProbe)
 //   - container do processo FreeFire (Documents), onde FFProbe.mm cai se
-//     HOME existir. Achar o UUID requer glob — o app tem
-//     com.apple.private.security.no-container, então pode ler.
+//     HOME existir. Achar o UUID requer glob.
 static NSArray<NSString *> *MarkerSearchPaths(NSString *fileName) {
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
 
@@ -79,9 +68,9 @@ static NSArray<NSString *> *MarkerSearchPaths(NSString *fileName) {
         [paths addObject:[NSString stringWithFormat:@"%@/%@", c, fileName]];
     }
     [paths addObject:[NSString stringWithFormat:@"%@/%@", kFallbackDir, fileName]];
+    [paths addObject:[NSString stringWithFormat:@"/var/mobile/Library/Preferences/%@", fileName]];
 
     // Glob no container do FF (best-effort, único hit esperado).
-    // Padrão: /var/mobile/Containers/Data/Application/<UUID>/Documents/<file>
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *base = @"/var/mobile/Containers/Data/Application";
     NSArray<NSString *> *uuids = [fm contentsOfDirectoryAtPath:base error:nil];
@@ -95,7 +84,7 @@ static NSArray<NSString *> *MarkerSearchPaths(NSString *fileName) {
     return paths;
 }
 
-// Existe QUALQUER marker com esse nome. Sem checar idade.
+// Existe QUALQUER marker com esse nome.
 static BOOL MarkerExistsAny(NSString *fileName) {
     for (NSString *p in MarkerSearchPaths(fileName)) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return YES;
@@ -103,8 +92,7 @@ static BOOL MarkerExistsAny(NSString *fileName) {
     return NO;
 }
 
-// Existe marker com mtime >= sinceEpoch. Filtra restos de execuções
-// anteriores e evita falso positivo.
+// Existe marker com mtime >= sinceEpoch. Filtra restos de execuções antigas.
 static BOOL MarkerExistsFresh(NSString *fileName, time_t sinceEpoch) {
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *p in MarkerSearchPaths(fileName)) {
@@ -117,8 +105,6 @@ static BOOL MarkerExistsFresh(NSString *fileName, time_t sinceEpoch) {
     return NO;
 }
 
-// Apaga marker em todos os paths. Chamado antes da injeção, pra qualquer
-// marker que apareça depois ser necessariamente novo.
 static void DeleteMarkers(NSString *fileName) {
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *p in MarkerSearchPaths(fileName)) {
@@ -176,6 +162,8 @@ static void WriteManualMarker(NSString *fileName) {
 @property (nonatomic, strong) UILabel    *fovLabel;
 @property (nonatomic, strong) UILabel    *statusLabel;
 @property (nonatomic, strong) UIButton   *injectBtn;
+@property (nonatomic, strong) UIButton   *probeBtn;
+@property (nonatomic, assign) BOOL        isInjecting;
 @end
 
 @implementation FFViewController
@@ -228,9 +216,9 @@ static void WriteManualMarker(NSString *fileName) {
     self.injectBtn.backgroundColor = [UIColor colorWithRed:0.10 green:0.45 blue:0.20 alpha:1.0];
     y += 60;
 
-    [self buttonWithTitle:@"Injetar Probe agora"
-                  action:@selector(injectProbeTapped)
-                       y:y w:w in:scroll];
+    self.probeBtn = [self buttonWithTitle:@"Injetar Probe agora"
+                                   action:@selector(injectProbeTapped)
+                                        y:y w:w in:scroll];
     y += 60;
 
     [self buttonWithTitle:@"Verificar markers reais (fresco)"
@@ -307,8 +295,6 @@ static void WriteManualMarker(NSString *fileName) {
 
 #pragma mark - Injeção real
 
-// Poll até marker fresco. Retorna YES se aparecer dentro de timeoutSeconds.
-// Usa MarkerExistsFresh (mtime >= sinceEpoch) — marker velho não conta.
 - (BOOL)waitForFreshMarker:(NSString *)fileName
                 sinceEpoch:(time_t)sinceEpoch
                    timeout:(NSTimeInterval)timeoutSeconds {
@@ -320,25 +306,34 @@ static void WriteManualMarker(NSString *fileName) {
     return MarkerExistsFresh(fileName, sinceEpoch);
 }
 
+// Serializa a injeção: se já tem uma rodando, recusa. Trava os dois
+// botões na UI enquanto roda.
 - (void)runInjectForDylib:(NSString *)dylibName
                     marker:(NSString *)markerName
                 completion:(void(^)(int ret, NSString *path, BOOL freshMarker))done {
+    if (self.isInjecting) {
+        done(-99, @"já existe uma injeção em andamento", NO);
+        return;
+    }
+
     NSString *path = DylibPathInBundle(dylibName);
     if (!path) {
         done(-1, [NSString stringWithFormat:@"dylib ausente no bundle: %@", dylibName], NO);
         return;
     }
 
+    self.isInjecting = YES;
+    self.injectBtn.enabled = NO;
+    self.probeBtn.enabled  = NO;
+
     self.config[kKeyESP]       = @(self.espSwitch.on);
     self.config[kKeyAimbot]    = @(self.aimSwitch.on);
     self.config[kKeyAimbotFOV] = @(self.fovSlider.value);
     SaveConfig(self.config);
 
-    // Apaga marker antes — qualquer marker que apareça é novo.
     DeleteMarkers(markerName);
 
-    // t0 = agora, ANTES de chamar oll_inject. Marker com mtime < t0 é
-    // resto de execução anterior e é descartado.
+    // t0 = agora, ANTES de chamar oll_inject.
     time_t t0 = time(NULL);
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -346,9 +341,6 @@ static void WriteManualMarker(NSString *fileName) {
 
         BOOL fresh = NO;
         if (r == 0) {
-            // Overlay construtor tem delay 3 s + precisa de snapshot;
-            // poll 15 s cobre com folga. Probe construtor escreve
-            // imediatamente, mas o mesmo wait não custa nada.
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15.0];
             while ([deadline timeIntervalSinceNow] > 0) {
                 if (MarkerExistsFresh(markerName, t0)) { fresh = YES; break; }
@@ -357,6 +349,9 @@ static void WriteManualMarker(NSString *fileName) {
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.isInjecting = NO;
+            self.injectBtn.enabled = YES;
+            self.probeBtn.enabled  = YES;
             done(r, path, fresh);
         });
     });
@@ -364,13 +359,11 @@ static void WriteManualMarker(NSString *fileName) {
 
 - (void)injectOverlayTapped {
     [self logStatus:@"Injetando FFOverlay.dylib…"];
-    self.injectBtn.enabled = NO;
     __weak FFViewController *weakSelf = self;
     [self runInjectForDylib:kOverlayDylib marker:kOverlayMarker
                 completion:^(int ret, NSString *path, BOOL fresh) {
         FFViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
-        strongSelf.injectBtn.enabled = YES;
 
         NSString *tail = [strongSelf describeInjectReturn:ret];
         NSString *msg = [NSString stringWithFormat:
@@ -411,11 +404,11 @@ static void WriteManualMarker(NSString *fileName) {
         case -14: return @"timeout dlopen 15s";
         case -15: return @"pthread_create falhou dentro do target";
         case -16: return @"dlopen retornou NULL";
+        case -99: return @"injeção concorrente bloqueada";
         default: return @"desconhecido";
     }
 }
 
-// Verifica marker FRESCO (últimos 5 min). Marker velho não conta.
 - (void)checkMarkersTapped {
     time_t cutoff = time(NULL) - 300;
     BOOL ov = MarkerExistsFresh(kOverlayMarker, cutoff);
@@ -434,7 +427,7 @@ static void WriteManualMarker(NSString *fileName) {
 - (void)clearMarkersTapped {
     DeleteMarkers(kOverlayMarker);
     DeleteMarkers(kProbeMarker);
-    [self logStatus:@"Markers apagados (container, /var/mobile, FF container)"];
+    [self logStatus:@"Markers apagados (container, /var/mobile, Prefs, FF container)"];
 }
 
 - (void)manualMarkerTapped {

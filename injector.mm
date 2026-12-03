@@ -130,7 +130,7 @@ static bool GetThreadCount(task_t task, natural_t& count_out) {
 
 // ConfirmAuxDead — prova de kernel que a aux sumiu.
 //
-// Regra ESTRITA (fix do audit — evita falso positivo):
+// Regra ESTRITA (fix do audit):
 //   confirmar SOMENTE quando as DUAS condições coexistirem por pelo menos
 //   DUAS amostras consecutivas:
 //     1. port_name (lido de pthread_t_slot) NÃO aparece em task_threads()
@@ -139,10 +139,6 @@ static bool GetThreadCount(task_t task, natural_t& count_out) {
 // Se qualquer condição falhar, NÃO confirma — devolve false e o caller
 // prefere leak a use-after-free. Leak ~700 B é aceitável; UAF em thread
 // viva crasha o FF.
-//
-// Caso especial: port_name == 0 (pthread_t ainda não populado) NÃO é
-// prova de nada — continua polling. Só o caminho aux_never_ran marca
-// essa situação antes; se cair aqui com port_name==0, é bug de estado.
 static bool ConfirmAuxDead(task_t task,
                            mach_vm_address_t pthread_t_slot,
                            natural_t baseline_count,
@@ -192,7 +188,7 @@ static bool ConfirmAuxDead(task_t task,
 
             // ESTRITO: port tem que estar populado E sumido da lista E
             // count tem que ter voltado ao baseline. Count-drop sozinho
-            // não confirma (é o bug que o audit apontou).
+            // não confirma.
             if (port_name != 0 && !found_in_list && count_ok_now) {
                 consecutive_ok++;
                 if (consecutive_ok >= kNeededConsecutive) return true;
@@ -385,7 +381,7 @@ out:
         if (ConfirmAuxDead(task, pthread_t_slot, n_baseline, n_baseline_valid, 5000)) {
             aux_confirmed_dead = true;
             snprintf(buf, sizeof(buf),
-                     "injector: thread_info confirm (port ausente + count<=baseline).",
+                     "injector: thread_info confirm (port ausente + count<=baseline) baseline=%u.",
                      (unsigned)n_baseline);
             injectLog(buf);
         } else {
