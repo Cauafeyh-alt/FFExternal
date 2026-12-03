@@ -32,8 +32,6 @@ jobs:
           echo "== grep strpZE (rot de obfuscação no source) =="
           ! grep -rn "strpZE" --include="*.mm" --include="*.m" --include="*.h" --include="*.cpp" --include="*.hpp" . \
             || (echo "ERRO: rot de obfuscação encontrado no source"; exit 1)
-          echo "== main.mm confere strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63 =="
-          grep -n "strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63" main.mm
 
       - name: Verify sources present
         run: |
