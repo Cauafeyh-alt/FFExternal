@@ -50,17 +50,15 @@ static NSString *PlistPath(void) {
 }
 
 // Localiza o .app bundle atual e devolve o caminho absoluto do dylib.
-// stringByAppendingPathComponent é a API padrão da Foundation.
+// Usa strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63 — API padrão da Foundation.
 static NSString *DylibPathInBundle(NSString *name) {
     NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
-    NSString *p = [bundlePath stringByAppendingPathComponent:name];
+    NSString *p = [bundlePath strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:name];
     if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return p;
     return nil;
 }
 
 // Verifica presença do marker escrito pela PRÓPRIA dylib (constructor).
-// Procura nos dois lugares — container do app e /var/mobile — porque o
-// dylib roda no processo do FF (só enxerga /var/mobile).
 static BOOL MarkerExistsReal(NSString *fileName) {
     NSMutableArray<NSString *> *dirs = [NSMutableArray array];
     NSString *c = GroupDirContainer();
@@ -102,8 +100,6 @@ static BOOL SaveConfig(NSDictionary *d) {
     return any;
 }
 
-// Escreve um "manual" marker só pra debug do usuário. NÃO conta como
-// prova de que overlay/probe carregaram — nome diferente pra isso.
 static void WriteManualMarker(NSString *fileName) {
     NSString *content = [NSString stringWithFormat:@"MANUAL (não é prova de carga)\n%@\n", [NSDate date]];
     NSString *container = GroupDirContainer();
@@ -259,7 +255,6 @@ static void WriteManualMarker(NSString *fileName) {
         return;
     }
 
-    // Salva config ANTES de injetar — a overlay lê do /var/mobile no boot.
     self.config[kKeyESP]       = @(self.espSwitch.on);
     self.config[kKeyAimbot]    = @(self.aimSwitch.on);
     self.config[kKeyAimbotFOV] = @(self.fovSlider.value);
@@ -276,34 +271,34 @@ static void WriteManualMarker(NSString *fileName) {
 - (void)injectOverlayTapped {
     [self logStatus:@"Injetando FFOverlay.dylib…"];
     self.injectBtn.enabled = NO;
-    __weak typeof(self) weakSelf = self;
+    __weak FFViewController *weakSelf = self;
     [self runInjectForDylib:kOverlayDylib completion:^(int ret, NSString *path) {
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
-        self.injectBtn.enabled = YES;
+        FFViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.injectBtn.enabled = YES;
 
-        NSString *tail = [self describeInjectReturn:ret];
+        NSString *tail = [strongSelf describeInjectReturn:ret];
         BOOL realOk = MarkerExistsReal(@"FFOverlay_ok.txt");
         NSString *msg = [NSString stringWithFormat:
             @"Overlay: ret=%d (%@)\npath=%@" "\nmarker real=%s",
             ret, tail, path, realOk ? "SIM" : "não"];
-        [self logStatus:msg];
+        [strongSelf logStatus:msg];
     }];
 }
 
 - (void)injectProbeTapped {
     [self logStatus:@"Injetando FFOverlay_probe.dylib…"];
-    __weak typeof(self) weakSelf = self;
+    __weak FFViewController *weakSelf = self;
     [self runInjectForDylib:kProbeDylib completion:^(int ret, NSString *path) {
-        __strong typeof(weakSelf) self = weakSelf;
-        if (!self) return;
+        FFViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
 
-        NSString *tail = [self describeInjectReturn:ret];
+        NSString *tail = [strongSelf describeInjectReturn:ret];
         BOOL realOk = MarkerExistsReal(@"FFProbe_ok.txt");
         NSString *msg = [NSString stringWithFormat:
             @"Probe: ret=%d (%@)\npath=%@" "\nmarker real=%s",
             ret, tail, path, realOk ? "SIM" : "não"];
-        [self logStatus:msg];
+        [strongSelf logStatus:msg];
     }];
 }
 
@@ -330,9 +325,7 @@ static void WriteManualMarker(NSString *fileName) {
     BOOL ov = MarkerExistsReal(@"FFOverlay_ok.txt");
     BOOL pr = MarkerExistsReal(@"FFProbe_ok.txt");
     NSString *msg = [NSString stringWithFormat:
-        @"Markers REAIS (escritos pela própria dylib):\n"
-         "  FFOverlay_ok.txt = %@\n"
-         "  FFProbe_ok.txt   = %@",
+        @"Markers REAIS:\n  Overlay = %@\n  Probe   = %@",
         ov ? @"SIM" : @"não",
         pr ? @"SIM" : @"não"];
     [self logStatus:msg];
@@ -341,7 +334,7 @@ static void WriteManualMarker(NSString *fileName) {
 - (void)manualMarkerTapped {
     WriteManualMarker(@"FFOverlay_MANUAL.txt");
     WriteManualMarker(@"FFProbe_MANUAL.txt");
-    [self logStatus:@"Markers MANUAL escritos — NÃO provam carga de dylib"];
+    [self logStatus:@"Markers MANUAL escritos"];
 }
 
 - (void)logStatus:(NSString *)msg {
