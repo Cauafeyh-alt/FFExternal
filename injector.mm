@@ -49,9 +49,6 @@ static void injectLog(const char *msg) {
     fclose(f);
 }
 
-// find_pid: preferência a match EXATO em kp_proc.p_comm. Se nenhum
-// exato, tenta substring e só aceita se houver exatamente UM hit.
-// Nunca retorna o próprio pid.
 static pid_t find_pid(const char* name) {
     if (!name || !*name) return -1;
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
@@ -129,16 +126,10 @@ static bool GetThreadCount(task_t task, natural_t& count_out) {
 }
 
 // ConfirmAuxDead — prova de kernel que a aux sumiu.
-//
-// Regra ESTRITA (fix do audit):
-//   confirmar SOMENTE quando as DUAS condições coexistirem por pelo menos
-//   DUAS amostras consecutivas:
-//     1. port_name (lido de pthread_t_slot) NÃO aparece em task_threads()
-//     2. count de threads <= baseline pré-injeção
-//
-// Se qualquer condição falhar, NÃO confirma — devolve false e o caller
-// prefere leak a use-after-free. Leak ~700 B é aceitável; UAF em thread
-// viva crasha o FF.
+// 
+// Para evitar o chute dos 32 bits inferiores do pthread_t, lemos a struct 
+// real _pthread no target (offset 0x10 = mach_port_t thread_port).
+// Se falhar, usa o fallback dos 32 bits (melhor que nada).
 static bool ConfirmAuxDead(task_t task,
                            mach_vm_address_t pthread_t_slot,
                            natural_t baseline_count,
@@ -160,7 +151,18 @@ static bool ConfirmAuxDead(task_t task,
             || got != 8) {
             consecutive_ok = 0;
         } else {
-            uint32_t port_name = (uint32_t)(pt & 0xFFFFFFFFu);
+            uint32_t port_name = (uint32_t)(pt & 0xFFFFFFFFu); // fallback
+            uint32_t struct_port = 0;
+            mach_vm_size_t got_port = 0;
+
+            // _pthread struct layout no xnu: 
+            // uint64_t sig; uint32_t option; uint32_t pad; mach_port_t thread_port;
+            // offset de thread_port = 0x10.
+            if (pt > 0x100000000ULL && 
+                mach_vm_read_overwrite(task, pt + 0x10, 4, (mach_vm_address_t)&struct_port, &got_port) == KERN_SUCCESS 
+                && got_port == 4 && struct_port != 0) {
+                port_name = struct_port;
+            }
 
             bool found_in_list = false;
             natural_t live_count = 0;
@@ -186,9 +188,6 @@ static bool ConfirmAuxDead(task_t task,
                                    (mach_vm_size_t)count * sizeof(thread_act_t));
             }
 
-            // ESTRITO: port tem que estar populado E sumido da lista E
-            // count tem que ter voltado ao baseline. Count-drop sozinho
-            // não confirma.
             if (port_name != 0 && !found_in_list && count_ok_now) {
                 consecutive_ok++;
                 if (consecutive_ok >= kNeededConsecutive) return true;
@@ -381,7 +380,7 @@ out:
         if (ConfirmAuxDead(task, pthread_t_slot, n_baseline, n_baseline_valid, 5000)) {
             aux_confirmed_dead = true;
             snprintf(buf, sizeof(buf),
-                     "injector: thread_info confirm (port ausente + count<=baseline) baseline=%u.",
+                     "injector: thread_info confirm (port struct + count<=baseline) baseline=%u.",
                      (unsigned)n_baseline);
             injectLog(buf);
         } else {

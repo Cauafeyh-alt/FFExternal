@@ -45,7 +45,6 @@ static NSString *PlistPath(void) {
     return PlistPathIn(GroupDir());
 }
 
-// Localiza o .app bundle atual e devolve o caminho absoluto do dylib.
 static NSString *DylibPathInBundle(NSString *name) {
     NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
     NSString *p = [NSString stringWithFormat:@"%@/%@", bundlePath, name];
@@ -53,13 +52,6 @@ static NSString *DylibPathInBundle(NSString *name) {
     return nil;
 }
 
-// Locais onde um marker real pode aparecer.
-// Inclui:
-//   - container do App Group (app)
-//   - /var/mobile (fallback que a dylib usa por não ter entitlement)
-//   - /var/mobile/Library/Preferences (usado pelo branch 2 do FFProbe)
-//   - container do processo FreeFire (Documents), onde FFProbe.mm cai se
-//     HOME existir. Achar o UUID requer glob.
 static NSArray<NSString *> *MarkerSearchPaths(NSString *fileName) {
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
 
@@ -70,7 +62,6 @@ static NSArray<NSString *> *MarkerSearchPaths(NSString *fileName) {
     [paths addObject:[NSString stringWithFormat:@"%@/%@", kFallbackDir, fileName]];
     [paths addObject:[NSString stringWithFormat:@"/var/mobile/Library/Preferences/%@", fileName]];
 
-    // Glob no container do FF (best-effort, único hit esperado).
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *base = @"/var/mobile/Containers/Data/Application";
     NSArray<NSString *> *uuids = [fm contentsOfDirectoryAtPath:base error:nil];
@@ -84,7 +75,6 @@ static NSArray<NSString *> *MarkerSearchPaths(NSString *fileName) {
     return paths;
 }
 
-// Existe QUALQUER marker com esse nome.
 static BOOL MarkerExistsAny(NSString *fileName) {
     for (NSString *p in MarkerSearchPaths(fileName)) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return YES;
@@ -92,24 +82,32 @@ static BOOL MarkerExistsAny(NSString *fileName) {
     return NO;
 }
 
-// Existe marker com mtime >= sinceEpoch. Filtra restos de execuções antigas.
-static BOOL MarkerExistsFresh(NSString *fileName, time_t sinceEpoch) {
+// Usa NSDate para precisão de milissegundos, evitando falso positivo por segundo exato.
+static BOOL MarkerExistsFresh(NSString *fileName, NSDate *sinceDate) {
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *p in MarkerSearchPaths(fileName)) {
         NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
         if (!attrs) continue;
         NSDate *mtime = attrs[NSFileModificationDate];
         if (!mtime) continue;
-        if ((time_t)[mtime timeIntervalSince1970] >= sinceEpoch) return YES;
+        if ([mtime timeIntervalSinceDate:sinceDate] >= 0) return YES;
     }
     return NO;
 }
 
-static void DeleteMarkers(NSString *fileName) {
+// Retorna NSError caso o unlink falhe, para o log da UI saber.
+static NSError* DeleteMarkers(NSString *fileName) {
     NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *firstError = nil;
     for (NSString *p in MarkerSearchPaths(fileName)) {
-        [fm removeItemAtPath:p error:nil];
+        if ([fm fileExistsAtPath:p]) {
+            NSError *err = nil;
+            if (![fm removeItemAtPath:p error:&err]) {
+                if (!firstError) firstError = err;
+            }
+        }
     }
+    return firstError;
 }
 
 static NSMutableDictionary *LoadConfig(void) {
@@ -295,19 +293,6 @@ static void WriteManualMarker(NSString *fileName) {
 
 #pragma mark - Injeção real
 
-- (BOOL)waitForFreshMarker:(NSString *)fileName
-                sinceEpoch:(time_t)sinceEpoch
-                   timeout:(NSTimeInterval)timeoutSeconds {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSeconds];
-    while ([deadline timeIntervalSinceNow] > 0) {
-        if (MarkerExistsFresh(fileName, sinceEpoch)) return YES;
-        usleep(250000);
-    }
-    return MarkerExistsFresh(fileName, sinceEpoch);
-}
-
-// Serializa a injeção: se já tem uma rodando, recusa. Trava os dois
-// botões na UI enquanto roda.
 - (void)runInjectForDylib:(NSString *)dylibName
                     marker:(NSString *)markerName
                 completion:(void(^)(int ret, NSString *path, BOOL freshMarker))done {
@@ -331,10 +316,12 @@ static void WriteManualMarker(NSString *fileName) {
     self.config[kKeyAimbotFOV] = @(self.fovSlider.value);
     SaveConfig(self.config);
 
-    DeleteMarkers(markerName);
+    NSError *delErr = DeleteMarkers(markerName);
+    if (delErr) {
+        [self logStatus:[NSString stringWithFormat:@"Aviso: falha ao apagar marker antigo: %@", delErr.localizedDescription]];
+    }
 
-    // t0 = agora, ANTES de chamar oll_inject.
-    time_t t0 = time(NULL);
+    NSDate *t0 = [NSDate date];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         int r = oll_inject([kTargetProc UTF8String], [path UTF8String]);
@@ -410,7 +397,7 @@ static void WriteManualMarker(NSString *fileName) {
 }
 
 - (void)checkMarkersTapped {
-    time_t cutoff = time(NULL) - 300;
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-300];
     BOOL ov = MarkerExistsFresh(kOverlayMarker, cutoff);
     BOOL pr = MarkerExistsFresh(kProbeMarker, cutoff);
     BOOL ovAny = MarkerExistsAny(kOverlayMarker);
@@ -425,9 +412,13 @@ static void WriteManualMarker(NSString *fileName) {
 }
 
 - (void)clearMarkersTapped {
-    DeleteMarkers(kOverlayMarker);
-    DeleteMarkers(kProbeMarker);
-    [self logStatus:@"Markers apagados (container, /var/mobile, Prefs, FF container)"];
+    NSError *e1 = DeleteMarkers(kOverlayMarker);
+    NSError *e2 = DeleteMarkers(kProbeMarker);
+    if (e1 || e2) {
+        [self logStatus:@"Aviso: alguns markers não puderam ser apagados (checar permissões)"];
+    } else {
+        [self logStatus:@"Markers apagados (container, /var/mobile, Prefs, FF container)"];
+    }
 }
 
 - (void)manualMarkerTapped {
