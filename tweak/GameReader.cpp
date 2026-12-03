@@ -158,13 +158,105 @@ static std::vector<Range> Regions(task_t t) {
     return out;
 }
 
-// --- O SCANNER GLOBAL REFINADO ---
+// --- VALIDADOR ESTRITO ---
+// Um Player real precisa ter um Transform com Vector3 no mapa.
+// Rejeitamos tudo que for exatamente (0,0,0) ou fora dos limites.
+static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
+    if (!p || p < 0x100000000ULL) return false;
+    
+    for (u64 poff = 0x20; poff < 0x1000; poff += 8) {
+        u64 tr = 0;
+        if (!Rd(t, p + poff, &tr, 8)) continue;
+        if (tr < 0x100000000ULL) continue;
+        if (tr == p || tr == p + 8) continue; // self-reference
+
+        for (u64 v_off : {0x90ULL, 0x38ULL, 0x0ULL}) {
+            float pos[3];
+            if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
+            if (std::isnan(pos[0]) || std::isnan(pos[1]) || std::isnan(pos[2])) continue;
+            if (std::isinf(pos[0]) || std::isinf(pos[1]) || std::isinf(pos[2])) continue;
+            
+            // Rejeita 0,0,0 (inclui -0.0) e lixo fora do mapa
+            if (fabsf(pos[0]) < 0.1f && fabsf(pos[1]) < 0.1f && fabsf(pos[2]) < 0.1f) continue;
+            if (fabsf(pos[0]) > 2000 || fabsf(pos[1]) > 2000 || fabsf(pos[2]) > 2000) continue;
+            
+            out_tr_off = poff;
+            out_pos_off = v_off;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Valida uma lista conferindo até 5 itens. Exige 2 players válidos.
+static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off) {
+    if (!listAddr || listAddr < 0x100000000ULL) return false;
+    
+    u64 items = 0;
+    u32 size = 0;
+    if (!Rd(t, listAddr + 0x10, &items, 8) || items < 0x100000000ULL) return false;
+    if (!Rd(t, listAddr + 0x18, &size, 4)) return false;
+    if (size < 1 || size > 100) return false;
+    
+    u64 array_data = 0;
+    u32 array_max = 0;
+    if (!Rd(t, items + 0x10, &array_data, 8) || array_data < 0x100000000ULL) return false;
+    if (!Rd(t, items + 0x18, &array_max, 4) || array_max < size) return false;
+    
+    int valid_count = 0;
+    for (u32 i = 0; i < std::min<u32>(size, 5); ++i) {
+        u64 p = 0;
+        if (!Rd(t, array_data + 0x20 + i*8, &p, 8)) continue;
+        
+        u64 tr_off = 0, pos_off = 0;
+        if (IsValidPlayer(t, p, tr_off, pos_off)) {
+            valid_count++;
+            out_tr_off = tr_off;
+            out_pos_off = pos_off;
+        }
+    }
+    return valid_count >= 2;
+}
+
+// 1. Busca rápida direto no MatchGame e no M_Match (até 256KB)
+static u64 FindListFromMG(task_t t, u64 mg) {
+    if (!mg) return 0;
+
+    std::vector<u64> bases = { mg };
+    u64 matchObj = 0;
+    if (Rd(t, mg + 0x90, &matchObj, 8) && matchObj > 0x100000000ULL) {
+        bases.push_back(matchObj);
+    }
+
+    for (u64 base : bases) {
+        for (u64 off = 0; off < 0x40000; off += 8) {
+            u64 listAddr = 0;
+            if (!Rd(t, base + off, &listAddr, 8) || listAddr < 0x100000000ULL) continue;
+            
+            u64 tr_off = 0, pos_off = 0;
+            if (ValidateList(t, listAddr, tr_off, pos_off)) {
+                if (!g_global_scan_logged.exchange(true)) {
+                    char buf[256];
+                    snprintf(buf, sizeof(buf), "LISTA ENCONTRADA! base+0x%llx (size validada) | TransfOff=0x%llx | PosOff=0x%llx",
+                        (unsigned long long)off, (unsigned long long)tr_off, (unsigned long long)pos_off);
+                    grLog(buf);
+                }
+                g_transform_off = tr_off;
+                g_position_off = pos_off;
+                return listAddr;
+            }
+        }
+    }
+    return 0;
+}
+
+// 2. Fallback: Varredura Global na memória inteira
 static u64 FindPlayerListGlobal(task_t t) {
     auto ranges = Regions(t);
     if (ranges.empty()) return 0;
 
     if (!g_global_scan_logged.exchange(true)) {
-        grLog("Iniciando varredura global (filtro cnt>=2, map bounds)...");
+        grLog("Iniciando varredura global (filtro estrito)...");
     }
 
     const size_t CHUNK_SIZE = 4 * 1024 * 1024;
@@ -182,47 +274,22 @@ static u64 FindPlayerListGlobal(task_t t) {
                 
                 u64 items = 0;
                 u32 size = 0;
-                
                 memcpy(&items, buffer.data() + i + 0x10, 8);
                 memcpy(&size,  buffer.data() + i + 0x18, 4);
                 
-                // Filtro 1: Lista tem que ter mais de 1 player e menos de 64
-                if (size < 2 || size > 64) continue;
+                if (size < 1 || size > 100) continue;
                 if (items < 0x100000000ULL) continue;
 
-                u64 array_data = 0;
-                u32 array_max = 0;
-                if (!Rd(t, items + 0x10, &array_data, 8) || array_data < 0x100000000ULL) continue;
-                if (!Rd(t, items + 0x18, &array_max, 4)) continue;
-                
-                if (array_max < size) continue;
-
-                u64 first_player = 0;
-                if (!Rd(t, array_data + 0x20, &first_player, 8) || first_player < 0x100000000ULL) continue;
-
-                for (u64 poff = 0x8; poff < 0x800; poff += 8) {
-                    u64 tr = 0;
-                    if (!Rd(t, first_player + poff, &tr, 8) || tr < 0x100000000ULL) continue;
+                u64 tr_off = 0, pos_off = 0;
+                if (ValidateList(t, list_addr, tr_off, pos_off)) {
+                    char buf[256];
+                    snprintf(buf, sizeof(buf), "GLOBAL SCAN: Lista achada em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx",
+                        (unsigned long long)list_addr, size, (unsigned long long)tr_off, (unsigned long long)pos_off);
+                    grLog(buf);
                     
-                    for (u64 v_off : {0x90ULL, 0x38ULL, 0x0ULL}) {
-                        float pos[3];
-                        if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
-                        if (std::isnan(pos[0]) || std::isnan(pos[1]) || std::isnan(pos[2])) continue;
-                        if (pos[0] == 0 && pos[1] == 0 && pos[2] == 0) continue;
-                        
-                        // Limites do mapa do FreeFire
-                        if (fabsf(pos[0]) > 1500 || fabsf(pos[1]) > 1500 || fabsf(pos[2]) > 1500) continue;
-                        
-                        char buf[256];
-                        snprintf(buf, sizeof(buf), "GLOBAL SCAN: Lista achada em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx | XYZ=(%.1f, %.1f, %.1f)",
-                            (unsigned long long)list_addr, size, (unsigned long long)poff, (unsigned long long)v_off, pos[0], pos[1], pos[2]);
-                        grLog(buf);
-                        
-                        g_transform_off = poff;
-                        g_position_off = v_off;
-                        
-                        return list_addr;
-                    }
+                    g_transform_off = tr_off;
+                    g_position_off = pos_off;
+                    return list_addr;
                 }
             }
         }
@@ -338,7 +405,11 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     u64 listAddr = g_cached_list_addr;
     
     if (!listAddr) {
-        listAddr = FindPlayerListGlobal(t);
+        // Tenta MatchGame primeiro (rápido)
+        listAddr = FindListFromMG(t, mg);
+        // Se falhar, tenta Global (lento)
+        if (!listAddr) listAddr = FindPlayerListGlobal(t);
+        
         if (!listAddr) return 0;
         g_cached_list_addr = listAddr;
     }
@@ -353,7 +424,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         g_cached_list_addr = 0;
         return 0;
     }
-    if (cnt < 1 || cnt > 64) {
+    if (cnt < 1 || cnt > 100) {
         g_cached_list_addr = 0;
         return 0;
     }
@@ -496,57 +567,91 @@ void GameReader::LoopThread() {
         }
         taskOk_.store(true);
 
-        u64 local = 0;
-        std::vector<PlayerRow> rows;
-        int n = WalkPlayers(t, 0, local, rows);
-        local_.store(local);
-        count_.store(n);
-
-        oll_screen_size(screenW, screenH);
-        if (screenW < 1 || screenH < 1) { screenW = 390; screenH = 844; }
-
-        std::vector<FFEntity> ents;
-        const PlayerRow* localRow = nullptr;
-        for (const auto& r : rows) {
-            if (r.address == local) { localRow = &r; break; }
-        }
-
-        for (const auto& r : rows) {
-            if (r.address == local) continue;
-            if (r.health <= 0.0f) continue;
-            if (!r.have_transform) continue;
-            FFEntity e{};
-            e.address = r.address;
-            e.health  = r.health;
-            e.team    = r.team;
-            float fx, fy, hx, hy;
-            bool fok = localRow && W2S(r.x, r.y,                    r.z, localRow->x, localRow->y, localRow->z,
-                                       localRow->pitch, localRow->yaw, screenW, screenH, fx, fy);
-            bool hok = localRow && W2S(r.x, r.y + 1.6f, r.z, localRow->x, localRow->y, localRow->z,
-                                       localRow->pitch, localRow->yaw, screenW, screenH, hx, hy);
-            if (!fok || !hok) continue;
-            if (hx < -100 || hx > screenW + 100) continue;
-            if (fy < -100 || hy > screenH + 100) continue;
-            e.screen_x = fx; e.screen_y = fy;
-            e.head_x = hx;   e.head_y = hy;
-            e.visible = true;
-            if (localRow) {
-                float dx = r.x - localRow->x, dy = r.y - localRow->y, dz = r.z - localRow->z;
-                e.distance = sqrtf(dx*dx + dy*dy + dz*dz);
-            } else e.distance = -1.0f;
-
-            if (r.name[0]) {
-                strncpy(e.name, r.name, sizeof(e.name) - 1);
-                e.name[sizeof(e.name) - 1] = 0;
-            } else {
-                e.name[0] = 0;
+        u64 mg = mg_.load();
+        if (!mg || !ValidateMG(t, mg)) {
+            u64 gf = 0;
+            mg = ResolveMatchGame(t, gf);
+            mg_.store(mg); gf_.store(gf);
+            if (mg && !g_mg_logged.load(std::memory_order_relaxed)) {
+                if (g_mg_logged.exchange(true, std::memory_order_relaxed) == false) {
+                    char buf[128];
+                    snprintf(buf, sizeof(buf), "MatchGame resolvido em 0x%llx (gf=0x%llx)",
+                             (unsigned long long)mg, (unsigned long long)gf);
+                    grLog(buf);
+                }
             }
-            ents.push_back(e);
+            if (!mg) {
+                if (++failStreak > 60) {
+                    taskOk_.store(false);
+                    InvalidateTask();
+                    failStreak = 0;
+                    AttachTask();
+                    std::lock_guard<std::mutex> lk(mu_);
+                    entities_.clear();
+                    count_.store(0);
+                }
+            } else {
+                failStreak = 0;
+            }
         }
 
-        {
+        if (mg) {
+            u64 local = 0;
+            std::vector<PlayerRow> rows;
+            int n = WalkPlayers(t, mg, local, rows);
+            local_.store(local);
+            count_.store(n);
+
+            oll_screen_size(screenW, screenH);
+            if (screenW < 1 || screenH < 1) { screenW = 390; screenH = 844; }
+
+            std::vector<FFEntity> ents;
+            const PlayerRow* localRow = nullptr;
+            for (const auto& r : rows) {
+                if (r.address == local) { localRow = &r; break; }
+            }
+
+            for (const auto& r : rows) {
+                if (r.address == local) continue;
+                if (r.health <= 0.0f) continue;
+                if (!r.have_transform) continue;
+                FFEntity e{};
+                e.address = r.address;
+                e.health  = r.health;
+                e.team    = r.team;
+                float fx, fy, hx, hy;
+                bool fok = localRow && W2S(r.x, r.y,                    r.z, localRow->x, localRow->y, localRow->z,
+                                           localRow->pitch, localRow->yaw, screenW, screenH, fx, fy);
+                bool hok = localRow && W2S(r.x, r.y + 1.6f, r.z, localRow->x, localRow->y, localRow->z,
+                                           localRow->pitch, localRow->yaw, screenW, screenH, hx, hy);
+                if (!fok || !hok) continue;
+                if (hx < -100 || hx > screenW + 100) continue;
+                if (fy < -100 || hy > screenH + 100) continue;
+                e.screen_x = fx; e.screen_y = fy;
+                e.head_x = hx;   e.head_y = hy;
+                e.visible = true;
+                if (localRow) {
+                    float dx = r.x - localRow->x, dy = r.y - localRow->y, dz = r.z - localRow->z;
+                    e.distance = sqrtf(dx*dx + dy*dy + dz*dz);
+                } else e.distance = -1.0f;
+
+                if (r.name[0]) {
+                    strncpy(e.name, r.name, sizeof(e.name) - 1);
+                    e.name[sizeof(e.name) - 1] = 0;
+                } else {
+                    e.name[0] = 0;
+                }
+                ents.push_back(e);
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                entities_ = std::move(ents);
+            }
+        } else {
             std::lock_guard<std::mutex> lk(mu_);
-            entities_ = std::move(ents);
+            entities_.clear();
+            count_.store(0);
         }
 
         ReleaseTask(t);
@@ -566,9 +671,16 @@ void GameReader::AimbotThread() {
             continue;
         }
 
+        u64 mg = mg_.load();
+        if (!mg) {
+            ReleaseTask(t);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+
         u64 localOut = 0;
         std::vector<PlayerRow> rows;
-        if (WalkPlayers(t, 0, localOut, rows) <= 0) {
+        if (WalkPlayers(t, mg, localOut, rows) <= 0) {
             ReleaseTask(t);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             continue;
