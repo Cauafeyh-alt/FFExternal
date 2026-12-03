@@ -1,47 +1,50 @@
 // tweak/FFProbe.mm — probe com syslog para diagnóstico remoto.
+// Marker REAL: FFProbe_ok.txt só é escrito quando o constructor rodou
+// dentro do processo alvo E conseguiu ao menos abrir um path de escrita.
+// Não é escrita cega do app — é prova de injeção + constructor.
+
 #import <Foundation/Foundation.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
+#include <stdlib.h>
+
+static void ProbeWriteOK(const char *path, const char *branch) {
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        NSLog(@"[FFProbe] marker FALHOU em %s errno=%d (%s)",
+              path, errno, strerror(errno));
+        return;
+    }
+    fprintf(f, "FFProbe constructor rodou (%s)\n", branch);
+    fprintf(f, "pid alvo: %d\n", (int)getpid());
+    fprintf(f, "uid: %d\n", (int)getuid());
+    fclose(f);
+    chmod(path, 0644);
+    NSLog(@"[FFProbe] marker OK em %s branch=%s pid=%d", path, branch, (int)getpid());
+}
 
 __attribute__((constructor))
 static void ffprobe_ctor(void) {
-    NSLog(@"[FFProbe] ctor entered pid=%d HOME=%s",
-          (int)getpid(), getenv("HOME") ?: "(null)");
+    NSLog(@"[FFProbe] ctor entered pid=%d HOME=%s uid=%d",
+          (int)getpid(), getenv("HOME") ?: "(null)", (int)getuid());
 
-    // Branch 1: Preferences (funciona em FFExternal, falha em FF sandbox)
-    FILE *f = fopen("/var/mobile/Library/Preferences/FFProbe_ok.txt", "w");
-    if (f) {
-        fprintf(f, "FFProbe constructor rodou (Preferences)\n");
-        fprintf(f, "pid alvo: %d\n", (int)getpid());
-        fclose(f);
-        chmod("/var/mobile/Library/Preferences/FFProbe_ok.txt", 0644);
-        NSLog(@"[FFProbe] branch1=OK prefs");
-    } else {
-        NSLog(@"[FFProbe] branch1=FAIL prefs errno=%d (%s)",
-              errno, strerror(errno));
-    }
+    // Branch 1: /var/mobile (o caminho que o FFExternal.app escaneia)
+    ProbeWriteOK("/var/mobile/FFProbe_ok.txt", "var-mobile");
 
-    // Branch 2: Documents do app alvo (funciona em FF)
+    // Branch 2: Preferences (funciona se FF tiver acesso)
+    ProbeWriteOK("/var/mobile/Library/Preferences/FFProbe_ok.txt", "prefs");
+
+    // Branch 3: Documents do próprio alvo (se HOME existir)
     const char *home = getenv("HOME");
     if (home) {
         char path[512];
         snprintf(path, sizeof(path), "%s/Documents/FFProbe_ok.txt", home);
-        FILE *f2 = fopen(path, "w");
-        if (f2) {
-            fprintf(f2, "FFProbe constructor rodou (Container)\n");
-            fprintf(f2, "pid alvo: %d\n", (int)getpid());
-            fclose(f2);
-            chmod(path, 0644);
-            NSLog(@"[FFProbe] branch2=OK container %s", path);
-        } else {
-            NSLog(@"[FFProbe] branch2=FAIL container errno=%d (%s)",
-                  errno, strerror(errno));
-        }
+        ProbeWriteOK(path, "container");
     } else {
-        NSLog(@"[FFProbe] HOME=NULL — branch2 pulado");
+        NSLog(@"[FFProbe] HOME=NULL — branch container pulado");
     }
 
     NSLog(@"[FFProbe] ctor finished pid=%d", (int)getpid());

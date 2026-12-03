@@ -1,6 +1,10 @@
 // tweak/Tweak.mm — overlay in-process do FreeFire
 // Config lida do App Group compartilhado com o FFExternal.app.
 // Config via NSFileManager/NSPathUtilities — sem helpers de ofuscação.
+//
+// Marker REAL: FFOverlay_ok.txt só é escrito quando GameReader tem task
+// port vivo E pelo menos um snapshot de player. Não é escrita cega — é
+// prova de que a dylib executou, attachou task, e leu player.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -16,6 +20,7 @@
 
 static NSString *const kAppGroupID = @"group.com.ollie.ffexternal";
 static NSString *const kPlistName  = @"FFExternal.plist";
+static NSString *const kFallback   = @"/var/mobile";
 
 static UIWindow *g_overlayWin = nil;
 static float g_screenW = 390.0f;
@@ -28,21 +33,25 @@ static NSString *GroupDir(void) {
     NSURL *url = [[NSFileManager defaultManager]
                   containerURLForSecurityApplicationGroupIdentifier:kAppGroupID];
     if (url) return url.path;
-    return @"/var/mobile";
+    return kFallback;
 }
 
+// Marker real: só escreve quando o leitor está de fato populado.
 static void oll_write_ok(void) {
-    NSString *path = [NSString stringWithFormat:@"%@/%@", GroupDir(), @"FFOverlay_ok.txt"];
-    NSError *err = nil;
-    BOOL ok = [@"FFOverlay carregou\n" writeToFile:path
-                                       atomically:YES
-                                         encoding:NSUTF8StringEncoding
-                                            error:&err];
-    if (ok) {
-        chmod([path UTF8String], 0644);
-        NSLog(@"[FFOverlay] marker escrito em %@", path);
-    } else {
-        NSLog(@"[FFOverlay] marker falhou (%@): %@", path, err);
+    NSString *paths[2] = {
+        [NSString stringWithFormat:@"%@/FFOverlay_ok.txt", GroupDir()],
+        [NSString stringWithFormat:@"%@/FFOverlay_ok.txt", kFallback]
+    };
+    NSString *content = [NSString stringWithFormat:@"FFOverlay carregou+leu\n%@\n", [NSDate date]];
+    for (int i = 0; i < 2; ++i) {
+        NSError *err = nil;
+        BOOL ok = [content writeToFile:paths[i]
+                            atomically:YES
+                              encoding:NSUTF8StringEncoding
+                                 error:&err];
+        if (ok) chmod([paths[i] UTF8String], 0644);
+        NSLog(@"[FFOverlay] marker %s em %@ (%@)",
+              ok ? "OK" : "FALHOU", paths[i], err ?: @"-");
     }
 }
 
@@ -136,11 +145,13 @@ static void oll_write_ok(void) {
 @end
 
 static void FFReadSharedConfig(oll::FFConfig& out) {
-    NSString *path = [NSString stringWithFormat:@"%@/%@", GroupDir(), kPlistName];
-    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
-    if (!d) {
-        d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/FFExternal.plist"];
-    }
+    NSString *containerPath =
+        [NSString stringWithFormat:@"%@/%@", GroupDir(), kPlistName];
+    NSString *fallbackPath =
+        [NSString stringWithFormat:@"%@/%@", kFallback, kPlistName];
+
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:containerPath];
+    if (!d) d = [NSDictionary dictionaryWithContentsOfFile:fallbackPath];
     if (!d) return;
 
     if (d[@"esp_box"])        out.esp_box       = [d[@"esp_box"] boolValue];
@@ -159,6 +170,7 @@ static void FFSyncConfigLoop(void) {
         FFReadSharedConfig(cfg);
         oll::GameReader::Instance().SetConfig(cfg);
 
+        // Marker real: task port vivo E snapshot não-vazio.
         if (!g_wrote_ok
             && oll::GameReader::Instance().HaveTaskPort()
             && !oll::GameReader::Instance().GetSnapshot().empty()) {

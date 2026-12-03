@@ -1,17 +1,20 @@
 // main.mm — FFExternal.app
-// App standalone: configura os switches e escreve no App Group.
-// Fallback: /var/mobile (mesmo caminho do Tweak.mm se App Group falhar).
-// Config via NSFileManager/NSPathUtilities — sem helpers de ofuscação.
+// App standalone: config dos switches, botão de injeção, markers REAIS.
+// Config via dual-write (container do App Group + /var/mobile) pra que o
+// processo do FreeFire (sem entitlement) leia o mesmo estado.
 //
-// Dual-write: o processo do app TEM o entitlement do App Group e escreve
-// no container real. O processo do FreeFire (dylib injetada) NÃO tem o
-// entitlement e enxerga containerURLForSecurityApplicationGroupIdentifier
-// como nil — cai sempre em /var/mobile. Para os dois processos lerem o
-// mesmo estado, o app grava em AMBOS os locais: container (quando existe)
-// e /var/mobile. Leitura faz o mesmo — o primeiro arquivo válido ganha.
+// Marker "real":
+//   - Overlay OK só depois de oll_inject retornar 0 E o dylib ter escrito
+//     FFOverlay_ok.txt via própria constructor (Tweak.mm já faz isso).
+//   - Probe OK só depois de oll_inject retornar 0 E o probe ter escrito
+//     FFProbe_ok.txt via própria constructor (FFProbe.mm já faz isso).
+//   - Botões "Marcar manual" continuam existindo mas escrevem num arquivo
+//     distinto (MANUAL) pra não gerar falso positivo.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+
+extern "C" int oll_inject(const char* target_proc, const char* dylib_path);
 
 static NSString *const kAppGroupID  = @"group.com.ollie.ffexternal";
 static NSString *const kPlistName   = @"FFExternal.plist";
@@ -21,6 +24,10 @@ static NSString *const kKeyESP       = @"esp_box";
 static NSString *const kKeyAimbot    = @"aimbot";
 static NSString *const kKeyAimbotFOV = @"aimbot_fov";
 
+static NSString *const kTargetProc   = @"FreeFire";
+static NSString *const kOverlayDylib = @"FFOverlay.dylib";
+static NSString *const kProbeDylib   = @"FFOverlay_probe.dylib";
+
 #pragma mark - Helpers de disco
 
 static NSString *GroupDirContainer(void) {
@@ -29,8 +36,6 @@ static NSString *GroupDirContainer(void) {
     return url ? url.path : nil;
 }
 
-// Sempre retorna um diretório gravável. Preferência: container do App Group
-// quando existir; senão /var/mobile.
 static NSString *GroupDir(void) {
     NSString *c = GroupDirContainer();
     return c ?: kFallbackDir;
@@ -44,15 +49,32 @@ static NSString *PlistPath(void) {
     return PlistPathIn(GroupDir());
 }
 
-static NSString *MarkerPathIn(NSString *dir, NSString *fileName) {
-    return [NSString stringWithFormat:@"%@/%@", dir, fileName];
+// Localiza o .app bundle atual e devolve o caminho absoluto do dylib.
+static NSString *DylibPathInBundle(NSString *name) {
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+    NSString *p = [bundlePath strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:name];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return p;
+    return nil;
+}
+
+// Verifica presença do marker escrito pela PRÓPRIA dylib (constructor).
+// Procura nos dois lugares — container do app e /var/mobile — porque o
+// dylib roda no processo do FF (só enxerga /var/mobile).
+static BOOL MarkerExistsReal(NSString *fileName) {
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    NSString *c = GroupDirContainer();
+    if (c) [dirs addObject:c];
+    [dirs addObject:kFallbackDir];
+
+    for (NSString *dir in dirs) {
+        NSString *p = [NSString stringWithFormat:@"%@/%@", dir, fileName];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return YES;
+    }
+    return NO;
 }
 
 static NSMutableDictionary *LoadConfig(void) {
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
-
-    // Tenta primeiro o container do App Group (não-nil só no app), depois o
-    // fallback /var/mobile (que é o único caminho que o dylib enxerga).
     NSString *container = GroupDirContainer();
     NSDictionary *d = nil;
     if (container) {
@@ -61,9 +83,7 @@ static NSMutableDictionary *LoadConfig(void) {
     if (!d) {
         d = [NSDictionary dictionaryWithContentsOfFile:PlistPathIn(kFallbackDir)];
     }
-    if (d) {
-        [m addEntriesFromDictionary:d];
-    }
+    if (d) [m addEntriesFromDictionary:d];
 
     if (!m[kKeyESP])       m[kKeyESP] = @(NO);
     if (!m[kKeyAimbot])    m[kKeyAimbot] = @(NO);
@@ -71,8 +91,6 @@ static NSMutableDictionary *LoadConfig(void) {
     return m;
 }
 
-// Grava em AMBOS os lugares — container (se existir) E /var/mobile.
-// Retorna YES se pelo menos uma escrita deu certo.
 static BOOL SaveConfig(NSDictionary *d) {
     BOOL any = NO;
     NSString *container = GroupDirContainer();
@@ -83,21 +101,17 @@ static BOOL SaveConfig(NSDictionary *d) {
     return any;
 }
 
-static void WriteMarker(NSString *fileName) {
-    NSString *content = [NSString stringWithFormat:@"%@\n", [NSDate date]];
+// Escreve um "manual" marker só pra debug do usuário. NÃO conta como
+// prova de que overlay/probe carregaram — nome diferente pra isso.
+static void WriteManualMarker(NSString *fileName) {
+    NSString *content = [NSString stringWithFormat:@"MANUAL (não é prova de carga)\n%@\n", [NSDate date]];
     NSString *container = GroupDirContainer();
     NSString *targets[2] = { container, kFallbackDir };
     for (int i = 0; i < 2; ++i) {
         NSString *dir = targets[i];
         if (!dir) continue;
-        NSString *path = MarkerPathIn(dir, fileName);
-        NSError *err = nil;
-        BOOL ok = [content writeToFile:path
-                            atomically:YES
-                              encoding:NSUTF8StringEncoding
-                                 error:&err];
-        if (!ok || err) NSLog(@"[FFExternal] marker write failed (%@): %@", path, err);
-        else            NSLog(@"[FFExternal] marker written: %@", path);
+        NSString *p = [NSString stringWithFormat:@"%@/%@", dir, fileName];
+        [content writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
 }
 
@@ -110,6 +124,7 @@ static void WriteMarker(NSString *fileName) {
 @property (nonatomic, strong) UISlider   *fovSlider;
 @property (nonatomic, strong) UILabel    *fovLabel;
 @property (nonatomic, strong) UILabel    *statusLabel;
+@property (nonatomic, strong) UIButton   *injectBtn;
 @end
 
 @implementation FFViewController
@@ -155,15 +170,34 @@ static void WriteMarker(NSString *fileName) {
     y += 60;
 
     [self buttonWithTitle:@"Salvar config"      action:@selector(saveTapped)  y:y w:w in:scroll]; y += 60;
-    [self buttonWithTitle:@"Marcar Overlay ok"  action:@selector(markOverlay) y:y w:w in:scroll]; y += 60;
-    [self buttonWithTitle:@"Marcar Probe ok"    action:@selector(markProbe)   y:y w:w in:scroll]; y += 60;
 
-    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 80)];
+    self.injectBtn = [self buttonWithTitle:@"Injetar Overlay agora"
+                                    action:@selector(injectOverlayTapped)
+                                         y:y w:w in:scroll];
+    self.injectBtn.backgroundColor = [UIColor colorWithRed:0.10 green:0.45 blue:0.20 alpha:1.0];
+    y += 60;
+
+    [self buttonWithTitle:@"Injetar Probe agora"
+                  action:@selector(injectProbeTapped)
+                       y:y w:w in:scroll];
+    y += 60;
+
+    [self buttonWithTitle:@"Verificar markers reais"
+                  action:@selector(checkMarkersTapped)
+                       y:y w:w in:scroll];
+    y += 60;
+
+    [self buttonWithTitle:@"Marcar MANUAL (debug)"
+                  action:@selector(manualMarkerTapped)
+                       y:y w:w in:scroll];
+    y += 60;
+
+    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 200)];
     self.statusLabel.numberOfLines = 0;
     self.statusLabel.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
     self.statusLabel.font = [UIFont systemFontOfSize:12];
     [scroll addSubview:self.statusLabel];
-    y += 100;
+    y += 220;
 
     scroll.contentSize = CGSizeMake(self.view.bounds.size.width, y);
     [self logStatus:[NSString stringWithFormat:@"Plist: %@", PlistPath()]];
@@ -215,14 +249,98 @@ static void WriteMarker(NSString *fileName) {
     [self logStatus:msg];
 }
 
-- (void)markOverlay {
-    WriteMarker(@"FFOverlay_ok.txt");
-    [self logStatus:@"Marker Overlay escrito"];
+#pragma mark - Injeção real
+
+- (void)runInjectForDylib:(NSString *)dylibName completion:(void(^)(int ret, NSString *path))done {
+    NSString *path = DylibPathInBundle(dylibName);
+    if (!path) {
+        done(-1, [NSString stringWithFormat:@"dylib ausente no bundle: %@", dylibName]);
+        return;
+    }
+
+    // Salva config ANTES de injetar — a overlay lê do /var/mobile no boot.
+    self.config[kKeyESP]       = @(self.espSwitch.on);
+    self.config[kKeyAimbot]    = @(self.aimSwitch.on);
+    self.config[kKeyAimbotFOV] = @(self.fovSlider.value);
+    SaveConfig(self.config);
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int r = oll_inject([kTargetProc UTF8String], [path UTF8String]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            done(r, path);
+        });
+    });
 }
 
-- (void)markProbe {
-    WriteMarker(@"FFProbe_ok.txt");
-    [self logStatus:@"Marker Probe escrito"];
+- (void)injectOverlayTapped {
+    [self logStatus:@"Injetando FFOverlay.dylib…"];
+    self.injectBtn.enabled = NO;
+    __weak typeof(self) weakSelf = self;
+    [self runInjectForDylib:kOverlayDylib completion:^(int ret, NSString *path) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        self.injectBtn.enabled = YES;
+
+        NSString *tail = [self describeInjectReturn:ret];
+        BOOL realOk = MarkerExistsReal(@"FFOverlay_ok.txt");
+        NSString *msg = [NSString stringWithFormat:
+            @"Overlay: ret=%d (%@)\npath=%@" "\nmarker real=%s",
+            ret, tail, path, realOk ? "SIM" : "não"];
+        [self logStatus:msg];
+    }];
+}
+
+- (void)injectProbeTapped {
+    [self logStatus:@"Injetando FFOverlay_probe.dylib…"];
+    __weak typeof(self) weakSelf = self;
+    [self runInjectForDylib:kProbeDylib completion:^(int ret, NSString *path) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+
+        NSString *tail = [self describeInjectReturn:ret];
+        BOOL realOk = MarkerExistsReal(@"FFProbe_ok.txt");
+        NSString *msg = [NSString stringWithFormat:
+            @"Probe: ret=%d (%@)\npath=%@" "\nmarker real=%s",
+            ret, tail, path, realOk ? "SIM" : "não"];
+        [self logStatus:msg];
+    }];
+}
+
+- (NSString *)describeInjectReturn:(int)ret {
+    switch (ret) {
+        case  0: return @"OK";
+        case -1: return @"args inválidos / pid não achado / path fora do allowlist";
+        case -2: return @"task_for_pid falhou (sem entitlement ou proc morto)";
+        case -3: return @"símbolo libc não resolvido";
+        case -4: case -5: return @"falha ao alocar/escrever path";
+        case -6: return @"falha ao alocar result/pthread_slot/args";
+        case -7: return @"falha ao escrever args_struct";
+        case -8: case -9: return @"falha stack alloc/protect";
+        case -10: return @"thread_create_running falhou";
+        case -11: case -12: case -13: return @"falha stub alloc/write/protect";
+        case -14: return @"timeout dlopen 15s";
+        case -15: return @"pthread_create falhou dentro do target";
+        case -16: return @"dlopen retornou NULL";
+        default: return @"desconhecido";
+    }
+}
+
+- (void)checkMarkersTapped {
+    BOOL ov = MarkerExistsReal(@"FFOverlay_ok.txt");
+    BOOL pr = MarkerExistsReal(@"FFProbe_ok.txt");
+    NSString *msg = [NSString stringWithFormat:
+        @"Markers REAIS (escritos pela própria dylib):\n"
+         "  FFOverlay_ok.txt = %@\n"
+         "  FFProbe_ok.txt   = %@",
+        ov ? @"SIM" : @"não",
+        pr ? @"SIM" : @"não"];
+    [self logStatus:msg];
+}
+
+- (void)manualMarkerTapped {
+    WriteManualMarker(@"FFOverlay_MANUAL.txt");
+    WriteManualMarker(@"FFProbe_MANUAL.txt");
+    [self logStatus:@"Markers MANUAL escritos — NÃO provam carga de dylib"];
 }
 
 - (void)logStatus:(NSString *)msg {
