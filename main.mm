@@ -20,12 +20,13 @@ static NSString *DocumentsDir(void) {
     return [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
 }
 
+// strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63: — método REAL de NSString.
+// Já insere a barra. Não passa "Documents/..." no argumento.
 static NSString *PlistPath(void) {
     return [DocumentsDir() strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:kPlistName];
 }
 
-// Recebe só o NOME do arquivo, não o caminho inteiro.
-// strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63: já coloca a barra.
+// Recebe só o nome do arquivo, não o caminho completo.
 static NSString *MarkerPath(NSString *fileName) {
     return [DocumentsDir() strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:fileName];
 }
