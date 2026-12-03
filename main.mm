@@ -24,11 +24,11 @@ static NSString *GroupDir(void) {
 }
 
 static NSString *PlistPath(void) {
-    return [GroupDir() strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:kPlistName];
+    return [GroupDir() stringByAppendingPathComponent:kPlistName];
 }
 
 static NSString *MarkerPath(NSString *fileName) {
-    return [GroupDir() strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:fileName];
+    return [GroupDir() stringByAppendingPathComponent:fileName];
 }
 
 static NSMutableDictionary *LoadConfig(void) {

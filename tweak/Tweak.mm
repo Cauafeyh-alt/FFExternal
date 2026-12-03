@@ -33,7 +33,7 @@ static NSString *GroupDir(void) {
 }
 
 static void oll_write_ok(void) {
-    NSString *path = [GroupDir() strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"FFOverlay_ok.txt"];
+    NSString *path = [GroupDir() stringByAppendingPathComponent:@"FFOverlay_ok.txt"];
     NSError *err = nil;
     BOOL ok = [@"FFOverlay carregou\n" writeToFile:path
                                        atomically:YES
@@ -139,7 +139,7 @@ static void oll_write_ok(void) {
 // Lê o plist do App Group, com fallback em /var/mobile.
 // Chaves batem exatamente com o que o FFExternal.app escreve.
 static void FFReadSharedConfig(oll::FFConfig& out) {
-    NSString *path = [GroupDir() strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:kPlistName];
+    NSString *path = [GroupDir() stringByAppendingPathComponent:kPlistName];
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
     if (!d) {
         d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/FFExternal.plist"];
