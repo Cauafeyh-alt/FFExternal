@@ -1,41 +1,42 @@
 // main.mm — FFExternal.app
-// App standalone: configura os switches e escreve markers.
+// App standalone: configura os switches e escreve no App Group.
 // A injeção em si é feita pelo TrollFools (LC_LOAD_WEAK_DYLIB).
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 
-static NSString *const kFFBundleID          = @"com.dts.freefireth";
-static NSString *const kPlistName           = @"FFExternal.plist";
-static NSString *const kKeyESP              = @"ESP";
-static NSString *const kKeyAimbot           = @"Aimbot";
-static NSString *const kKeyAimbotFOV        = @"AimbotFOV";
-static NSString *const kKeyInjectedOverlay  = @"InjectedOverlay";
+static NSString *const kAppGroupID  = @"group.com.ollie.ffexternal";
+static NSString *const kPlistName   = @"FFExternal.plist";
+
+// chaves unificadas com a overlay
+static NSString *const kKeyESP        = @"esp_box";
+static NSString *const kKeyAimbot     = @"aimbot";
+static NSString *const kKeyAimbotFOV  = @"aimbot_fov";
 
 #pragma mark - Helpers de disco
 
-static NSString *DocumentsDir(void) {
+static NSString *GroupDir(void) {
+    NSURL *url = [[NSFileManager defaultManager]
+                  containerURLForSecurityApplicationGroupIdentifier:kAppGroupID];
+    if (url) return url.path;
+    // fallback: Documents do app se App Group falhar
     return [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
 }
 
-// stringByAppendingPathComponent: — método REAL de NSString.
-// Já insere a barra. Não passa "Documents/..." no argumento.
 static NSString *PlistPath(void) {
-    return [DocumentsDir() stringByAppendingPathComponent:kPlistName];
+    return [GroupDir() strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:kPlistName];
 }
 
-// Recebe só o nome do arquivo, não o caminho completo.
 static NSString *MarkerPath(NSString *fileName) {
-    return [DocumentsDir() stringByAppendingPathComponent:fileName];
+    return [GroupDir() strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:fileName];
 }
 
 static NSMutableDictionary *LoadConfig(void) {
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:PlistPath()];
     NSMutableDictionary *m = d ? [d mutableCopy] : [NSMutableDictionary dictionary];
-    if (!m[kKeyESP])             m[kKeyESP] = @(NO);
-    if (!m[kKeyAimbot])          m[kKeyAimbot] = @(NO);
-    if (!m[kKeyAimbotFOV])       m[kKeyAimbotFOV] = @(120.0);
-    if (!m[kKeyInjectedOverlay]) m[kKeyInjectedOverlay] = @(NO);
+    if (!m[kKeyESP])       m[kKeyESP] = @(NO);
+    if (!m[kKeyAimbot])    m[kKeyAimbot] = @(NO);
+    if (!m[kKeyAimbotFOV]) m[kKeyAimbotFOV] = @(150.0);
     return m;
 }
 
@@ -51,11 +52,8 @@ static void WriteMarker(NSString *fileName) {
                         atomically:YES
                           encoding:NSUTF8StringEncoding
                              error:&err];
-    if (!ok || err) {
-        NSLog(@"[FFExternal] marker write failed (%@): %@", path, err);
-    } else {
-        NSLog(@"[FFExternal] marker written: %@", path);
-    }
+    if (!ok || err) NSLog(@"[FFExternal] marker write failed (%@): %@", path, err);
+    else            NSLog(@"[FFExternal] marker written: %@", path);
 }
 
 #pragma mark - ViewController
@@ -95,11 +93,8 @@ static void WriteMarker(NSString *fileName) {
     [scroll addSubview:header];
     y += 50;
 
-    self.espSwitch = [self addSwitchRow:@"ESP (caixas)" y:y w:w in:scroll];
-    y += 60;
-
-    self.aimSwitch = [self addSwitchRow:@"Aimbot" y:y w:w in:scroll];
-    y += 60;
+    self.espSwitch = [self addSwitchRow:@"ESP (caixas)" y:y w:w in:scroll]; y += 60;
+    self.aimSwitch = [self addSwitchRow:@"Aimbot"       y:y w:w in:scroll]; y += 60;
 
     self.fovLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 24)];
     self.fovLabel.textColor = [UIColor whiteColor];
@@ -109,8 +104,7 @@ static void WriteMarker(NSString *fileName) {
     self.fovSlider = [[UISlider alloc] initWithFrame:CGRectMake(20, y, w, 30)];
     self.fovSlider.minimumValue = 30.0;
     self.fovSlider.maximumValue = 360.0;
-    [self.fovSlider addTarget:self
-                       action:@selector(fovChanged:)
+    [self.fovSlider addTarget:self action:@selector(fovChanged:)
              forControlEvents:UIControlEventValueChanged];
     [scroll addSubview:self.fovSlider];
     y += 60;
@@ -127,7 +121,7 @@ static void WriteMarker(NSString *fileName) {
     y += 100;
 
     scroll.contentSize = CGSizeMake(self.view.bounds.size.width, y);
-    [self logStatus:@"Pronto. Configure, salve, abra o FreeFire via TrollFools."];
+    [self logStatus:[NSString stringWithFormat:@"Pronto. Plist: %@", PlistPath()]];
 }
 
 - (UISwitch *)addSwitchRow:(NSString *)label y:(CGFloat)y w:(CGFloat)w in:(UIScrollView *)scroll {
@@ -141,11 +135,8 @@ static void WriteMarker(NSString *fileName) {
     return s;
 }
 
-- (UIButton *)buttonWithTitle:(NSString *)title
-                       action:(SEL)action
-                            y:(CGFloat)y
-                            w:(CGFloat)w
-                           in:(UIScrollView *)scroll {
+- (UIButton *)buttonWithTitle:(NSString *)title action:(SEL)action
+                            y:(CGFloat)y w:(CGFloat)w in:(UIScrollView *)scroll {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     b.frame = CGRectMake(20, y, w, 44);
     [b setTitle:title forState:UIControlStateNormal];
@@ -172,7 +163,6 @@ static void WriteMarker(NSString *fileName) {
     self.config[kKeyESP]       = @(self.espSwitch.on);
     self.config[kKeyAimbot]    = @(self.aimSwitch.on);
     self.config[kKeyAimbotFOV] = @(self.fovSlider.value);
-
     BOOL ok = SaveConfig(self.config);
     NSString *msg = ok
         ? [NSString stringWithFormat:@"Salvo em %@", PlistPath()]
@@ -181,15 +171,13 @@ static void WriteMarker(NSString *fileName) {
 }
 
 - (void)markOverlay {
-    self.config[kKeyInjectedOverlay] = @(YES);
-    SaveConfig(self.config);
     WriteMarker(@"FFOverlay_ok.txt");
-    [self logStatus:@"Marker Overlay escrito em Documents/FFOverlay_ok.txt"];
+    [self logStatus:@"Marker Overlay escrito no App Group"];
 }
 
 - (void)markProbe {
     WriteMarker(@"FFProbe_ok.txt");
-    [self logStatus:@"Marker Probe escrito em Documents/FFProbe_ok.txt"];
+    [self logStatus:@"Marker Probe escrito no App Group"];
 }
 
 - (void)logStatus:(NSString *)msg {

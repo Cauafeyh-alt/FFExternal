@@ -22,5 +22,9 @@
     <true/>
     <key>com.apple.system-task-ports</key>
     <true/>
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>group.com.ollie.ffexternal</string>
+    </array>
 </dict>
 </plist>

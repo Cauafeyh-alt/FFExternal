@@ -1,3 +1,6 @@
+// tweak/Tweak.mm — overlay in-process do FreeFire
+// Config lida do App Group compartilhado com o FFExternal.app.
+
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -10,28 +13,37 @@
 
 #include "GameReader.hpp"
 
+static NSString *const kAppGroupID = @"group.com.ollie.ffexternal";
+static NSString *const kPlistName  = @"FFExternal.plist";
+
 static UIWindow *g_overlayWin = nil;
 static float g_screenW = 390.0f;
 static float g_screenH = 844.0f;
 static bool g_wrote_ok = false;
+
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
 
-static void oll_write_ok(void) {
-    FILE *f = fopen("/var/mobile/Library/Preferences/FFOverlay_ok.txt", "w");
-    if (f) {
-        fprintf(f, "FFOverlay carregou\n");
-        fclose(f);
-        chmod("/var/mobile/Library/Preferences/FFOverlay_ok.txt", 0644);
-    }
+// Container do App Group — compartilhado com FFExternal.app.
+// Fallback: /var/mobile (TrollStore sem App Group configurado).
+static NSString *GroupDir(void) {
+    NSURL *url = [[NSFileManager defaultManager]
+                  containerURLForSecurityApplicationGroupIdentifier:kAppGroupID];
+    if (url) return url.path;
+    return @"/var/mobile";
+}
 
-    @autoreleasepool {
-        NSArray<NSString *> *documentDirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        NSString *documents = documentDirs.firstObject;
-        if (documents.length > 0) {
-            NSString *marker = [NSString stringWithFormat:@"%@/FFOverlay_ok.txt", documents];
-            [@"FFOverlay carregou\n" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            chmod([marker UTF8String], 0644);
-        }
+static void oll_write_ok(void) {
+    NSString *path = [GroupDir() strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:@"FFOverlay_ok.txt"];
+    NSError *err = nil;
+    BOOL ok = [@"FFOverlay carregou\n" writeToFile:path
+                                       atomically:YES
+                                         encoding:NSUTF8StringEncoding
+                                            error:&err];
+    if (ok) {
+        chmod([path UTF8String], 0644);
+        NSLog(@"[FFOverlay] marker escrito em %@", path);
+    } else {
+        NSLog(@"[FFOverlay] marker falhou (%@): %@", path, err);
     }
 }
 
@@ -53,6 +65,7 @@ static void oll_write_ok(void) {
 }
 - (void)dealloc { [self.link invalidate]; }
 - (void)tick:(CADisplayLink *)l { [self setNeedsDisplay]; }
+
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
@@ -113,7 +126,9 @@ static void oll_write_ok(void) {
 @interface FFOverlayVC : UIViewController
 @end
 @implementation FFOverlayVC
-- (void)loadView { self.view = [[FFOverlayView alloc] initWithFrame:[UIScreen mainScreen].bounds]; }
+- (void)loadView {
+    self.view = [[FFOverlayView alloc] initWithFrame:[UIScreen mainScreen].bounds];
+}
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { return NO; }
 - (BOOL)shouldAutorotate { return YES; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
@@ -121,34 +136,23 @@ static void oll_write_ok(void) {
 }
 @end
 
-// Config lido do sandbox do FF. O FFExternal grava em dois lugares
-// (rootless + container do FF), mas só o container é garantidamente
-// acessível dentro do sandbox do FF.
+// Lê o plist do App Group, com fallback em /var/mobile.
+// Chaves batem exatamente com o que o FFExternal.app escreve.
 static void FFReadSharedConfig(oll::FFConfig& out) {
-    NSMutableArray<NSString *> *paths = [NSMutableArray array];
-
-    // 1. HOME do processo — dentro do FF, é o container do FF.
-    const char* home = getenv("HOME");
-    if (home) {
-        [paths addObject:[NSString stringWithFormat:@"%s/Documents/FFExternal.plist", home]];
-    }
-    // 2. Fallback rootless/jailbreak.
-    [paths addObject:@"/var/mobile/FFExternal.plist"];
-
-    NSDictionary *d = nil;
-    for (NSString *p in paths) {
-        d = [NSDictionary dictionaryWithContentsOfFile:p];
-        if (d) break;
+    NSString *path = [GroupDir() strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:kPlistName];
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (!d) {
+        d = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/FFExternal.plist"];
     }
     if (!d) return;
 
-    if (d[@"aimbot"])         out.aimbot       = [d[@"aimbot"] boolValue];
-    if (d[@"esp_box"])        out.esp_box      = [d[@"esp_box"] boolValue];
-    if (d[@"esp_line"])       out.esp_line     = [d[@"esp_line"] boolValue];
-    if (d[@"esp_health"])     out.esp_health   = [d[@"esp_health"] boolValue];
-    if (d[@"esp_name"])       out.esp_name     = [d[@"esp_name"] boolValue];
-    if (d[@"aimbot_fov"])     out.aimbot_fov   = [d[@"aimbot_fov"] floatValue];
-    if (d[@"aimbot_smooth"])  out.aimbot_smooth= [d[@"aimbot_smooth"] floatValue];
+    if (d[@"esp_box"])        out.esp_box       = [d[@"esp_box"] boolValue];
+    if (d[@"esp_line"])       out.esp_line      = [d[@"esp_line"] boolValue];
+    if (d[@"esp_health"])     out.esp_health    = [d[@"esp_health"] boolValue];
+    if (d[@"esp_name"])       out.esp_name      = [d[@"esp_name"] boolValue];
+    if (d[@"aimbot"])         out.aimbot        = [d[@"aimbot"] boolValue];
+    if (d[@"aimbot_fov"])     out.aimbot_fov    = [d[@"aimbot_fov"] floatValue];
+    if (d[@"aimbot_smooth"])  out.aimbot_smooth = [d[@"aimbot_smooth"] floatValue];
 }
 
 static void FFSyncConfigLoop(void) {
@@ -158,7 +162,9 @@ static void FFSyncConfigLoop(void) {
         FFReadSharedConfig(cfg);
         oll::GameReader::Instance().SetConfig(cfg);
 
-        if (!g_wrote_ok && oll::GameReader::Instance().HaveTaskPort() && !oll::GameReader::Instance().GetSnapshot().empty()) {
+        if (!g_wrote_ok
+            && oll::GameReader::Instance().HaveTaskPort()
+            && !oll::GameReader::Instance().GetSnapshot().empty()) {
             oll_write_ok();
             g_wrote_ok = true;
         }

@@ -26,10 +26,10 @@ namespace oll {
 typedef uint64_t u64;
 typedef uint32_t u32;
 
-static constexpr u64 kIl2CppArrayHeaderSize = 0x20;
+static constexpr u64 kIl2CppArrayHeaderSize [[maybe_unused]] = 0x20;
 static constexpr u64 kPlayerNameOff = 0;
 
-// Offsets dinâmicos
+// Offsets dinâmicos — só lidos/escritos sob g_stateMu.
 static u64 g_transform_off = Offsets::Player_MainCameraTransform;
 static u64 g_position_off  = Offsets::Transform_Position;
 
@@ -57,7 +57,7 @@ static std::atomic<bool> g_rotation_logged{false};
 static std::atomic<bool> g_mg_logged{false};
 static std::atomic<bool> g_global_scan_logged{false};
 
-// MUTEX: Protege g_lastAimRot, g_cached_list_addr, g_transform_off, g_position_off
+// MUTEX: protege g_lastAimRot, g_cached_list_addr, g_transform_off, g_position_off, g_last_scan_time
 static std::mutex g_stateMu;
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 static u64 g_cached_list_addr = 0;
@@ -162,7 +162,6 @@ static std::vector<Range> Regions(task_t t) {
     return out;
 }
 
-// Funções de MatchGame (mantidas)
 static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::vector<Range>& ranges) {
     if (!needle || !*needle) return 0;
     size_t nl = strlen(needle);
@@ -270,10 +269,9 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     return mg;
 }
 
-// Validação e Scanner
 static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
     if (!p || p < 0x100000000ULL) return false;
-    
+
     for (u64 poff = 0x20; poff < 0x1000; poff += 8) {
         u64 tr = 0;
         if (!Rd(t, p + poff, &tr, 8)) continue;
@@ -287,7 +285,7 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
             if (std::isinf(pos[0]) || std::isinf(pos[1]) || std::isinf(pos[2])) continue;
             if (fabsf(pos[0]) < 0.1f && fabsf(pos[1]) < 0.1f && fabsf(pos[2]) < 0.1f) continue;
             if (fabsf(pos[0]) > 2000 || fabsf(pos[1]) > 2000 || fabsf(pos[2]) > 2000) continue;
-            
+
             out_tr_off = poff;
             out_pos_off = v_off;
             return true;
@@ -298,23 +296,23 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
 
 static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off) {
     if (!listAddr || listAddr < 0x100000000ULL) return false;
-    
+
     u64 items = 0;
     u32 size = 0;
     if (!Rd(t, listAddr + 0x10, &items, 8) || items < 0x100000000ULL) return false;
     if (!Rd(t, listAddr + 0x18, &size, 4)) return false;
     if (size < 1 || size > 100) return false;
-    
+
     u64 array_data = 0;
     u32 array_max = 0;
     if (!Rd(t, items + 0x10, &array_data, 8) || array_data < 0x100000000ULL) return false;
     if (!Rd(t, items + 0x18, &array_max, 4) || array_max < size) return false;
-    
+
     int valid_count = 0;
     for (u32 i = 0; i < std::min<u32>(size, 5); ++i) {
         u64 p = 0;
         if (!Rd(t, array_data + 0x20 + i*8, &p, 8)) continue;
-        
+
         u64 tr_off = 0, pos_off = 0;
         if (IsValidPlayer(t, p, tr_off, pos_off)) {
             valid_count++;
@@ -323,6 +321,14 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
         }
     }
     return valid_count >= 2;
+}
+
+// Escreve g_transform_off/g_position_off sob g_stateMu.
+// NÃO chamar com g_stateMu já trancado (não é recursive_mutex).
+static void SetOffsetsLocked(u64 tr_off, u64 pos_off) {
+    std::lock_guard<std::mutex> lk(g_stateMu);
+    g_transform_off = tr_off;
+    g_position_off  = pos_off;
 }
 
 static u64 FindListFromMG(task_t t, u64 mg) {
@@ -337,17 +343,16 @@ static u64 FindListFromMG(task_t t, u64 mg) {
         for (u64 off = 0; off < 0x40000; off += 8) {
             u64 listAddr = 0;
             if (!Rd(t, base + off, &listAddr, 8) || listAddr < 0x100000000ULL) continue;
-            
+
             u64 tr_off = 0, pos_off = 0;
             if (ValidateList(t, listAddr, tr_off, pos_off)) {
+                SetOffsetsLocked(tr_off, pos_off);
                 if (!g_global_scan_logged.exchange(true)) {
                     char buf[256];
                     snprintf(buf, sizeof(buf), "LISTA ENCONTRADA! base+0x%llx | TransfOff=0x%llx | PosOff=0x%llx",
                         (unsigned long long)off, (unsigned long long)tr_off, (unsigned long long)pos_off);
                     grLog(buf);
                 }
-                g_transform_off = tr_off;
-                g_position_off = pos_off;
                 return listAddr;
             }
         }
@@ -378,18 +383,17 @@ static u64 FindPlayerListGlobal(task_t t) {
                 u32 size = 0;
                 memcpy(&items, buffer.data() + i + 0x10, 8);
                 memcpy(&size,  buffer.data() + i + 0x18, 4);
-                
+
                 if (size < 1 || size > 100) continue;
                 if (items < 0x100000000ULL) continue;
 
                 u64 tr_off = 0, pos_off = 0;
                 if (ValidateList(t, list_addr, tr_off, pos_off)) {
+                    SetOffsetsLocked(tr_off, pos_off);
                     char buf[256];
                     snprintf(buf, sizeof(buf), "GLOBAL: Lista em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx",
                         (unsigned long long)list_addr, size, (unsigned long long)tr_off, (unsigned long long)pos_off);
                     grLog(buf);
-                    g_transform_off = tr_off;
-                    g_position_off = pos_off;
                     return list_addr;
                 }
             }
@@ -515,19 +519,35 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     if (!listAddr) {
         listAddr = FindListFromMG(t, mg);
         if (!listAddr) {
-            // RATE LIMITING: Só varre a memória global a cada 5 segundos para não travar o jogo
-            auto now = std::chrono::steady_clock::now();
-            std::lock_guard<std::mutex> lk(g_stateMu);
-            if (std::chrono::duration_cast<std::chrono::seconds>(now - g_last_scan_time).count() >= 5) {
-                g_last_scan_time = now;
+            // Rate limit decidido fora do lock; scan executado fora do lock.
+            bool should_scan = false;
+            {
+                std::lock_guard<std::mutex> lk(g_stateMu);
+                auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::seconds>(now - g_last_scan_time).count() >= 5) {
+                    g_last_scan_time = now;
+                    should_scan = true;
+                }
+            }
+            if (should_scan) {
                 listAddr = FindPlayerListGlobal(t);
-                if (listAddr) g_cached_list_addr = listAddr;
+                if (listAddr) {
+                    std::lock_guard<std::mutex> lk(g_stateMu);
+                    g_cached_list_addr = listAddr;
+                }
             }
         } else {
             std::lock_guard<std::mutex> lk(g_stateMu);
             g_cached_list_addr = listAddr;
         }
         if (!listAddr) return 0;
+
+        // Re-lê offsets do cache (podem ter sido atualizados pela scan).
+        {
+            std::lock_guard<std::mutex> lk(g_stateMu);
+            tr_off = g_transform_off;
+            pos_off = g_position_off;
+        }
     }
 
     u64 items = 0;
@@ -598,7 +618,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         }
     }
 
-    // Local Player com mutex na leitura/escrita do cache
     {
         std::lock_guard<std::mutex> lk(g_stateMu);
         localOut = PickLocalPlayer(t, out);

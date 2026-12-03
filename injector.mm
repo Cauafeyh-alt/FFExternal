@@ -18,7 +18,6 @@
 static constexpr mach_vm_size_t kResultSlotSize = 384;
 static constexpr mach_vm_address_t kOffShutdown = 260;
 static constexpr mach_vm_address_t kOffResult   = 264;
-static constexpr mach_vm_address_t kOffIntent   = 268;
 static constexpr mach_vm_address_t kOffDying    = 272;
 
 struct ThreadArgs {
@@ -78,6 +77,7 @@ static void* resolve_sym(const char* name) {
     return sym;
 }
 
+// Flag dying (memória) — primeiro sinal, não prova definitiva.
 static bool AuxDying(task_t task, mach_vm_address_t result_slot) {
     if (!task || !result_slot) return false;
     uint32_t dying = 0;
@@ -87,6 +87,27 @@ static bool AuxDying(task_t task, mach_vm_address_t result_slot) {
         || got != 4)
         return false;
     return dying == 7;
+}
+
+// Sinal de kernel: conta threads do target via task_threads().
+// Se voltou ao baseline depois do shutdown, aux e bootstrap morreram.
+static bool GetThreadCount(task_t task, natural_t& count_out) {
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t count = 0;
+    kern_return_t kr = task_threads(task, &threads, &count);
+    if (kr != KERN_SUCCESS) return false;
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        if (threads[i] != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), threads[i]);
+        }
+    }
+    if (threads) {
+        mach_vm_deallocate(mach_task_self(),
+                           (mach_vm_address_t)(uintptr_t)threads,
+                           (mach_vm_size_t)count * sizeof(thread_act_t));
+    }
+    count_out = (natural_t)count;
+    return true;
 }
 
 int oll_inject(const char* target_proc, const char* dylib_path) {
@@ -123,6 +144,8 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     bool aux_dying_observed = false;
     bool bootstrap_terminated_ok = false;
+    natural_t n_baseline = 0;
+    bool n_baseline_valid = false;
 
     if (!target_proc || !dylib_path) { ret = -1; goto out; }
     if (dylib_path[0] != '/')       { ret = -1; goto out; }
@@ -165,6 +188,14 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     args.result_slot  = result_slot;
 
     if (mach_vm_write(task, args_struct_addr, (vm_offset_t)&args, sizeof(ThreadArgs)) != KERN_SUCCESS) { ret = -7; goto out; }
+
+    // Snapshot de threads antes do thread_create_running.
+    // Depois do shutdown, se voltou ao baseline, aux e bootstrap morreram.
+    n_baseline_valid = GetThreadCount(task, n_baseline);
+    if (n_baseline_valid) {
+        snprintf(buf, sizeof(buf), "injector: baseline threads=%u", (unsigned)n_baseline);
+        injectLog(buf);
+    }
 
     offset_thread_func = (uint64_t)oll_thread_func - (uint64_t)oll_pthread_bootstrap;
 
@@ -209,6 +240,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
+    // 1) Checa flag dying rápido (early — antes de terminar bootstrap).
     if (task != MACH_PORT_NULL && result_slot) {
         if (AuxDying(task, result_slot)) {
             aux_dying_observed = true;
@@ -217,13 +249,14 @@ out:
         }
     }
 
+    // 2) Mata o bootstrap sempre.
     if (thread != MACH_PORT_NULL) {
         kern_return_t tk = thread_terminate(thread);
         if (tk == KERN_SUCCESS) {
             bootstrap_terminated_ok = true;
             injectLog("injector: bootstrap thread_terminate OK.");
         } else {
-            snprintf(buf, sizeof(buf), "injector: thread_terminate falhou kr=%d — NÃO liberando stack.", (int)tk);
+            snprintf(buf, sizeof(buf), "injector: thread_terminate falhou kr=%d.", (int)tk);
             injectLog(buf);
         }
         usleep(50000);
@@ -231,6 +264,7 @@ out:
         thread = MACH_PORT_NULL;
     }
 
+    // 3) Sinaliza shutdown pra aux; espera flag dying.
     if (task != MACH_PORT_NULL && result_slot && !aux_dying_observed) {
         uint32_t shutdown = 1;
         mach_vm_write(task, result_slot + kOffShutdown, (vm_offset_t)&shutdown, 4);
@@ -245,27 +279,52 @@ out:
             }
         }
         if (!aux_dying_observed) {
-            injectLog("injector: aux NÃO sinalizou dying em 3s — pode estar travado em dlopen.");
+            injectLog("injector: aux não sinalizou dying em 3s.");
         }
     }
 
+    // 4) Confirmação real: task_threads() count vs baseline.
+    //    Depois do bootstrap terminate + aux exit, count deve voltar ao baseline.
+    bool aux_confirmed_dead = false;
+    if (task != MACH_PORT_NULL && n_baseline_valid) {
+        natural_t n_after = 0;
+        if (GetThreadCount(task, n_after) && n_after <= n_baseline) {
+            aux_confirmed_dead = true;
+            snprintf(buf, sizeof(buf),
+                     "injector: task_threads confirmou morte — baseline=%u após=%u.",
+                     (unsigned)n_baseline, (unsigned)n_after);
+            injectLog(buf);
+        } else {
+            snprintf(buf, sizeof(buf),
+                     "injector: task_threads incerto — baseline=%u após=%u.",
+                     (unsigned)n_baseline, (unsigned)n_after);
+            injectLog(buf);
+        }
+    }
+    // Fallback: sem baseline, confia só no flag dying.
+    if (!n_baseline_valid && aux_dying_observed) {
+        aux_confirmed_dead = true;
+        injectLog("injector: baseline indisponível — confiando no flag dying.");
+    }
+
+    // 5) Libera o que não depende do aux.
     if (task != MACH_PORT_NULL) {
         if (bootstrap_terminated_ok) {
             if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
             if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
             if (stack_addr)       mach_vm_deallocate(task, stack_addr,       stack_size);
-            if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
         } else {
-            injectLog("injector: bootstrap não confirmou morte — VAZANDO stack, path, args, pthread_t_slot.");
+            injectLog("injector: bootstrap não confirmou morte — VAZANDO stack/path/args.");
         }
 
-        if (aux_dying_observed) {
-            injectLog("injector: aux dying observado — liberando stub/result.");
-            if (stub_remote) mach_vm_deallocate(task, stub_remote, stub_size);
-            if (result_slot) mach_vm_deallocate(task, result_slot, kResultSlotSize);
+        if (aux_confirmed_dead) {
+            injectLog("injector: aux confirmada morta — liberando stub/result/pthread_slot.");
+            if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
+            if (result_slot)      mach_vm_deallocate(task, result_slot,      kResultSlotSize);
+            if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
         } else {
             snprintf(buf, sizeof(buf),
-                     "injector: aux dying NÃO observado — VAZANDO stub(%llu)+result(%llu).",
+                     "injector: aux incerta — VAZANDO stub(%llu)+result(%llu)+pthread_slot(8).",
                      (unsigned long long)stub_size, (unsigned long long)kResultSlotSize);
             injectLog(buf);
         }
@@ -273,8 +332,8 @@ out:
         mach_port_deallocate(mach_task_self(), task);
     }
 
-    snprintf(buf, sizeof(buf), "injector: retornando %d (bootstrap_ok=%d aux_dying=%d)",
-             ret, bootstrap_terminated_ok, aux_dying_observed);
+    snprintf(buf, sizeof(buf), "injector: retornando %d (bootstrap_ok=%d aux_dead=%d)",
+             ret, bootstrap_terminated_ok, aux_confirmed_dead);
     injectLog(buf);
     return ret;
 }
