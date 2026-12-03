@@ -21,7 +21,6 @@ static constexpr mach_vm_address_t kOffShutdown = 260;
 static constexpr mach_vm_address_t kOffResult   = 264;
 static constexpr mach_vm_address_t kOffDying    = 272;
 
-// args_struct: 5 campos — path, dlopen, pthread_exit, result_slot, usleep
 struct ThreadArgs {
     mach_vm_address_t path;
     mach_vm_address_t dlopen;
@@ -50,8 +49,11 @@ static void injectLog(const char *msg) {
     fclose(f);
 }
 
+// find_pid: preferência a match EXATO em kp_proc.p_comm. Se nenhum
+// exato, tenta substring e só aceita se houver exatamente UM hit.
+// Nunca retorna o próprio pid.
 static pid_t find_pid(const char* name) {
-    if (!name) return -1;
+    if (!name || !*name) return -1;
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t size = 0;
     if (sysctl(mib, 4, NULL, &size, NULL, 0) < 0) return -1;
@@ -59,13 +61,29 @@ static pid_t find_pid(const char* name) {
     if (!procs) return -1;
     if (sysctl(mib, 4, procs, &size, NULL, 0) < 0) { free(procs); return -1; }
     size_t n = size / sizeof(struct kinfo_proc);
-    pid_t pid = -1;
+    pid_t self = getpid();
+
+    pid_t exact = -1;
+    pid_t substr = -1;
+    int substrCount = 0;
+
     for (size_t i = 0; i < n; ++i) {
         const char* nm = procs[i].kp_proc.p_comm;
-        if (nm && strstr(nm, name)) { pid = procs[i].kp_proc.p_pid; break; }
+        if (!nm) continue;
+        pid_t pid = procs[i].kp_proc.p_pid;
+        if (pid == self) continue;
+        if (strcmp(nm, name) == 0 && exact < 0) {
+            exact = pid;
+        } else if (strstr(nm, name)) {
+            if (substr < 0) substr = pid;
+            substrCount++;
+        }
     }
     free(procs);
-    return pid;
+
+    if (exact > 0) return exact;
+    if (substrCount == 1 && substr > 0) return substr;
+    return -1;
 }
 
 static void* resolve_sym(const char* name) {
@@ -110,21 +128,33 @@ static bool GetThreadCount(task_t task, natural_t& count_out) {
     return true;
 }
 
-// ConfirmAuxDead — kernel-level proof that the aux thread is gone.
-// Reads pthread_t from the target's pthread_t_slot. On xnu the Darwin
-// pthread_t embeds a mach port name in its low 32 bits. Calls
-// task_threads() on the target and compares port names against that
-// value. Absence from the live list == dead. Fallback signal: target's
-// total thread count has returned to <= the pre-injection baseline.
+// ConfirmAuxDead — prova de kernel que a aux sumiu.
+//
+// Regra ESTRITA (fix do audit — evita falso positivo):
+//   confirmar SOMENTE quando as DUAS condições coexistirem por pelo menos
+//   DUAS amostras consecutivas:
+//     1. port_name (lido de pthread_t_slot) NÃO aparece em task_threads()
+//     2. count de threads <= baseline pré-injeção
+//
+// Se qualquer condição falhar, NÃO confirma — devolve false e o caller
+// prefere leak a use-after-free. Leak ~700 B é aceitável; UAF em thread
+// viva crasha o FF.
+//
+// Caso especial: port_name == 0 (pthread_t ainda não populado) NÃO é
+// prova de nada — continua polling. Só o caminho aux_never_ran marca
+// essa situação antes; se cair aqui com port_name==0, é bug de estado.
 static bool ConfirmAuxDead(task_t task,
                            mach_vm_address_t pthread_t_slot,
                            natural_t baseline_count,
                            bool baseline_valid,
                            int timeout_ms) {
     if (task == MACH_PORT_NULL || !pthread_t_slot) return false;
+    if (!baseline_valid) return false;
 
     auto start = std::chrono::steady_clock::now();
     auto deadline = start + std::chrono::milliseconds(timeout_ms);
+    int consecutive_ok = 0;
+    const int kNeededConsecutive = 2;
 
     while (true) {
         uint64_t pt = 0;
@@ -132,42 +162,43 @@ static bool ConfirmAuxDead(task_t task,
         if (mach_vm_read_overwrite(task, pthread_t_slot, 8,
                                     (mach_vm_address_t)&pt, &got) != KERN_SUCCESS
             || got != 8) {
-            return false;
-        }
-        uint32_t port_name = (uint32_t)(pt & 0xFFFFFFFFu);
+            consecutive_ok = 0;
+        } else {
+            uint32_t port_name = (uint32_t)(pt & 0xFFFFFFFFu);
 
-        bool found_in_list = false;
-        natural_t live_count = 0;
-        bool count_ok_now = false;
+            bool found_in_list = false;
+            natural_t live_count = 0;
+            bool count_ok_now = false;
 
-        thread_act_array_t threads = nullptr;
-        mach_msg_type_number_t count = 0;
-        if (task_threads(task, &threads, &count) == KERN_SUCCESS && threads) {
-            live_count = (natural_t)count;
-            count_ok_now = baseline_valid && (live_count <= baseline_count);
-            if (port_name != 0) {
-                for (mach_msg_type_number_t i = 0; i < count; ++i) {
-                    if ((uint32_t)(uintptr_t)threads[i] == port_name) {
-                        found_in_list = true;
-                    }
-                    if (threads[i] != MACH_PORT_NULL) {
-                        mach_port_deallocate(mach_task_self(), threads[i]);
+            thread_act_array_t threads = nullptr;
+            mach_msg_type_number_t count = 0;
+            if (task_threads(task, &threads, &count) == KERN_SUCCESS && threads) {
+                live_count = (natural_t)count;
+                count_ok_now = (live_count <= baseline_count);
+                if (port_name != 0) {
+                    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+                        if ((uint32_t)(uintptr_t)threads[i] == port_name) {
+                            found_in_list = true;
+                        }
+                        if (threads[i] != MACH_PORT_NULL) {
+                            mach_port_deallocate(mach_task_self(), threads[i]);
+                        }
                     }
                 }
+                mach_vm_deallocate(mach_task_self(),
+                                   (mach_vm_address_t)(uintptr_t)threads,
+                                   (mach_vm_size_t)count * sizeof(thread_act_t));
             }
-            mach_vm_deallocate(mach_task_self(),
-                               (mach_vm_address_t)(uintptr_t)threads,
-                               (mach_vm_size_t)count * sizeof(thread_act_t));
-        }
 
-        if (port_name == 0) {
-            // pthread_t ainda não populado — só aceita confirmação por contagem
-            if (count_ok_now) return true;
-        } else {
-            // port_name válido: ausência da lista é prova direta
-            if (!found_in_list) return true;
-            // port_name vivo mas count voltou ao baseline: aceita como sinal
-            if (count_ok_now) return true;
+            // ESTRITO: port tem que estar populado E sumido da lista E
+            // count tem que ter voltado ao baseline. Count-drop sozinho
+            // não confirma (é o bug que o audit apontou).
+            if (port_name != 0 && !found_in_list && count_ok_now) {
+                consecutive_ok++;
+                if (consecutive_ok >= kNeededConsecutive) return true;
+            } else {
+                consecutive_ok = 0;
+            }
         }
 
         if (std::chrono::steady_clock::now() >= deadline) return false;
@@ -305,8 +336,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    // Fail-path de pthread_create: aux nunca rodou. Não há thread para
-    // confirmar morte — bootstrap é a única viva. Termina e libera tudo.
     const bool aux_never_ran = (ret == -15);
 
     if (task != MACH_PORT_NULL && result_slot && !aux_never_ran) {
@@ -349,16 +378,14 @@ out:
         }
     }
 
-    // Confirmação por thread_info via task_threads (kernel-level, não flag).
     if (aux_never_ran) {
-        // aux nunca rodou — nada a confirmar, nada a vazar
         aux_confirmed_dead = true;
         injectLog("injector: pthread_create falhou antes do aux — cleanup total.");
     } else if (task != MACH_PORT_NULL && aux_dying_observed) {
-        if (ConfirmAuxDead(task, pthread_t_slot, n_baseline, n_baseline_valid, 3000)) {
+        if (ConfirmAuxDead(task, pthread_t_slot, n_baseline, n_baseline_valid, 5000)) {
             aux_confirmed_dead = true;
             snprintf(buf, sizeof(buf),
-                     "injector: thread_info confirm — aux morta (baseline=%u).",
+                     "injector: thread_info confirm (port ausente + count<=baseline).",
                      (unsigned)n_baseline);
             injectLog(buf);
         } else {

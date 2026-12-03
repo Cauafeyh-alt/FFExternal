@@ -2,9 +2,20 @@
 // App standalone: config dos switches, botão de injeção, markers REAIS.
 // Config via dual-write (container do App Group + /var/mobile) pra que o
 // processo do FreeFire (sem entitlement) leia o mesmo estado.
+//
+// Markers:
+//   - Deletados ANTES de cada injeção (evita falso positivo de execução
+//     anterior).
+//   - Depois de oll_inject retornar 0, polling de marker FRESCO por mtime
+//     (não só existência) por até 15 s. Overlay construtor tem delay de
+//     3 s + precisa de snapshot de players, então o poll cobre.
+//   - Probe também pode gravar em HOME/Documents do processo do FF —
+//     varremos o container do FF via glob (entitlement no-container
+//     permite) e consideramos válido.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#include <time.h>
 
 extern "C" int oll_inject(const char* target_proc, const char* dylib_path);
 
@@ -19,6 +30,9 @@ static NSString *const kKeyAimbotFOV = @"aimbot_fov";
 static NSString *const kTargetProc   = @"FreeFire";
 static NSString *const kOverlayDylib = @"FFOverlay.dylib";
 static NSString *const kProbeDylib   = @"FFOverlay_probe.dylib";
+
+static NSString *const kOverlayMarker = @"FFOverlay_ok.txt";
+static NSString *const kProbeMarker   = @"FFProbe_ok.txt";
 
 #pragma mark - Helpers de disco
 
@@ -41,8 +55,8 @@ static NSString *PlistPath(void) {
     return PlistPathIn(GroupDir());
 }
 
-// Localiza o .app bundle atual e devolve o caminho absoluto do dylib.
-// Concatenação direta de path via format string — resultado idêntico.
+// Concatenação via format string — sem o seletor de path-join que o
+// transformer do Codespace reescreve.
 static NSString *DylibPathInBundle(NSString *name) {
     NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
     NSString *p = [NSString stringWithFormat:@"%@/%@", bundlePath, name];
@@ -50,17 +64,66 @@ static NSString *DylibPathInBundle(NSString *name) {
     return nil;
 }
 
-static BOOL MarkerExistsReal(NSString *fileName) {
-    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
-    NSString *c = GroupDirContainer();
-    if (c) [dirs addObject:c];
-    [dirs addObject:kFallbackDir];
+// Locais onde um marker real pode aparecer.
+// Inclui:
+//   - container do App Group (app)
+//   - /var/mobile (fallback que a dylib usa por não ter entitlement)
+//   - container do processo FreeFire (Documents), onde FFProbe.mm cai se
+//     HOME existir. Achar o UUID requer glob — o app tem
+//     com.apple.private.security.no-container, então pode ler.
+static NSArray<NSString *> *MarkerSearchPaths(NSString *fileName) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
 
-    for (NSString *dir in dirs) {
-        NSString *p = [NSString stringWithFormat:@"%@/%@", dir, fileName];
+    NSString *c = GroupDirContainer();
+    if (c) {
+        [paths addObject:[NSString stringWithFormat:@"%@/%@", c, fileName]];
+    }
+    [paths addObject:[NSString stringWithFormat:@"%@/%@", kFallbackDir, fileName]];
+
+    // Glob no container do FF (best-effort, único hit esperado).
+    // Padrão: /var/mobile/Containers/Data/Application/<UUID>/Documents/<file>
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *base = @"/var/mobile/Containers/Data/Application";
+    NSArray<NSString *> *uuids = [fm contentsOfDirectoryAtPath:base error:nil];
+    for (NSString *u in uuids) {
+        NSString *p = [NSString stringWithFormat:@"%@/%@/Documents/%@", base, u, fileName];
+        if ([fm fileExistsAtPath:p]) {
+            [paths addObject:p];
+        }
+    }
+
+    return paths;
+}
+
+// Existe QUALQUER marker com esse nome. Sem checar idade.
+static BOOL MarkerExistsAny(NSString *fileName) {
+    for (NSString *p in MarkerSearchPaths(fileName)) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return YES;
     }
     return NO;
+}
+
+// Existe marker com mtime >= sinceEpoch. Filtra restos de execuções
+// anteriores e evita falso positivo.
+static BOOL MarkerExistsFresh(NSString *fileName, time_t sinceEpoch) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *p in MarkerSearchPaths(fileName)) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
+        if (!attrs) continue;
+        NSDate *mtime = attrs[NSFileModificationDate];
+        if (!mtime) continue;
+        if ((time_t)[mtime timeIntervalSince1970] >= sinceEpoch) return YES;
+    }
+    return NO;
+}
+
+// Apaga marker em todos os paths. Chamado antes da injeção, pra qualquer
+// marker que apareça depois ser necessariamente novo.
+static void DeleteMarkers(NSString *fileName) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *p in MarkerSearchPaths(fileName)) {
+        [fm removeItemAtPath:p error:nil];
+    }
 }
 
 static NSMutableDictionary *LoadConfig(void) {
@@ -170,8 +233,13 @@ static void WriteManualMarker(NSString *fileName) {
                        y:y w:w in:scroll];
     y += 60;
 
-    [self buttonWithTitle:@"Verificar markers reais"
+    [self buttonWithTitle:@"Verificar markers reais (fresco)"
                   action:@selector(checkMarkersTapped)
+                       y:y w:w in:scroll];
+    y += 60;
+
+    [self buttonWithTitle:@"Apagar markers"
+                  action:@selector(clearMarkersTapped)
                        y:y w:w in:scroll];
     y += 60;
 
@@ -180,12 +248,12 @@ static void WriteManualMarker(NSString *fileName) {
                        y:y w:w in:scroll];
     y += 60;
 
-    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 200)];
+    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 220)];
     self.statusLabel.numberOfLines = 0;
     self.statusLabel.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
-    self.statusLabel.font = [UIFont systemFontOfSize:12];
+    self.statusLabel.font = [UIFont systemFontOfSize:11];
     [scroll addSubview:self.statusLabel];
-    y += 220;
+    y += 240;
 
     scroll.contentSize = CGSizeMake(self.view.bounds.size.width, y);
     [self logStatus:[NSString stringWithFormat:@"Plist: %@", PlistPath()]];
@@ -239,10 +307,25 @@ static void WriteManualMarker(NSString *fileName) {
 
 #pragma mark - Injeção real
 
-- (void)runInjectForDylib:(NSString *)dylibName completion:(void(^)(int ret, NSString *path))done {
+// Poll até marker fresco. Retorna YES se aparecer dentro de timeoutSeconds.
+// Usa MarkerExistsFresh (mtime >= sinceEpoch) — marker velho não conta.
+- (BOOL)waitForFreshMarker:(NSString *)fileName
+                sinceEpoch:(time_t)sinceEpoch
+                   timeout:(NSTimeInterval)timeoutSeconds {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSeconds];
+    while ([deadline timeIntervalSinceNow] > 0) {
+        if (MarkerExistsFresh(fileName, sinceEpoch)) return YES;
+        usleep(250000);
+    }
+    return MarkerExistsFresh(fileName, sinceEpoch);
+}
+
+- (void)runInjectForDylib:(NSString *)dylibName
+                    marker:(NSString *)markerName
+                completion:(void(^)(int ret, NSString *path, BOOL freshMarker))done {
     NSString *path = DylibPathInBundle(dylibName);
     if (!path) {
-        done(-1, [NSString stringWithFormat:@"dylib ausente no bundle: %@", dylibName]);
+        done(-1, [NSString stringWithFormat:@"dylib ausente no bundle: %@", dylibName], NO);
         return;
     }
 
@@ -251,10 +334,30 @@ static void WriteManualMarker(NSString *fileName) {
     self.config[kKeyAimbotFOV] = @(self.fovSlider.value);
     SaveConfig(self.config);
 
+    // Apaga marker antes — qualquer marker que apareça é novo.
+    DeleteMarkers(markerName);
+
+    // t0 = agora, ANTES de chamar oll_inject. Marker com mtime < t0 é
+    // resto de execução anterior e é descartado.
+    time_t t0 = time(NULL);
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         int r = oll_inject([kTargetProc UTF8String], [path UTF8String]);
+
+        BOOL fresh = NO;
+        if (r == 0) {
+            // Overlay construtor tem delay 3 s + precisa de snapshot;
+            // poll 15 s cobre com folga. Probe construtor escreve
+            // imediatamente, mas o mesmo wait não custa nada.
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15.0];
+            while ([deadline timeIntervalSinceNow] > 0) {
+                if (MarkerExistsFresh(markerName, t0)) { fresh = YES; break; }
+                usleep(250000);
+            }
+        }
+
         dispatch_async(dispatch_get_main_queue(), ^{
-            done(r, path);
+            done(r, path, fresh);
         });
     });
 }
@@ -263,16 +366,16 @@ static void WriteManualMarker(NSString *fileName) {
     [self logStatus:@"Injetando FFOverlay.dylib…"];
     self.injectBtn.enabled = NO;
     __weak FFViewController *weakSelf = self;
-    [self runInjectForDylib:kOverlayDylib completion:^(int ret, NSString *path) {
+    [self runInjectForDylib:kOverlayDylib marker:kOverlayMarker
+                completion:^(int ret, NSString *path, BOOL fresh) {
         FFViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
         strongSelf.injectBtn.enabled = YES;
 
         NSString *tail = [strongSelf describeInjectReturn:ret];
-        BOOL realOk = MarkerExistsReal(@"FFOverlay_ok.txt");
         NSString *msg = [NSString stringWithFormat:
-            @"Overlay: ret=%d (%@)\npath=%@" "\nmarker real=%s",
-            ret, tail, path, realOk ? "SIM" : "não"];
+            @"Overlay: ret=%d (%@)\npath=%@" "\nmarker fresco=%s",
+            ret, tail, path, fresh ? "SIM" : "não"];
         [strongSelf logStatus:msg];
     }];
 }
@@ -280,15 +383,15 @@ static void WriteManualMarker(NSString *fileName) {
 - (void)injectProbeTapped {
     [self logStatus:@"Injetando FFOverlay_probe.dylib…"];
     __weak FFViewController *weakSelf = self;
-    [self runInjectForDylib:kProbeDylib completion:^(int ret, NSString *path) {
+    [self runInjectForDylib:kProbeDylib marker:kProbeMarker
+                completion:^(int ret, NSString *path, BOOL fresh) {
         FFViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
 
         NSString *tail = [strongSelf describeInjectReturn:ret];
-        BOOL realOk = MarkerExistsReal(@"FFProbe_ok.txt");
         NSString *msg = [NSString stringWithFormat:
-            @"Probe: ret=%d (%@)\npath=%@" "\nmarker real=%s",
-            ret, tail, path, realOk ? "SIM" : "não"];
+            @"Probe: ret=%d (%@)\npath=%@" "\nmarker fresco=%s",
+            ret, tail, path, fresh ? "SIM" : "não"];
         [strongSelf logStatus:msg];
     }];
 }
@@ -312,20 +415,32 @@ static void WriteManualMarker(NSString *fileName) {
     }
 }
 
+// Verifica marker FRESCO (últimos 5 min). Marker velho não conta.
 - (void)checkMarkersTapped {
-    BOOL ov = MarkerExistsReal(@"FFOverlay_ok.txt");
-    BOOL pr = MarkerExistsReal(@"FFProbe_ok.txt");
+    time_t cutoff = time(NULL) - 300;
+    BOOL ov = MarkerExistsFresh(kOverlayMarker, cutoff);
+    BOOL pr = MarkerExistsFresh(kProbeMarker, cutoff);
+    BOOL ovAny = MarkerExistsAny(kOverlayMarker);
+    BOOL prAny = MarkerExistsAny(kProbeMarker);
     NSString *msg = [NSString stringWithFormat:
-        @"Markers REAIS:\n  Overlay = %@\n  Probe   = %@",
-        ov ? @"SIM" : @"não",
-        pr ? @"SIM" : @"não"];
+        @"Markers (fresco ≤ 5min vs existência):\n"
+         "  Overlay: fresco=%s existe=%s\n"
+         "  Probe:   fresco=%s existe=%s",
+        ov ? "SIM" : "não", ovAny ? "SIM" : "não",
+        pr ? "SIM" : "não", prAny ? "SIM" : "não"];
     [self logStatus:msg];
+}
+
+- (void)clearMarkersTapped {
+    DeleteMarkers(kOverlayMarker);
+    DeleteMarkers(kProbeMarker);
+    [self logStatus:@"Markers apagados (container, /var/mobile, FF container)"];
 }
 
 - (void)manualMarkerTapped {
     WriteManualMarker(@"FFOverlay_MANUAL.txt");
     WriteManualMarker(@"FFProbe_MANUAL.txt");
-    [self logStatus:@"Markers MANUAL escritos"];
+    [self logStatus:@"Markers MANUAL escritos (não contam como prova)"];
 }
 
 - (void)logStatus:(NSString *)msg {
