@@ -50,6 +50,7 @@ static NSString *PlistPath(void) {
 }
 
 // Localiza o .app bundle atual e devolve o caminho absoluto do dylib.
+// Usa strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63 — API padrão, sem helper de ofuscação.
 static NSString *DylibPathInBundle(NSString *name) {
     NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
     NSString *p = [bundlePath strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63:name];
