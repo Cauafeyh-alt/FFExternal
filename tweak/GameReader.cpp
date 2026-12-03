@@ -27,7 +27,15 @@ typedef uint64_t u64;
 typedef uint32_t u32;
 
 static constexpr u64 kIl2CppArrayHeaderSize [[maybe_unused]] = 0x20;
-static constexpr u64 kPlayerNameOff = 0;
+
+// ESP name: offset do campo NSString*/char* dentro do player é
+// desconhecido e varia por versão. Em vez de hardcoded (=0), resolvemos
+// em runtime com o mesmo padrão dos outros offsets. Varre os candidatos
+// 0x20..0x300 (step 8), lê um qword, tenta ler uma string ASCII/UTF-8 de
+// 2..24 bytes imprimíveis. Se 2+ players do mesmo dump apontam pra
+// candidatos com o MESMO offset válido, cacheia. Assim que
+// g_name_off.load() != 0, a leitura de nome no WalkPlayers funciona.
+static std::atomic<u64> g_name_off{0};
 
 // Offsets dinâmicos — só lidos/escritos sob g_stateMu.
 static u64 g_transform_off = Offsets::Player_MainCameraTransform;
@@ -56,6 +64,7 @@ static pid_t  g_pid  = -1;
 static std::atomic<bool> g_rotation_logged{false};
 static std::atomic<bool> g_mg_logged{false};
 static std::atomic<bool> g_global_scan_logged{false};
+static std::atomic<bool> g_name_scan_logged{false};
 
 // MUTEX: protege g_lastAimRot, g_cached_list_addr, g_transform_off, g_position_off, g_last_scan_time
 static std::mutex g_stateMu;
@@ -294,7 +303,58 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
     return false;
 }
 
-static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off) {
+// TryResolveNameOffset — testa se p+off contém um ponteiro para uma string
+// ASCII/UTF-8 de 2..24 bytes imprimíveis. Retorna true + preenche out_off.
+static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* out_str, size_t cap) {
+    if (!playerAddr || playerAddr < 0x100000000ULL) return false;
+    for (u64 off = 0x20; off <= 0x300; off += 8) {
+        u64 strPtr = 0;
+        if (!Rd(t, playerAddr + off, &strPtr, 8)) continue;
+        if (strPtr < 0x100000000ULL) continue;
+        char tmp[32] = {0};
+        if (!ReadCString(t, strPtr, tmp, sizeof(tmp))) continue;
+        out_off = off;
+        if (out_str && cap) {
+            size_t n = strnlen(tmp, sizeof(tmp));
+            if (n >= cap) n = cap - 1;
+            memcpy(out_str, tmp, n);
+            out_str[n] = 0;
+        }
+        return true;
+    }
+    return false;
+}
+
+// ResolveNameOffsetForList — pega os primeiros 3 players da lista, para
+// cada um resolve um candidato de nome. Se 2+ concordam no mesmo offset,
+// cacheia em g_name_off.
+static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAddrs) {
+    if (g_name_off.load() != 0) return;
+    std::unordered_map<u64, int> votes;
+    for (size_t i = 0; i < playerAddrs.size() && i < 3; ++i) {
+        u64 off = 0;
+        if (TryResolveNameOffset(t, playerAddrs[i], off, nullptr, 0)) {
+            votes[off]++;
+        }
+    }
+    u64 bestOff = 0;
+    int bestVotes = 0;
+    for (auto& kv : votes) {
+        if (kv.second > bestVotes) { bestVotes = kv.second; bestOff = kv.first; }
+    }
+    if (bestVotes >= 2) {
+        g_name_off.store(bestOff);
+        if (!g_name_scan_logged.exchange(true)) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "NAME OFF resolvido: 0x%llx (votos=%d)",
+                     (unsigned long long)bestOff, bestVotes);
+            grLog(buf);
+        }
+    }
+}
+
+static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off,
+                         std::vector<u64>* out_players) {
     if (!listAddr || listAddr < 0x100000000ULL) return false;
 
     u64 items = 0;
@@ -309,9 +369,11 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
     if (!Rd(t, items + 0x18, &array_max, 4) || array_max < size) return false;
 
     int valid_count = 0;
+    if (out_players) out_players->clear();
     for (u32 i = 0; i < std::min<u32>(size, 5); ++i) {
         u64 p = 0;
         if (!Rd(t, array_data + 0x20 + i*8, &p, 8)) continue;
+        if (out_players) out_players->push_back(p);
 
         u64 tr_off = 0, pos_off = 0;
         if (IsValidPlayer(t, p, tr_off, pos_off)) {
@@ -345,8 +407,10 @@ static u64 FindListFromMG(task_t t, u64 mg) {
             if (!Rd(t, base + off, &listAddr, 8) || listAddr < 0x100000000ULL) continue;
 
             u64 tr_off = 0, pos_off = 0;
-            if (ValidateList(t, listAddr, tr_off, pos_off)) {
+            std::vector<u64> players;
+            if (ValidateList(t, listAddr, tr_off, pos_off, &players)) {
                 SetOffsetsLocked(tr_off, pos_off);
+                if (!players.empty()) ResolveNameOffsetForList(t, players);
                 if (!g_global_scan_logged.exchange(true)) {
                     char buf[256];
                     snprintf(buf, sizeof(buf), "LISTA ENCONTRADA! base+0x%llx | TransfOff=0x%llx | PosOff=0x%llx",
@@ -388,8 +452,10 @@ static u64 FindPlayerListGlobal(task_t t) {
                 if (items < 0x100000000ULL) continue;
 
                 u64 tr_off = 0, pos_off = 0;
-                if (ValidateList(t, list_addr, tr_off, pos_off)) {
+                std::vector<u64> players;
+                if (ValidateList(t, list_addr, tr_off, pos_off, &players)) {
                     SetOffsetsLocked(tr_off, pos_off);
+                    if (!players.empty()) ResolveNameOffsetForList(t, players);
                     char buf[256];
                     snprintf(buf, sizeof(buf), "GLOBAL: Lista em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx",
                         (unsigned long long)list_addr, size, (unsigned long long)tr_off, (unsigned long long)pos_off);
@@ -571,6 +637,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
 
     int lastIsQuat = -1;
     int valid_count = 0;
+    u64 name_off = g_name_off.load();
 
     for (u32 i = 0; i < cnt; ++i) {
         u64 p = 0;
@@ -597,9 +664,9 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
 
         ReadHealth(t, p, pr.health);
 
-        if (kPlayerNameOff) {
+        if (name_off) {
             u64 namePtr = 0;
-            if (Rd(t, p + kPlayerNameOff, &namePtr, 8)) {
+            if (Rd(t, p + name_off, &namePtr, 8)) {
                 ReadCString(t, namePtr, pr.name, sizeof(pr.name));
             }
         }

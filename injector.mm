@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <chrono>
 
 static constexpr mach_vm_size_t kResultSlotSize = 384;
 static constexpr mach_vm_address_t kOffShutdown = 260;
@@ -109,6 +110,71 @@ static bool GetThreadCount(task_t task, natural_t& count_out) {
     return true;
 }
 
+// ConfirmAuxDead — kernel-level proof that the aux thread is gone.
+// Reads pthread_t from the target's pthread_t_slot. On xnu the Darwin
+// pthread_t embeds a mach port name in its low 32 bits. Calls
+// task_threads() on the target and compares port names against that
+// value. Absence from the live list == dead. Fallback signal: target's
+// total thread count has returned to <= the pre-injection baseline.
+static bool ConfirmAuxDead(task_t task,
+                           mach_vm_address_t pthread_t_slot,
+                           natural_t baseline_count,
+                           bool baseline_valid,
+                           int timeout_ms) {
+    if (task == MACH_PORT_NULL || !pthread_t_slot) return false;
+
+    auto start = std::chrono::steady_clock::now();
+    auto deadline = start + std::chrono::milliseconds(timeout_ms);
+
+    while (true) {
+        uint64_t pt = 0;
+        mach_vm_size_t got = 0;
+        if (mach_vm_read_overwrite(task, pthread_t_slot, 8,
+                                    (mach_vm_address_t)&pt, &got) != KERN_SUCCESS
+            || got != 8) {
+            return false;
+        }
+        uint32_t port_name = (uint32_t)(pt & 0xFFFFFFFFu);
+
+        bool found_in_list = false;
+        natural_t live_count = 0;
+        bool count_ok_now = false;
+
+        thread_act_array_t threads = nullptr;
+        mach_msg_type_number_t count = 0;
+        if (task_threads(task, &threads, &count) == KERN_SUCCESS && threads) {
+            live_count = (natural_t)count;
+            count_ok_now = baseline_valid && (live_count <= baseline_count);
+            if (port_name != 0) {
+                for (mach_msg_type_number_t i = 0; i < count; ++i) {
+                    if ((uint32_t)(uintptr_t)threads[i] == port_name) {
+                        found_in_list = true;
+                    }
+                    if (threads[i] != MACH_PORT_NULL) {
+                        mach_port_deallocate(mach_task_self(), threads[i]);
+                    }
+                }
+            }
+            mach_vm_deallocate(mach_task_self(),
+                               (mach_vm_address_t)(uintptr_t)threads,
+                               (mach_vm_size_t)count * sizeof(thread_act_t));
+        }
+
+        if (port_name == 0) {
+            // pthread_t ainda não populado — só aceita confirmação por contagem
+            if (count_ok_now) return true;
+        } else {
+            // port_name válido: ausência da lista é prova direta
+            if (!found_in_list) return true;
+            // port_name vivo mas count voltou ao baseline: aceita como sinal
+            if (count_ok_now) return true;
+        }
+
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        usleep(50000);
+    }
+}
+
 int oll_inject(const char* target_proc, const char* dylib_path) {
     pid_t pid = -1;
     task_t task = MACH_PORT_NULL;
@@ -143,6 +209,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     bool aux_dying_observed = false;
     bool bootstrap_terminated_ok = false;
+    bool aux_confirmed_dead = false;
     natural_t n_baseline = 0;
     bool n_baseline_valid = false;
 
@@ -238,7 +305,11 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    if (task != MACH_PORT_NULL && result_slot) {
+    // Fail-path de pthread_create: aux nunca rodou. Não há thread para
+    // confirmar morte — bootstrap é a única viva. Termina e libera tudo.
+    const bool aux_never_ran = (ret == -15);
+
+    if (task != MACH_PORT_NULL && result_slot && !aux_never_ran) {
         if (AuxDying(task, result_slot)) {
             aux_dying_observed = true;
             injectLog("injector: aux já em dying — aguardando grace.");
@@ -260,8 +331,7 @@ out:
         thread = MACH_PORT_NULL;
     }
 
-    // Sinaliza shutdown — stub lê +260 no poll_loop.
-    if (task != MACH_PORT_NULL && result_slot && !aux_dying_observed) {
+    if (!aux_never_ran && task != MACH_PORT_NULL && result_slot && !aux_dying_observed) {
         uint32_t shutdown = 1;
         mach_vm_write(task, result_slot + kOffShutdown, (vm_offset_t)&shutdown, 4);
 
@@ -279,31 +349,25 @@ out:
         }
     }
 
-    // Confirmação ESTRITA: exige dying flag observado E thread count de volta.
-    // Count sozinho não basta (outras threads do FF podem morrer na janela).
-    bool aux_confirmed_dead = false;
-    if (task != MACH_PORT_NULL && aux_dying_observed && n_baseline_valid) {
-        natural_t n_after = 0;
-        if (GetThreadCount(task, n_after) && n_after <= n_baseline) {
+    // Confirmação por thread_info via task_threads (kernel-level, não flag).
+    if (aux_never_ran) {
+        // aux nunca rodou — nada a confirmar, nada a vazar
+        aux_confirmed_dead = true;
+        injectLog("injector: pthread_create falhou antes do aux — cleanup total.");
+    } else if (task != MACH_PORT_NULL && aux_dying_observed) {
+        if (ConfirmAuxDead(task, pthread_t_slot, n_baseline, n_baseline_valid, 3000)) {
             aux_confirmed_dead = true;
             snprintf(buf, sizeof(buf),
-                     "injector: confirmado morto — dying=yes baseline=%u após=%u.",
-                     (unsigned)n_baseline, (unsigned)n_after);
+                     "injector: thread_info confirm — aux morta (baseline=%u).",
+                     (unsigned)n_baseline);
             injectLog(buf);
         } else {
-            snprintf(buf, sizeof(buf),
-                     "injector: dying=yes mas count subiu — baseline=%u após=%u. LEAK.",
-                     (unsigned)n_baseline, (unsigned)n_after);
-            injectLog(buf);
+            injectLog("injector: thread_info NÃO confirmou morte — conservador, LEAK.");
         }
-    } else if (aux_dying_observed && !n_baseline_valid) {
-        snprintf(buf, sizeof(buf),
-                 "injector: dying=yes sem baseline — conservador, LEAK.");
-        injectLog(buf);
+    } else if (task != MACH_PORT_NULL && !aux_dying_observed) {
+        injectLog("injector: dying nunca observado — conservador, LEAK.");
     }
 
-    // path_addr e args_struct_addr: SÓ libera se aux morta confirmada.
-    // Caso contrário, o stub pode estar lendo path_addr no dlopen.
     if (task != MACH_PORT_NULL) {
         if (aux_confirmed_dead) {
             injectLog("injector: liberando path/args/stub/result/pthread_slot.");

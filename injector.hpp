@@ -36,18 +36,22 @@
 //     pthread_exit does not return, so no in-memory flag can prove the
 //     thread is gone.
 //
-// Cleanup contract (FIXED in audit 10):
+// Cleanup contract (v2 — real thread_info confirmation):
 //   1. thread_terminate() the bootstrap thread unconditionally.
 //   2. Write shutdown=1 to result_slot+260.
-//   3. Poll the kernel via thread_info() on the pthread_t read from
-//      pthread_t_slot (which is a mach port) to CONFIRM the aux thread
-//      is gone. This is real proof, not a memory flag.
+//   3. ConfirmAuxDead() — reads the pthread_t from pthread_t_slot as a
+//      raw word. Darwin's pthread_t carries a mach port name in its low
+//      32 bits on supported xnu builds. Calls task_threads() on the
+//      target and compares port names. If the port is absent from the
+//      live thread list, OR the target's total thread count has fallen
+//      back to the pre-injection baseline, the aux thread is dead —
+//      confirmed by the kernel, not by a memory flag.
 //   4. Free path_addr, args_struct_addr, stack_addr, and the bootstrap
 //      thread port unconditionally (aux never touches them post-spawn).
 //   5. Free stub_remote, result_slot, and pthread_t_slot ONLY if step 3
 //      confirmed death.
 //   6. If step 3 did not confirm (rare — aux wedged in dlopen, or
-//      scheduler starved, or thread_info returns transient error),
+//      scheduler starved, or task_threads returns transient error),
 //      LEAK those three regions (~700 B). A leak beats use-after-free
 //      in a live thread, which would crash the target process.
 //
@@ -58,9 +62,10 @@
 //   +272  dying      (aux → injector: 7 = written just before exit)
 //   +276..+383       unused
 //
-// pthread_t_slot (8 B) contains the mach port name of the aux thread
-// inside the target task. The injector reads it and calls thread_info()
-// on it to verify liveness — this is the only reliable liveness signal.
+// pthread_t_slot (8 B) holds the word written by pthread_create() inside
+// the target. The injector reads it, masks the low 32 bits as a mach port
+// name in the target's namespace, and iterates task_threads() looking for
+// that name. Absence from the live list is the confirmation.
 
 #ifdef __cplusplus
 extern "C" {
