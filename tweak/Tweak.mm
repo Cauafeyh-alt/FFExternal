@@ -1,10 +1,4 @@
 // tweak/Tweak.mm — overlay in-process do FreeFire
-// Config via NSFileManager/NSPathUtilities.
-//
-// Correções:
-//   - UIWindowScene (iOS 13+) para o overlay aparecer de fato.
-//   - Polling do config inalterado.
-//   - Marker só depois de snapshot.
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -15,6 +9,7 @@
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
 
 #include "GameReader.hpp"
 
@@ -26,8 +21,27 @@ static UIWindow *g_overlayWin = nil;
 static float g_screenW = 390.0f;
 static float g_screenH = 844.0f;
 static bool g_wrote_ok = false;
+static bool g_logged_empty = false;
 
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
+
+static void tweakLog(const char* fmt, ...) {
+    const char* home = getenv("HOME");
+    if (!home) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Documents/onInject.log", home);
+    FILE* f = fopen(path, "a");
+    if (f) { 
+        fprintf(f, "[Tweak] ");
+        va_list args;
+        va_start(args, fmt);
+        vfprintf(f, fmt, args);
+        va_end(args);
+        fprintf(f, "\n");
+        fflush(f); 
+        fclose(f); 
+    }
+}
 
 static NSString *GroupDir(void) {
     NSURL *url = [[NSFileManager defaultManager]
@@ -49,8 +63,6 @@ static void oll_write_ok(void) {
                               encoding:NSUTF8StringEncoding
                                  error:&err];
         if (ok) chmod([paths[i] UTF8String], 0644);
-        NSLog(@"[FFOverlay] marker %s em %@ (%@)",
-              ok ? "OK" : "FALHOU", paths[i], err ?: @"-");
     }
 }
 
@@ -80,6 +92,19 @@ static void oll_write_ok(void) {
     oll::FFConfig cfg = oll::GameReader::Instance().GetConfig();
     auto snap = oll::GameReader::Instance().GetSnapshot();
 
+    if (snap.empty()) {
+        if (!g_logged_empty) {
+            tweakLog("HUD: Snapshot VAZIO. Nada pra desenhar (Local Player não achado?).");
+            g_logged_empty = true;
+        }
+        return;
+    } else {
+        if (g_logged_empty) {
+            tweakLog("HUD: Snapshot populado! Desenhando %zu alvos.", snap.size());
+            g_logged_empty = false;
+        }
+    }
+
     UIFont *font = [UIFont boldSystemFontOfSize:11];
     NSDictionary *attrs = @{
         NSFontAttributeName: font,
@@ -102,29 +127,6 @@ static void oll_write_ok(void) {
             CGContextSetStrokeColorWithColor(ctx, bc.CGColor);
             CGContextSetLineWidth(ctx, 1.5);
             CGContextStrokeRect(ctx, CGRectMake(x, y, w, h));
-
-            if (cfg.esp_health && e.health >= 0.0f) {
-                CGFloat p = MAX(0.0f, MIN(1.0f, e.health / 100.0f));
-                CGFloat bw = 3.0, bh = h * p;
-                CGFloat bx = x - bw - 2, by = y + (h - bh);
-                CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
-                CGContextFillRect(ctx, CGRectMake(bx, y, bw, h));
-                UIColor *hp = [UIColor colorWithRed:(1.0f-p) green:p blue:0.0 alpha:1.0];
-                CGContextSetFillColorWithColor(ctx, hp.CGColor);
-                CGContextFillRect(ctx, CGRectMake(bx, by, bw, bh));
-            }
-        }
-        if (cfg.esp_line) {
-            CGContextSetStrokeColorWithColor(ctx,
-                [UIColor colorWithRed:1.0 green:0.0 blue:1.0 alpha:0.8].CGColor);
-            CGContextSetLineWidth(ctx, 1.0);
-            CGContextMoveToPoint(ctx, e.head_x, e.head_y);
-            CGContextAddLineToPoint(ctx, e.screen_x, e.screen_y);
-            CGContextStrokePath(ctx);
-        }
-        if (cfg.esp_name && e.name[0]) {
-            NSString *s = [NSString stringWithUTF8String:e.name];
-            if (s) [s drawAtPoint:CGPointMake(e.head_x, e.head_y - 14) withAttributes:attrs];
         }
     }
 }
@@ -137,45 +139,31 @@ static void oll_write_ok(void) {
     self.view = [[FFOverlayView alloc] initWithFrame:[UIScreen mainScreen].bounds];
 }
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { return NO; }
-- (BOOL)shouldAutorotate { return YES; }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
-    return UIInterfaceOrientationMaskAllButUpsideDown;
-}
 @end
 
 static void FFReadSharedConfig(oll::FFConfig& out) {
-    NSString *containerPath =
-        [NSString stringWithFormat:@"%@/%@", GroupDir(), kPlistName];
-    NSString *fallbackPath =
-        [NSString stringWithFormat:@"%@/%@", kFallback, kPlistName];
+    NSString *containerPath = [NSString stringWithFormat:@"%@/%@", GroupDir(), kPlistName];
+    NSString *fallbackPath = [NSString stringWithFormat:@"%@/%@", kFallback, kPlistName];
 
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:containerPath];
     if (!d) d = [NSDictionary dictionaryWithContentsOfFile:fallbackPath];
     if (!d) return;
 
     if (d[@"esp_box"])        out.esp_box       = [d[@"esp_box"] boolValue];
-    if (d[@"esp_line"])       out.esp_line      = [d[@"esp_line"] boolValue];
-    if (d[@"esp_health"])     out.esp_health    = [d[@"esp_health"] boolValue];
-    if (d[@"esp_name"])       out.esp_name      = [d[@"esp_name"] boolValue];
     if (d[@"aimbot"])         out.aimbot        = [d[@"aimbot"] boolValue];
     if (d[@"aimbot_fov"])     out.aimbot_fov    = [d[@"aimbot_fov"] floatValue];
-    if (d[@"aimbot_smooth"])  out.aimbot_smooth = [d[@"aimbot_smooth"] floatValue];
 }
 
 static void FFSyncConfigLoop(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         oll::FFConfig cfg = oll::GameReader::Instance().GetConfig();
         FFReadSharedConfig(cfg);
         oll::GameReader::Instance().SetConfig(cfg);
 
-        if (!g_wrote_ok
-            && oll::GameReader::Instance().HaveTaskPort()
-            && !oll::GameReader::Instance().GetSnapshot().empty()) {
+        if (!g_wrote_ok && oll::GameReader::Instance().HaveTaskPort() && !oll::GameReader::Instance().GetSnapshot().empty()) {
             oll_write_ok();
             g_wrote_ok = true;
         }
-
         FFSyncConfigLoop();
     });
 }
@@ -185,14 +173,14 @@ static void oll_boot_overlay(void) {
     g_screenW = (float)sb.size.width;
     g_screenH = (float)sb.size.height;
 
+    tweakLog("oll_boot_overlay iniciado. Tela: %.0fx%.0f", g_screenW, g_screenH);
+
     oll::GameReader::Instance().Start();
 
-    // UIWindowScene obrigatório no iOS 13+. Sem isso, o UIWindow não renderiza.
     UIWindowScene *activeScene = nil;
     if (@available(iOS 13.0, *)) {
         for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]] &&
-                s.activationState == UISceneActivationStateForegroundActive) {
+            if ([s isKindOfClass:[UIWindowScene class]] && s.activationState == UISceneActivationStateForegroundActive) {
                 activeScene = (UIWindowScene *)s;
                 break;
             }
@@ -201,9 +189,11 @@ static void oll_boot_overlay(void) {
 
     if (@available(iOS 13.0, *)) {
         if (activeScene) {
+            tweakLog("UIWindowScene ativa encontrada.");
             g_overlayWin = [[UIWindow alloc] initWithWindowScene:activeScene];
             g_overlayWin.frame = activeScene.coordinateSpace.bounds;
         } else {
+            tweakLog("ALERTA: UIWindowScene NAO ENCONTRADA. Usando initWithFrame.");
             g_overlayWin = [[UIWindow alloc] initWithFrame:sb];
         }
     } else {
@@ -214,15 +204,16 @@ static void oll_boot_overlay(void) {
     g_overlayWin.backgroundColor = [UIColor clearColor];
     g_overlayWin.rootViewController = [[FFOverlayVC alloc] init];
     g_overlayWin.hidden = NO;
-    g_overlayWin.userInteractionEnabled = NO;
+    [g_overlayWin makeKeyAndVisible];
+
+    tweakLog("UIWindow inicializada e makeKeyAndVisible.");
 
     FFSyncConfigLoop();
 }
 
 __attribute__((constructor))
 static void oll_overlay_init(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         oll_boot_overlay();
     });
 }
