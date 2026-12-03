@@ -1,18 +1,16 @@
 // main.mm — FFExternal.app
-// App standalone: só configura os switches e escreve markers.
-// A injeção de verdade agora é feita pelo TrollFools (LC_LOAD_WEAK_DYLIB).
+// App standalone: configura os switches e escreve markers.
+// A injeção em si é feita pelo TrollFools (LC_LOAD_WEAK_DYLIB).
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 
-static NSString *const kFFBundleID   = @"com.dts.freefireth";
-static NSString *const kPlistName    = @"FFExternal.plist";
-
-// chaves do plist
-static NSString *const kKeyESP           = @"ESP";
-static NSString *const kKeyAimbot        = @"Aimbot";
-static NSString *const kKeyAimbotFOV     = @"AimbotFOV";
-static NSString *const kKeyInjectedOverlay = @"InjectedOverlay";
+static NSString *const kFFBundleID          = @"com.dts.freefireth";
+static NSString *const kPlistName           = @"FFExternal.plist";
+static NSString *const kKeyESP              = @"ESP";
+static NSString *const kKeyAimbot           = @"Aimbot";
+static NSString *const kKeyAimbotFOV        = @"AimbotFOV";
+static NSString *const kKeyInjectedOverlay  = @"InjectedOverlay";
 
 #pragma mark - Helpers de disco
 
@@ -117,14 +115,9 @@ static void WriteMarker(NSString *fileName) {
     [scroll addSubview:self.fovSlider];
     y += 60;
 
-    [self buttonWithTitle:@"Salvar config" action:@selector(saveTapped) y:y w:w in:scroll];
-    y += 60;
-
-    [self buttonWithTitle:@"Marcar Overlay ok" action:@selector(markOverlay) y:y w:w in:scroll];
-    y += 60;
-
-    [self buttonWithTitle:@"Marcar Probe ok" action:@selector(markProbe) y:y w:w in:scroll];
-    y += 60;
+    [self buttonWithTitle:@"Salvar config"      action:@selector(saveTapped)  y:y w:w in:scroll]; y += 60;
+    [self buttonWithTitle:@"Marcar Overlay ok"  action:@selector(markOverlay) y:y w:w in:scroll]; y += 60;
+    [self buttonWithTitle:@"Marcar Probe ok"    action:@selector(markProbe)   y:y w:w in:scroll]; y += 60;
 
     self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 80)];
     self.statusLabel.numberOfLines = 0;
@@ -165,10 +158,10 @@ static void WriteMarker(NSString *fileName) {
 }
 
 - (void)refreshFromConfig {
-    self.espSwitch.on        = [self.config[kKeyESP] boolValue];
-    self.aimSwitch.on        = [self.config[kKeyAimbot] boolValue];
-    self.fovSlider.value     = [self.config[kKeyAimbotFOV] floatValue];
-    self.fovLabel.text       = [NSString stringWithFormat:@"Aimbot FOV: %.0f", self.fovSlider.value];
+    self.espSwitch.on    = [self.config[kKeyESP] boolValue];
+    self.aimSwitch.on    = [self.config[kKeyAimbot] boolValue];
+    self.fovSlider.value = [self.config[kKeyAimbotFOV] floatValue];
+    self.fovLabel.text   = [NSString stringWithFormat:@"Aimbot FOV: %.0f", self.fovSlider.value];
 }
 
 - (void)fovChanged:(UISlider *)s {
@@ -219,7 +212,6 @@ static void WriteMarker(NSString *fileName) {
 - (BOOL)application:(UIApplication *)application
 didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-
     FFViewController *vc = [[FFViewController alloc] init];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     self.window.rootViewController = nav;

@@ -19,15 +19,21 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - name: Show available SDKs
-        run: xcodebuild -showsdks | grep -i iphoneos || true
-
       - name: Install ldid
         run: |
           if ! command -v ldid >/dev/null 2>&1; then
             brew install ldid
           fi
           echo "ldid em: $(command -v ldid)"
+
+      - name: Verify tree (leitura apenas)
+        run: |
+          set -e
+          echo "== grep strpZE (rot de obfuscação no source) =="
+          ! grep -rn "strpZE" --include="*.mm" --include="*.m" --include="*.h" --include="*.cpp" --include="*.hpp" . \
+            || (echo "ERRO: rot de obfuscação encontrado no source"; exit 1)
+          echo "== main.mm confere strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63 =="
+          grep -n "strpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63" main.mm
 
       - name: Verify sources present
         run: |
@@ -61,10 +67,11 @@ jobs:
           done
           echo "TIPA estrutura OK"
 
-      - name: Verify Mach-O architectures (gate obrigatório)
+      - name: Verify Mach-O architectures
         run: |
           set -e
           cd build
+          rm -rf verified
           unzip -q -o FFExternal.tipa -d verified
           for bin in \
             verified/Payload/FFExternal.app/FFExternal \
@@ -80,7 +87,7 @@ jobs:
           done
           echo "arquiteturas OK (thin arm64)"
 
-      - name: Verify LC_CODE_SIGNATURE (gate obrigatório)
+      - name: Verify LC_CODE_SIGNATURE
         run: |
           set -e
           for bin in \
@@ -96,13 +103,12 @@ jobs:
             fi
             echo "$bin: LC_CODE_SIGNATURE presente ($SIG_COUNT)"
           done
-          echo "assinaturas presentes em todos os binários"
+          echo "assinaturas OK"
 
       - name: Verify symbols present
         run: |
           set -e
           BIN=build/verified/Payload/FFExternal.app/FFExternal
-          # Salva a saída do nm em arquivo para evitar SIGPIPE (Broken pipe)
           nm "$BIN" > build/symbols.txt
           for sym in _oll_inject _oll_pthread_bootstrap _oll_thread_func; do
             grep -Eq "[[:space:]]${sym}$" build/symbols.txt || {

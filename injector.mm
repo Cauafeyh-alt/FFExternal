@@ -18,6 +18,7 @@
 static constexpr mach_vm_size_t kResultSlotSize = 384;
 static constexpr mach_vm_address_t kOffShutdown = 260;
 static constexpr mach_vm_address_t kOffResult   = 264;
+static constexpr mach_vm_address_t kOffIntent   = 268;
 static constexpr mach_vm_address_t kOffDying    = 272;
 
 struct ThreadArgs {
@@ -98,7 +99,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     mach_vm_address_t stub_remote = 0;
     mach_vm_address_t result_slot = 0;
     mach_vm_address_t args_struct_addr = 0;
-    // mach_vm_address_t pthread_t_slot = 0; // Removido: não usado.
+    mach_vm_address_t pthread_t_slot = 0;
 
     size_t path_len = 0;
     mach_vm_size_t stack_size = 0x100000;
@@ -155,7 +156,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     if (mach_vm_protect(task, stub_remote, stub_size, false, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) { ret = -13; goto out; }
 
     if (mach_vm_allocate(task, &result_slot, kResultSlotSize, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
-    // Alocação do pthread_t_slot removida pois não é mais usada.
+    if (mach_vm_allocate(task, &pthread_t_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
     if (mach_vm_allocate(task, &args_struct_addr, sizeof(ThreadArgs), VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
 
     args.path         = path_addr;
@@ -168,7 +169,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     offset_thread_func = (uint64_t)oll_thread_func - (uint64_t)oll_pthread_bootstrap;
 
     state.__pc = (uint64_t)stub_remote;
-    state.__x[0] = 0; // pthread_t_slot não usado
+    state.__x[0] = (uint64_t)pthread_t_slot;
     state.__x[1] = 0;
     state.__x[2] = (uint64_t)(stub_remote + offset_thread_func);
     state.__x[3] = (uint64_t)args_struct_addr;
@@ -249,21 +250,19 @@ out:
     }
 
     if (task != MACH_PORT_NULL) {
-        // path_addr e args_struct_addr NÃO podem ser liberados se o dlopen ainda pode rodar.
-        // Na prática, se aux_dying_observed for falso, a thread tá presa e ler a string de path.
-        // Portanto, só libera se aux_dying_observed ou bootstrap_terminated_ok for verdade.
         if (bootstrap_terminated_ok) {
             if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
             if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
             if (stack_addr)       mach_vm_deallocate(task, stack_addr,       stack_size);
+            if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
         } else {
-            injectLog("injector: bootstrap não confirmou morte — VAZANDO stack, path e args.");
+            injectLog("injector: bootstrap não confirmou morte — VAZANDO stack, path, args, pthread_t_slot.");
         }
 
         if (aux_dying_observed) {
             injectLog("injector: aux dying observado — liberando stub/result.");
-            if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
-            if (result_slot)      mach_vm_deallocate(task, result_slot,      kResultSlotSize);
+            if (stub_remote) mach_vm_deallocate(task, stub_remote, stub_size);
+            if (result_slot) mach_vm_deallocate(task, result_slot, kResultSlotSize);
         } else {
             snprintf(buf, sizeof(buf),
                      "injector: aux dying NÃO observado — VAZANDO stub(%llu)+result(%llu).",
