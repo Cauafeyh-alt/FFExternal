@@ -12,6 +12,9 @@ static NSString *const kAppGroupID  = @"group.com.ollie.ffexternal";
 static NSString *const kPlistName   = @"FFExternal.plist";
 static NSString *const kFallbackDir = @"/var/mobile";
 static NSString *const kKeyESP       = @"esp_box";
+static NSString *const kKeyESPLine   = @"esp_line";
+static NSString *const kKeyESPName   = @"esp_name";
+static NSString *const kKeyESPHealth = @"esp_health";
 static NSString *const kKeyAimbot    = @"aimbot";
 static NSString *const kKeyAimbotFOV = @"aimbot_fov";
 static NSString *const kTargetProc   = @"FreeFire";
@@ -97,6 +100,9 @@ static NSMutableDictionary *LoadConfig(void) {
     if (!d) d = [NSDictionary dictionaryWithContentsOfFile:PlistPathIn(kFallbackDir)];
     if (d) [m addEntriesFromDictionary:d];
     if (!m[kKeyESP])       m[kKeyESP] = @(NO);
+    if (!m[kKeyESPLine])   m[kKeyESPLine] = @(NO);
+    if (!m[kKeyESPName])   m[kKeyESPName] = @(NO);
+    if (!m[kKeyESPHealth]) m[kKeyESPHealth] = @(NO);
     if (!m[kKeyAimbot])    m[kKeyAimbot] = @(NO);
     if (!m[kKeyAimbotFOV]) m[kKeyAimbotFOV] = @(150.0);
     return m;
@@ -118,6 +124,9 @@ static void WriteManualMarker(NSString *fileName) {
 @interface FFViewController : UIViewController
 @property (nonatomic, strong) NSMutableDictionary *config;
 @property (nonatomic, strong) UISwitch   *espSwitch;
+@property (nonatomic, strong) UISwitch   *lineSwitch;
+@property (nonatomic, strong) UISwitch   *nameSwitch;
+@property (nonatomic, strong) UISwitch   *healthSwitch;
 @property (nonatomic, strong) UISwitch   *aimSwitch;
 @property (nonatomic, strong) UISlider   *fovSlider;
 @property (nonatomic, strong) UILabel    *fovLabel;
@@ -141,25 +150,34 @@ static void WriteManualMarker(NSString *fileName) {
     UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
     [self.view addSubview:scroll];
     CGFloat y = 40.0; CGFloat w = self.view.bounds.size.width - 40.0;
-    self.espSwitch = [self addSwitchRow:@"ESP (caixas)" y:y w:w in:scroll]; y += 60;
-    self.aimSwitch = [self addSwitchRow:@"Aimbot"       y:y w:w in:scroll]; y += 60;
+    
+    self.espSwitch = [self addSwitchRow:@"ESP (caixas)" y:y w:w in:scroll]; y += 50;
+    self.lineSwitch = [self addSwitchRow:@"ESP (linhas)" y:y w:w in:scroll]; y += 50;
+    self.nameSwitch = [self addSwitchRow:@"ESP (nomes)" y:y w:w in:scroll]; y += 50;
+    self.healthSwitch = [self addSwitchRow:@"ESP (vida)" y:y w:w in:scroll]; y += 50;
+    self.aimSwitch = [self addSwitchRow:@"Aimbot"       y:y w:w in:scroll]; y += 50;
+
     self.fovLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 24)];
     self.fovLabel.textColor = [UIColor whiteColor]; [scroll addSubview:self.fovLabel]; y += 28;
     self.fovSlider = [[UISlider alloc] initWithFrame:CGRectMake(20, y, w, 30)];
     self.fovSlider.minimumValue = 30.0; self.fovSlider.maximumValue = 360.0;
     [self.fovSlider addTarget:self action:@selector(fovChanged:) forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:self.fovSlider]; y += 60;
-    [self buttonWithTitle:@"Salvar config" action:@selector(saveTapped) y:y w:w in:scroll]; y += 60;
+    [scroll addSubview:self.fovSlider]; y += 50;
+
+    [self buttonWithTitle:@"Salvar config" action:@selector(saveTapped) y:y w:w in:scroll]; y += 50;
     self.injectBtn = [self buttonWithTitle:@"Injetar Overlay agora" action:@selector(injectOverlayTapped) y:y w:w in:scroll];
-    self.injectBtn.backgroundColor = [UIColor colorWithRed:0.10 green:0.45 blue:0.20 alpha:1.0]; y += 60;
-    self.probeBtn = [self buttonWithTitle:@"Injetar Probe agora" action:@selector(injectProbeTapped) y:y w:w in:scroll]; y += 60;
+    self.injectBtn.backgroundColor = [UIColor colorWithRed:0.10 green:0.45 blue:0.20 alpha:1.0]; y += 50;
+    self.probeBtn = [self buttonWithTitle:@"Injetar Probe agora" action:@selector(injectProbeTapped) y:y w:w in:scroll]; y += 50;
     self.diagBtn = [self buttonWithTitle:@"Rodar Diagnóstico (Device)" action:@selector(runDiagnosticsTapped) y:y w:w in:scroll];
-    self.diagBtn.backgroundColor = [UIColor colorWithRed:0.20 green:0.20 blue:0.50 alpha:1.0]; y += 60;
-    [self buttonWithTitle:@"Verificar markers (fresco)" action:@selector(checkMarkersTapped) y:y w:w in:scroll]; y += 60;
-    [self buttonWithTitle:@"Apagar markers" action:@selector(clearMarkersTapped) y:y w:w in:scroll]; y += 60;
+    self.diagBtn.backgroundColor = [UIColor colorWithRed:0.20 green:0.20 blue:0.50 alpha:1.0]; y += 50;
+    
+    [self buttonWithTitle:@"Verificar markers (fresco)" action:@selector(checkMarkersTapped) y:y w:w in:scroll]; y += 50;
+    [self buttonWithTitle:@"Apagar markers" action:@selector(clearMarkersTapped) y:y w:w in:scroll]; y += 50;
+    
     self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 220)];
     self.statusLabel.numberOfLines = 0; self.statusLabel.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
     self.statusLabel.font = [UIFont systemFontOfSize:11]; [scroll addSubview:self.statusLabel]; y += 240;
+    
     scroll.contentSize = CGSizeMake(self.view.bounds.size.width, y);
     [self logStatus:[NSString stringWithFormat:@"Plist: %@", PlistPath()]];
 }
@@ -177,6 +195,9 @@ static void WriteManualMarker(NSString *fileName) {
 }
 - (void)refreshFromConfig {
     self.espSwitch.on    = [self.config[kKeyESP] boolValue];
+    self.lineSwitch.on   = [self.config[kKeyESPLine] boolValue];
+    self.nameSwitch.on   = [self.config[kKeyESPName] boolValue];
+    self.healthSwitch.on = [self.config[kKeyESPHealth] boolValue];
     self.aimSwitch.on    = [self.config[kKeyAimbot] boolValue];
     self.fovSlider.value = [self.config[kKeyAimbotFOV] floatValue];
     self.fovLabel.text   = [NSString stringWithFormat:@"Aimbot FOV: %.0f", self.fovSlider.value];
@@ -184,6 +205,9 @@ static void WriteManualMarker(NSString *fileName) {
 - (void)fovChanged:(UISlider *)s { self.fovLabel.text = [NSString stringWithFormat:@"Aimbot FOV: %.0f", s.value]; }
 - (void)saveTapped {
     self.config[kKeyESP]       = @(self.espSwitch.on);
+    self.config[kKeyESPLine]   = @(self.lineSwitch.on);
+    self.config[kKeyESPName]   = @(self.nameSwitch.on);
+    self.config[kKeyESPHealth] = @(self.healthSwitch.on);
     self.config[kKeyAimbot]    = @(self.aimSwitch.on);
     self.config[kKeyAimbotFOV] = @(self.fovSlider.value);
     SaveConfig(self.config); [self logStatus:@"Salvo."];
@@ -216,8 +240,14 @@ static void WriteManualMarker(NSString *fileName) {
 - (void)clearMarkersTapped { 
     NSError *e1 = DeleteMarkers(kOverlayMarker); 
     NSError *e2 = DeleteMarkers(kProbeMarker); 
-    if (e1 || e2) [self logStatus:@"Erro ao apagar markers (ver console)."]; 
-    else [self logStatus:@"Markers apagados."];
+    if (e1 || e2) {
+        NSMutableString *errMsg = [NSMutableString stringWithString:@"Erro ao apagar markers:\n"];
+        if (e1) [errMsg appendFormat:@"Overlay: %@\n", e1.localizedDescription];
+        if (e2) [errMsg appendFormat:@"Probe: %@\n", e2.localizedDescription];
+        [self logStatus:errMsg];
+    } else {
+        [self logStatus:@"Markers apagados com sucesso."];
+    }
 }
 - (void)logStatus:(NSString *)msg {
     dispatch_async(dispatch_get_main_queue(), ^{ self.statusLabel.text = msg; NSLog(@"[FFExternal] %@", msg); });
@@ -228,8 +258,10 @@ static void WriteManualMarker(NSString *fileName) {
     if (!path) { done(-1, @"ausente", NO); return; }
     self.isInjecting = YES; self.injectBtn.enabled = NO; self.probeBtn.enabled = NO; self.diagBtn.enabled = NO;
     
-    // CORRIGIDO: Sincroniza UI com config antes de salvar (audit apontou)
     self.config[kKeyESP]       = @(self.espSwitch.on);
+    self.config[kKeyESPLine]   = @(self.lineSwitch.on);
+    self.config[kKeyESPName]   = @(self.nameSwitch.on);
+    self.config[kKeyESPHealth] = @(self.healthSwitch.on);
     self.config[kKeyAimbot]    = @(self.aimSwitch.on);
     self.config[kKeyAimbotFOV] = @(self.fovSlider.value);
     

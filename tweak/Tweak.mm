@@ -101,7 +101,6 @@ static void oll_write_ok(void) {
         }
     }
 
-    // RESTAURADO: Fontes e dicionario de texto
     UIFont *font = [UIFont boldSystemFontOfSize:11];
     NSDictionary *attrs = @{
         NSFontAttributeName: font,
@@ -125,7 +124,6 @@ static void oll_write_ok(void) {
             CGContextSetLineWidth(ctx, 1.5);
             CGContextStrokeRect(ctx, CGRectMake(x, y, w, h));
 
-            // RESTAURADO: Barra de Vida
             if (cfg.esp_health && e.health >= 0.0f) {
                 CGFloat p = MAX(0.0f, MIN(1.0f, e.health / 100.0f));
                 CGFloat bw = 3.0, bh = h * p;
@@ -138,7 +136,6 @@ static void oll_write_ok(void) {
             }
         }
         
-        // RESTAURADO: Linha ESP
         if (cfg.esp_line) {
             CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithRed:1.0 green:0.0 blue:1.0 alpha:0.8].CGColor);
             CGContextSetLineWidth(ctx, 1.0);
@@ -147,7 +144,6 @@ static void oll_write_ok(void) {
             CGContextStrokePath(ctx);
         }
         
-        // RESTAURADO: Nome
         if (cfg.esp_name && e.name[0]) {
             NSString *s = [NSString stringWithUTF8String:e.name];
             if (s) [s drawAtPoint:CGPointMake(e.head_x, e.head_y - 14) withAttributes:attrs];

@@ -209,7 +209,6 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
         if (tr < 0x100000000ULL || tr == p || tr == p + 8) continue;
         for (u64 v_off : {0x90ULL, 0x38ULL}) {
             float pos[3]; if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
-            // CORRIGIDO: Agora checa Z também (audit apontou)
             if (std::isnan(pos[0]) || std::isinf(pos[0]) || std::isnan(pos[1]) || std::isinf(pos[1]) || std::isnan(pos[2]) || std::isinf(pos[2])) continue;
             if (fabsf(pos[0]) < 0.1f && fabsf(pos[1]) < 0.1f && fabsf(pos[2]) < 0.1f) continue;
             if (fabsf(pos[0]) > 2000 || fabsf(pos[1]) > 2000 || fabsf(pos[2]) > 2000) continue;
@@ -320,7 +319,7 @@ static u64 FindPlayerListGlobal(task_t t) {
                 u64 list_addr = r.base + off + i; u64 items = 0; u32 size = 0;
                 memcpy(&items, buffer.data() + i + 0x10, 8);
                 memcpy(&size,  buffer.data() + i + 0x18, 4);
-                if (size < 1 || size > 60) continue; // Barreira extra
+                if (size < 1 || size > 60) continue;
                 if (items < 0x100000000ULL) continue;
                 u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
                 if (ValidateList(t, list_addr, tr_off, pos_off, &players)) {
@@ -372,7 +371,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     u64 bestDeltaAddr = 0; float bestDelta = 0.5f;
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform) continue;
-        if (p.health == 0.0f) continue; // Ignora exatamente 0, mas deixa -1 (offset quebrado) passar
+        if (p.health == 0.0f) continue; 
         float aim[2] = {0.0f, 0.0f}; if (!Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) continue;
         if (std::isnan(aim[0]) || std::isnan(aim[1])) continue;
         auto it = g_lastAimRot.find(p.address);
