@@ -61,6 +61,18 @@ static u64 now_ms() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// v9.6: cálculo de sub-budget sem underflow u64.
+// Antes: `deadline_ms ? (now_ms() + (deadline_ms - now_ms()) / 2) : 0`.
+// Duas chamadas de now_ms() → se prazo já expirou entre elas,
+// (deadline_ms - now_ms()) vira negativo em u64 = wrap enorme.
+// Agora: uma leitura de now, comparação antes da subtração.
+static u64 half_budget_deadline(u64 deadline_ms) {
+    if (!deadline_ms) return 0;
+    u64 now = now_ms();
+    if (deadline_ms <= now) return now;
+    return now + (deadline_ms - now) / 2;
+}
+
 static void grLog(const char* msg) {
     const char* home = getenv("HOME");
     if (!home) return;
@@ -111,14 +123,14 @@ static bool AttachTask() {
 
 struct Range { u64 base, size; };
 
-// v9.5: Regions recebe deadline. Antes, address space fragmentado podia
-// estourar qualquer budget do chamador. Checa deadline a cada 64
-// regiões pra não martelar now_ms() em loop apertado.
+// v9.6: deadline checado a cada iteração (não a cada 64).
+// Com tick de 64, region walk podia estourar o budget em segmentos
+// finos. Cada iteração faz uma syscall mach_vm_region anyway — o
+// now_ms() adicional (monotonic clock) é barato comparado.
 static std::vector<Range> Regions(task_t t, u64 deadline_ms = 0) {
     std::vector<Range> out; mach_vm_address_t cur = 0;
-    int budget_tick = 0;
     for (;;) {
-        if (deadline_ms && ((++budget_tick & 0x3F) == 0) && now_ms() > deadline_ms) {
+        if (deadline_ms && now_ms() > deadline_ms) {
             grLog("Regions: deadline hit, abortando region walk");
             break;
         }
@@ -201,9 +213,8 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
 
 static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     gfOut = 0;
-    // v9.5: Regions recebe deadline. Metade do budget pra ele, pra
-    // sobrar pro FindString/FindQword dentro do tempo.
-    u64 regions_deadline = deadline_ms ? (now_ms() + (deadline_ms - now_ms()) / 2) : 0;
+    // v9.6: half_budget_deadline — sem chamada dupla de now_ms(), sem underflow.
+    u64 regions_deadline = half_budget_deadline(deadline_ms);
     auto ranges = Regions(t, regions_deadline);
     char buf[128];
     snprintf(buf, sizeof(buf), "Regiões de memória encontradas: %zu", ranges.size());
@@ -228,9 +239,8 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
 
 static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u64 deadline_ms = 0) {
     if (!p || p < 0x100000000ULL) return false;
-    int tick = 0;
     for (u64 poff = 0x20; poff < 0x1000; poff += 8) {
-        if (deadline_ms && ((++tick & 0x1F) == 0) && now_ms() > deadline_ms) return false;
+        if (deadline_ms && now_ms() > deadline_ms) return false;
         u64 tr = 0; if (!Rd(t, p + poff, &tr, 8)) continue;
         if (tr < 0x100000000ULL || tr == p || tr == p + 8) continue;
         for (u64 v_off : {0x90ULL, 0x38ULL}) {
@@ -244,9 +254,13 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u6
     return false;
 }
 
-static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* out_str, size_t cap) {
+// v9.6: TryResolveNameOffset checa deadline dentro do loop de off.
+// Sem isso, ResolveNameOffsetForList podia varrer 0x2E0 bytes × 3 players
+// sem respeitar nenhum prazo.
+static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* out_str, size_t cap, u64 deadline_ms = 0) {
     if (!playerAddr || playerAddr < 0x100000000ULL) return false;
     for (u64 off = 0x20; off <= 0x300; off += 8) {
+        if (deadline_ms && now_ms() > deadline_ms) return false;
         u64 strPtr = 0;
         if (!Rd(t, playerAddr + off, &strPtr, 8)) continue;
         if (strPtr < 0x100000000ULL) continue;
@@ -264,12 +278,17 @@ static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* o
     return false;
 }
 
-static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAddrs) {
+// v9.6: ResolveNameOffsetForList recebe deadline do chamador.
+// Sem deadline, ele pode sobreviver ao budget da varredura principal
+// e estourar o teto absoluto. Chamador em WalkPlayers e FindList*
+// agora passa o deadline da operação.
+static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAddrs, u64 deadline_ms = 0) {
     if (g_name_off.load() != 0) return;
     std::unordered_map<u64, int> votes;
     for (size_t i = 0; i < playerAddrs.size() && i < 3; ++i) {
+        if (deadline_ms && now_ms() > deadline_ms) return;
         u64 off = 0;
-        if (TryResolveNameOffset(t, playerAddrs[i], off, nullptr, 0)) {
+        if (TryResolveNameOffset(t, playerAddrs[i], off, nullptr, 0, deadline_ms)) {
             votes[off]++;
         }
     }
@@ -327,7 +346,7 @@ static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
             u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
             if (ValidateList(t, listAddr, tr_off, pos_off, &players, deadline_ms)) {
                 SetOffsetsLocked(tr_off, pos_off);
-                if (!players.empty()) ResolveNameOffsetForList(t, players);
+                if (!players.empty()) ResolveNameOffsetForList(t, players, deadline_ms);  // v9.6: propaga deadline
                 if (!g_global_scan_logged.exchange(true)) {
                     char buf[256]; snprintf(buf, sizeof(buf), "LISTA ENCONTRADA (MG)! TransfOff=0x%llx | PosOff=0x%llx", (unsigned long long)tr_off, (unsigned long long)pos_off);
                     grLog(buf);
@@ -340,8 +359,7 @@ static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
 }
 
 static u64 FindPlayerListGlobal(task_t t, u64 deadline_ms) {
-    // v9.5: Regions com deadline — metade do budget pra ele, resto pra scan.
-    u64 regions_deadline = deadline_ms ? (now_ms() + (deadline_ms - now_ms()) / 2) : 0;
+    u64 regions_deadline = half_budget_deadline(deadline_ms);
     auto ranges = Regions(t, regions_deadline);
     if (ranges.empty()) return 0;
     grLog("Iniciando varredura global...");
@@ -363,7 +381,7 @@ static u64 FindPlayerListGlobal(task_t t, u64 deadline_ms) {
                 u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
                 if (ValidateList(t, list_addr, tr_off, pos_off, &players, deadline_ms)) {
                     SetOffsetsLocked(tr_off, pos_off);
-                    if (!players.empty()) ResolveNameOffsetForList(t, players);
+                    if (!players.empty()) ResolveNameOffsetForList(t, players, deadline_ms);  // v9.6: propaga deadline
                     char buf[256]; snprintf(buf, sizeof(buf), "GLOBAL: Lista em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx", (unsigned long long)list_addr, size, (unsigned long long)tr_off, (unsigned long long)pos_off);
                     grLog(buf);
                     return list_addr;
