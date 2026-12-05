@@ -39,6 +39,11 @@ static NSString *DylibPathInBundle(NSString *name) {
 }
 static NSArray<NSString *> *FindFilesInContainers(NSString *fileName) {
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSString *container = GroupDirContainer();
+    if (container) {
+        NSString *p = [NSString stringWithFormat:@"%@/%@", container, fileName];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:p]) [paths addObject:p];
+    }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *base = @"/var/mobile/Containers/Data/Application";
     NSArray<NSString *> *uuids = [fm contentsOfDirectoryAtPath:base error:nil];
@@ -208,7 +213,12 @@ static void WriteManualMarker(NSString *fileName) {
     BOOL pr = MarkerExistsFresh(kProbeMarker, cutoff);
     [self logStatus:[NSString stringWithFormat:@"Overlay fresco: %s\nProbe fresco: %s", ov ? "SIM" : "não", pr ? "SIM" : "não"]];
 }
-- (void)clearMarkersTapped { DeleteMarkers(kOverlayMarker); DeleteMarkers(kProbeMarker); [self logStatus:@"Markers apagados."]; }
+- (void)clearMarkersTapped { 
+    NSError *e1 = DeleteMarkers(kOverlayMarker); 
+    NSError *e2 = DeleteMarkers(kProbeMarker); 
+    if (e1 || e2) [self logStatus:@"Erro ao apagar markers (ver console)."]; 
+    else [self logStatus:@"Markers apagados."];
+}
 - (void)logStatus:(NSString *)msg {
     dispatch_async(dispatch_get_main_queue(), ^{ self.statusLabel.text = msg; NSLog(@"[FFExternal] %@", msg); });
 }
@@ -217,6 +227,12 @@ static void WriteManualMarker(NSString *fileName) {
     NSString *path = DylibPathInBundle(dylibName);
     if (!path) { done(-1, @"ausente", NO); return; }
     self.isInjecting = YES; self.injectBtn.enabled = NO; self.probeBtn.enabled = NO; self.diagBtn.enabled = NO;
+    
+    // CORRIGIDO: Sincroniza UI com config antes de salvar (audit apontou)
+    self.config[kKeyESP]       = @(self.espSwitch.on);
+    self.config[kKeyAimbot]    = @(self.aimSwitch.on);
+    self.config[kKeyAimbotFOV] = @(self.fovSlider.value);
+    
     SaveConfig(self.config); DeleteMarkers(markerName); NSDate *t0 = [NSDate date];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         int r = oll_inject([kTargetProc UTF8String], [path UTF8String]);

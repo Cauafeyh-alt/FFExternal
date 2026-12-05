@@ -209,7 +209,8 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
         if (tr < 0x100000000ULL || tr == p || tr == p + 8) continue;
         for (u64 v_off : {0x90ULL, 0x38ULL}) {
             float pos[3]; if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
-            if (std::isnan(pos[0]) || std::isinf(pos[0]) || std::isnan(pos[1]) || std::isinf(pos[1])) continue;
+            // CORRIGIDO: Agora checa Z também (audit apontou)
+            if (std::isnan(pos[0]) || std::isinf(pos[0]) || std::isnan(pos[1]) || std::isinf(pos[1]) || std::isnan(pos[2]) || std::isinf(pos[2])) continue;
             if (fabsf(pos[0]) < 0.1f && fabsf(pos[1]) < 0.1f && fabsf(pos[2]) < 0.1f) continue;
             if (fabsf(pos[0]) > 2000 || fabsf(pos[1]) > 2000 || fabsf(pos[2]) > 2000) continue;
             out_tr_off = poff; out_pos_off = v_off; return true;
@@ -371,6 +372,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     u64 bestDeltaAddr = 0; float bestDelta = 0.5f;
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform) continue;
+        if (p.health == 0.0f) continue; // Ignora exatamente 0, mas deixa -1 (offset quebrado) passar
         float aim[2] = {0.0f, 0.0f}; if (!Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) continue;
         if (std::isnan(aim[0]) || std::isnan(aim[1])) continue;
         auto it = g_lastAimRot.find(p.address);
@@ -384,12 +386,13 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     if (bestDeltaAddr) return bestDeltaAddr;
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform) continue;
+        if (p.health == 0.0f) continue;
         float aim[2] = {0.0f, 0.0f}; if (Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) {
             if (!std::isnan(aim[0]) && !std::isnan(aim[1]) && !(aim[0] == 0.0f && aim[1] == 0.0f)) return p.address;
         }
     }
     for (const auto& p : rows) { 
-        if (!p.is_bot && p.have_transform && (fabsf(p.x) > 0.1f || fabsf(p.y) > 0.1f || fabsf(p.z) > 0.1f)) return p.address; 
+        if (!p.is_bot && p.have_transform && p.health != 0.0f && (fabsf(p.x) > 0.1f || fabsf(p.y) > 0.1f || fabsf(p.z) > 0.1f)) return p.address; 
     }
     return 0;
 }
@@ -529,7 +532,7 @@ void GameReader::AimbotThread() {
         if (!lp || !lp->have_transform) { ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
         float bestAng = cfg.aimbot_fov; u64 bestP = 0; float bestPitch = 0, bestYaw = 0;
         for (const auto& r : rows) {
-            if (r.address == local || r.is_bot || r.team == lp->team || !r.have_transform) continue;
+            if (r.address == local || r.is_bot || r.team == lp->team || !r.have_transform || r.health == 0.0f) continue;
             float dx = r.x - lp->x; float dy = (r.y + 1.5f) - lp->y; float dz = r.z - lp->z;
             float tp, ty; VecToAngles(dx, dy, dz, tp, ty); float ad = AngleDist(lp->pitch, lp->yaw, tp, ty);
             if (ad < bestAng) { bestAng = ad; bestP = r.address; bestPitch = tp; bestYaw = ty; }

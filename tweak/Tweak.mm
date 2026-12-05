@@ -101,6 +101,13 @@ static void oll_write_ok(void) {
         }
     }
 
+    // RESTAURADO: Fontes e dicionario de texto
+    UIFont *font = [UIFont boldSystemFontOfSize:11];
+    NSDictionary *attrs = @{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: [UIColor colorWithRed:0.0 green:1.0 blue:0.6 alpha:1.0]
+    };
+
     for (const auto& e : snap) {
         if (!e.visible) continue;
 
@@ -117,6 +124,33 @@ static void oll_write_ok(void) {
             CGContextSetStrokeColorWithColor(ctx, bc.CGColor);
             CGContextSetLineWidth(ctx, 1.5);
             CGContextStrokeRect(ctx, CGRectMake(x, y, w, h));
+
+            // RESTAURADO: Barra de Vida
+            if (cfg.esp_health && e.health >= 0.0f) {
+                CGFloat p = MAX(0.0f, MIN(1.0f, e.health / 100.0f));
+                CGFloat bw = 3.0, bh = h * p;
+                CGFloat bx = x - bw - 2, by = y + (h - bh);
+                CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
+                CGContextFillRect(ctx, CGRectMake(bx, y, bw, h));
+                UIColor *hp = [UIColor colorWithRed:(1.0f-p) green:p blue:0.0 alpha:1.0];
+                CGContextSetFillColorWithColor(ctx, hp.CGColor);
+                CGContextFillRect(ctx, CGRectMake(bx, by, bw, bh));
+            }
+        }
+        
+        // RESTAURADO: Linha ESP
+        if (cfg.esp_line) {
+            CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithRed:1.0 green:0.0 blue:1.0 alpha:0.8].CGColor);
+            CGContextSetLineWidth(ctx, 1.0);
+            CGContextMoveToPoint(ctx, e.head_x, e.head_y);
+            CGContextAddLineToPoint(ctx, e.screen_x, e.screen_y);
+            CGContextStrokePath(ctx);
+        }
+        
+        // RESTAURADO: Nome
+        if (cfg.esp_name && e.name[0]) {
+            NSString *s = [NSString stringWithUTF8String:e.name];
+            if (s) [s drawAtPoint:CGPointMake(e.head_x, e.head_y - 14) withAttributes:attrs];
         }
     }
 }
@@ -141,8 +175,12 @@ static void FFReadSharedConfig(oll::FFConfig& out) {
     if (!d) return;
 
     if (d[@"esp_box"])        out.esp_box       = [d[@"esp_box"] boolValue];
+    if (d[@"esp_line"])       out.esp_line      = [d[@"esp_line"] boolValue];
+    if (d[@"esp_health"])     out.esp_health    = [d[@"esp_health"] boolValue];
+    if (d[@"esp_name"])       out.esp_name      = [d[@"esp_name"] boolValue];
     if (d[@"aimbot"])         out.aimbot        = [d[@"aimbot"] boolValue];
     if (d[@"aimbot_fov"])     out.aimbot_fov    = [d[@"aimbot_fov"] floatValue];
+    if (d[@"aimbot_smooth"])  out.aimbot_smooth = [d[@"aimbot_smooth"] floatValue];
 }
 
 static void FFSyncConfigLoop(void) {
