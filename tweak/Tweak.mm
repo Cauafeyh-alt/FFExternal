@@ -16,11 +16,14 @@
 static NSString *const kAppGroupID = @"group.com.ollie.ffexternal";
 static NSString *const kPlistName  = @"FFExternal.plist";
 static NSString *const kFallback   = @"/var/mobile";
+static NSString *const kCtorMarker = @"FFOverlay_ok.txt";
+static NSString *const kDataMarker = @"FFOverlay_data.txt";
 
 static UIWindow *g_overlayWin = nil;
 static float g_screenW = 390.0f;
 static float g_screenH = 844.0f;
-static bool g_wrote_ok = false;
+static bool g_wrote_ctor_marker = false;
+static bool g_wrote_data_marker = false;
 static bool g_logged_empty = false;
 
 extern "C" void oll_screen_size(float& w, float& h) { w = g_screenW; h = g_screenH; }
@@ -31,15 +34,15 @@ static void tweakLog(const char* fmt, ...) {
     char path[512];
     snprintf(path, sizeof(path), "%s/Documents/onInject.log", home);
     FILE* f = fopen(path, "a");
-    if (f) { 
+    if (f) {
         fprintf(f, "[Tweak] ");
         va_list args;
         va_start(args, fmt);
         vfprintf(f, fmt, args);
         va_end(args);
         fprintf(f, "\n");
-        fflush(f); 
-        fclose(f); 
+        fflush(f);
+        fclose(f);
     }
 }
 
@@ -49,16 +52,26 @@ static NSString *GroupDir(void) {
     return kFallback;
 }
 
-static void oll_write_ok(void) {
+// v9.3: marker duplo, separado por fase.
+// - kCtorMarker: escrito no fim do constructor — prova que a dylib carregou.
+//   NÃO depende de task port, snapshot, ou UI. Se este arquivo existe
+//   fresco, a injeção e o construtor funcionaram.
+// - kDataMarker: escrito quando o GameReader finalmente produz snapshot
+//   com >= 1 jogador — prova que MatchGame foi resolvido e leitura de
+//   memória funcionou. Independe do ctor marker.
+static void writeMarker(NSString *name, NSString *body) {
     NSString *paths[2] = {
-        [NSString stringWithFormat:@"%@/FFOverlay_ok.txt", GroupDir()],
-        [NSString stringWithFormat:@"%@/FFOverlay_ok.txt", kFallback]
+        [NSString stringWithFormat:@"%@/%@", GroupDir(), name],
+        [NSString stringWithFormat:@"%@/%@", kFallback, name]
     };
-    NSString *content = [NSString stringWithFormat:@"FFOverlay carregou+leu\n%@\n", [NSDate date]];
+    NSData *data = [[body stringByAppendingFormat:@"\n%@\n", [NSDate date]]
+                    dataUsingEncoding:NSUTF8StringEncoding];
     for (int i = 0; i < 2; ++i) {
         NSError *err = nil;
-        BOOL ok = [content writeToFile:paths[i] atomically:YES encoding:NSUTF8StringEncoding error:&err];
+        BOOL ok = [data writeToFile:paths[i] options:NSDataWritingAtomic error:&err];
         if (ok) chmod([paths[i] UTF8String], 0644);
+        else tweakLog("marker write falhou em %s: %s",
+                      [paths[i] UTF8String], err ? err.localizedDescription.UTF8String : "?");
     }
 }
 
@@ -135,7 +148,7 @@ static void oll_write_ok(void) {
                 CGContextFillRect(ctx, CGRectMake(bx, by, bw, bh));
             }
         }
-        
+
         if (cfg.esp_line) {
             CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithRed:1.0 green:0.0 blue:1.0 alpha:0.8].CGColor);
             CGContextSetLineWidth(ctx, 1.0);
@@ -143,7 +156,7 @@ static void oll_write_ok(void) {
             CGContextAddLineToPoint(ctx, e.screen_x, e.screen_y);
             CGContextStrokePath(ctx);
         }
-        
+
         if (cfg.esp_name && e.name[0]) {
             NSString *s = [NSString stringWithUTF8String:e.name];
             if (s) [s drawAtPoint:CGPointMake(e.head_x, e.head_y - 14) withAttributes:attrs];
@@ -185,10 +198,21 @@ static void FFSyncConfigLoop(void) {
         FFReadSharedConfig(cfg);
         oll::GameReader::Instance().SetConfig(cfg);
 
-        if (!g_wrote_ok && oll::GameReader::Instance().HaveTaskPort() && !oll::GameReader::Instance().GetSnapshot().empty()) {
-            oll_write_ok();
-            g_wrote_ok = true;
+        // v9.3: data marker separado — prova que MatchGame resolveu e
+        // snapshot contém jogadores. Independe do ctor marker.
+        if (!g_wrote_data_marker && oll::GameReader::Instance().HaveTaskPort()) {
+            auto snap = oll::GameReader::Instance().GetSnapshot();
+            if (!snap.empty()) {
+                NSString *body = [NSString stringWithFormat:
+                    @"FFOverlay data OK\npid=%d\nuid=%d\nplayers=%zu\nmg=0x%llx",
+                    (int)getpid(), (int)getuid(), snap.size(),
+                    (unsigned long long)oll::GameReader::Instance().MatchGameAddr()];
+                writeMarker(kDataMarker, body);
+                g_wrote_data_marker = true;
+                tweakLog("marker DATA escrito (players=%zu)", snap.size());
+            }
         }
+
         FFSyncConfigLoop();
     });
 }
@@ -237,6 +261,23 @@ static void oll_boot_overlay(void) {
 
 __attribute__((constructor))
 static void oll_overlay_init(void) {
+    // v9.3: marker de ctor escrito AQUI, antes de qualquer boot de UI.
+    // Se este marker existe fresco, a dylib carregou e o construtor rodou
+    // — independente de MatchGame ter sido resolvido, snapshot ter
+    // populado, ou UIWindow ter subido. Separa "carregou" de "achou dados".
+    @autoreleasepool {
+        const char *home = getenv("HOME");
+        CGRect sb = [UIScreen mainScreen].bounds;
+        NSString *body = [NSString stringWithFormat:
+            @"FFOverlay ctor OK\npid=%d\nuid=%d\nhome=%s\nscreen=%.0fx%.0f",
+            (int)getpid(), (int)getuid(),
+            home ? home : "(null)",
+            sb.size.width, sb.size.height];
+        writeMarker(kCtorMarker, body);
+        g_wrote_ctor_marker = true;
+    }
+    tweakLog("oll_overlay_init ctor entrou (pid=%d, uid=%d)", (int)getpid(), (int)getuid());
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         oll_boot_overlay();
     });

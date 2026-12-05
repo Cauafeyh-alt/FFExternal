@@ -22,9 +22,6 @@ static constexpr mach_vm_address_t kOffShutdown = 260;
 static constexpr mach_vm_address_t kOffResult   = 264;
 static constexpr mach_vm_address_t kOffDying    = 272;
 
-// THREAD_IDENTIFIER_INFO is defined in <mach/thread_info.h> as 4.
-// struct thread_identifier_info is 24 bytes (u64 thread_id, u64 thread_handle,
-// u64 dispatch_qaddr). THREAD_IDENTIFIER_INFO_COUNT = 6.
 static constexpr thread_flavor_t kThreadIdentifierInfo = THREAD_IDENTIFIER_INFO;
 
 struct ThreadArgs {
@@ -144,17 +141,6 @@ static bool GetThreadCount(task_t task, natural_t& count_out) {
     return true;
 }
 
-// ConfirmAuxDead — kernel-unique thread_id confirmation.
-//
-// thread_id (THREAD_IDENTIFIER_INFO=4) is a kernel-unique 64-bit attribute
-// that does NOT change across port namespaces. The aux writes its own
-// thread_id to self_thread_id_slot BEFORE dlopen (only on KERN_SUCCESS);
-// the injector reads it, iterates task_threads on the target, calls
-// thread_info on each thread, and compares thread_id fields.
-//
-// If the aux never wrote thread_id (killed before dlopen, scheduler
-// starved, or thread_info failed in the stub), we cannot confirm — return
-// false and let the caller LEAK.
 static bool ConfirmAuxDead(task_t task,
                            mach_vm_address_t self_thread_id_slot,
                            natural_t baseline_count,
@@ -219,6 +205,19 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     pid_t pid = -1;
     task_t task = MACH_PORT_NULL;
 
+    // v9.3: allocation tracking. Each *_ok flips to true only after a
+    // successful mach_vm_allocate; cleanup uses flags, not ret. Fixes the
+    // -10/-11/-12/-13 leak path where stack_addr/path_addr/args_struct_addr
+    // were already allocated but got skipped because only ret==-15 did
+    // full cleanup.
+    bool path_ok            = false;
+    bool stack_ok           = false;
+    bool stub_remote_ok     = false;
+    bool result_slot_ok     = false;
+    bool pthread_t_slot_ok  = false;
+    bool self_tid_slot_ok   = false;
+    bool args_struct_ok     = false;
+
     mach_vm_address_t dlopen_addr = 0;
     mach_vm_address_t path_addr = 0;
     mach_vm_address_t stack_addr = 0;
@@ -254,6 +253,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     bool aux_dying_observed = false;
     bool bootstrap_terminated_ok = false;
     bool aux_confirmed_dead = false;
+    bool aux_never_ran = false;
     natural_t n_baseline = 0;
     bool n_baseline_valid = false;
 
@@ -282,19 +282,26 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     path_len = strlen(dylib_path) + 1;
     if (mach_vm_allocate(task, &path_addr, (mach_vm_size_t)path_len, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -4; goto out; }
+    path_ok = true;
     if (mach_vm_write(task, path_addr, (vm_offset_t)dylib_path, (mach_msg_type_number_t)path_len) != KERN_SUCCESS) { ret = -5; goto out; }
 
     if (mach_vm_allocate(task, &stack_addr, stack_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -8; goto out; }
+    stack_ok = true;
     if (mach_vm_protect(task, stack_addr, stack_size, false, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) { ret = -9; goto out; }
 
     if (mach_vm_allocate(task, &stub_remote, stub_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -11; goto out; }
+    stub_remote_ok = true;
     if (mach_vm_write(task, stub_remote, (vm_offset_t)(uintptr_t)&oll_pthread_bootstrap, (mach_msg_type_number_t)stub_size) != KERN_SUCCESS) { ret = -12; goto out; }
     if (mach_vm_protect(task, stub_remote, stub_size, false, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) { ret = -13; goto out; }
 
     if (mach_vm_allocate(task, &result_slot, kResultSlotSize, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
+    result_slot_ok = true;
     if (mach_vm_allocate(task, &pthread_t_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
+    pthread_t_slot_ok = true;
     if (mach_vm_allocate(task, &self_thread_id_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
+    self_tid_slot_ok = true;
     if (mach_vm_allocate(task, &args_struct_addr, sizeof(ThreadArgs), VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
+    args_struct_ok = true;
 
     args.path                 = path_addr;
     args.dlopen               = dlopen_addr;
@@ -356,9 +363,9 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     ret = -14;
 
 out:
-    const bool aux_never_ran = (ret == -15);
+    aux_never_ran = (ret == -15);
 
-    if (task != MACH_PORT_NULL && result_slot && !aux_never_ran) {
+    if (task != MACH_PORT_NULL && result_slot_ok && !aux_never_ran) {
         if (AuxDying(task, result_slot)) {
             aux_dying_observed = true;
             injectLog("injector: aux já em dying — aguardando grace.");
@@ -380,7 +387,7 @@ out:
         thread = MACH_PORT_NULL;
     }
 
-    if (!aux_never_ran && task != MACH_PORT_NULL && result_slot && !aux_dying_observed) {
+    if (!aux_never_ran && task != MACH_PORT_NULL && result_slot_ok && !aux_dying_observed) {
         uint32_t shutdown = 1;
         mach_vm_write(task, result_slot + kOffShutdown, (vm_offset_t)&shutdown, 4);
 
@@ -416,26 +423,40 @@ out:
     }
 
     if (task != MACH_PORT_NULL) {
-        if (aux_confirmed_dead) {
-            injectLog("injector: liberando path/args/stub/result/pthread_slot/self_tid.");
-            if (path_addr)           mach_vm_deallocate(task, path_addr,           (mach_vm_size_t)path_len);
-            if (args_struct_addr)    mach_vm_deallocate(task, args_struct_addr,    sizeof(ThreadArgs));
-            if (stub_remote)         mach_vm_deallocate(task, stub_remote,         stub_size);
-            if (result_slot)         mach_vm_deallocate(task, result_slot,         kResultSlotSize);
-            if (pthread_t_slot)      mach_vm_deallocate(task, pthread_t_slot,      8);
-            if (self_thread_id_slot) mach_vm_deallocate(task, self_thread_id_slot, 8);
-        } else {
-            snprintf(buf, sizeof(buf),
-                     "injector: aux NÃO confirmada morta — VAZANDO path(%zu)+args(%zu)+stub(%llu)+result(%llu)+pthread_slot(8)+self_tid(8).",
-                     path_len, sizeof(ThreadArgs),
-                     (unsigned long long)stub_size, (unsigned long long)kResultSlotSize);
-            injectLog(buf);
+        // v9.3: cleanup por allocation flag. Sempre libera o que sabemos
+        // que alocou e que a aux não toca mais (path, args, stack). Só
+        // segura stub/result/pthread_t_slot/self_tid se a aux pode estar viva.
+
+        bool safe_to_free_aux_regions = aux_confirmed_dead;
+
+        if (path_ok) {
+            mach_vm_deallocate(task, path_addr, (mach_vm_size_t)path_len);
+            path_ok = false;
+        }
+        if (args_struct_ok) {
+            mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
+            args_struct_ok = false;
+        }
+        if (stack_ok) {
+            if (bootstrap_terminated_ok || aux_never_ran || thread == MACH_PORT_NULL) {
+                mach_vm_deallocate(task, stack_addr, stack_size);
+                stack_ok = false;
+            } else {
+                injectLog("injector: bootstrap não confirmou morte — VAZANDO stack.");
+            }
         }
 
-        if (bootstrap_terminated_ok && stack_addr) {
-            mach_vm_deallocate(task, stack_addr, stack_size);
-        } else if (stack_addr) {
-            injectLog("injector: bootstrap não confirmou morte — VAZANDO stack.");
+        if (safe_to_free_aux_regions) {
+            injectLog("injector: liberando stub/result/pthread_slot/self_tid.");
+            if (stub_remote_ok)    { mach_vm_deallocate(task, stub_remote,         stub_size);        stub_remote_ok = false; }
+            if (result_slot_ok)    { mach_vm_deallocate(task, result_slot,         kResultSlotSize); result_slot_ok = false; }
+            if (pthread_t_slot_ok) { mach_vm_deallocate(task, pthread_t_slot,      8);               pthread_t_slot_ok = false; }
+            if (self_tid_slot_ok)  { mach_vm_deallocate(task, self_thread_id_slot, 8);               self_tid_slot_ok = false; }
+        } else {
+            snprintf(buf, sizeof(buf),
+                     "injector: aux NÃO confirmada morta — VAZANDO stub(%d)+result(%d)+pthread_slot(%d)+self_tid(%d).",
+                     stub_remote_ok, result_slot_ok, pthread_t_slot_ok, self_tid_slot_ok);
+            injectLog(buf);
         }
 
         mach_port_deallocate(mach_task_self(), task);

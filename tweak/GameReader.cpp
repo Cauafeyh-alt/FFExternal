@@ -39,13 +39,24 @@ static std::atomic<bool> g_mg_logged{false};
 static std::atomic<bool> g_global_scan_logged{false};
 static std::atomic<bool> g_local_logged{false};
 static std::atomic<bool> g_name_scan_logged{false};
+static std::atomic<bool> g_budget_logged{false};
 
 static std::mutex g_stateMu;
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 static u64 g_cached_list_addr = 0;
 static auto g_last_scan_time = std::chrono::steady_clock::now();
 
+// v9.2: rate-limit para FindListFromMG. Sem isso, se MG válida mas lista
+// não encontrada, o loop martela 0x40000 leituras a cada 16 ms.
+static auto g_last_list_attempt = std::chrono::steady_clock::now() - std::chrono::hours(1);
+static std::mutex g_list_attempt_mu;
+
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
+
+static u64 now_ms() {
+    return (u64)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 static void grLog(const char* msg) {
     const char* home = getenv("HOME");
@@ -114,12 +125,11 @@ static std::vector<Range> Regions(task_t t) {
 static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::vector<Range>& ranges) {
     if (!needle || !*needle) return 0;
     size_t nl = strlen(needle); const size_t CHUNK = 4*1024*1024; std::vector<uint8_t> buf(CHUNK);
-    auto now = [](){ return (u64)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     for (const auto& r : ranges) {
-        if (now() > deadlineMs) return 0; if (r.size < nl || r.size > 0x40000000ULL) continue;
+        if (now_ms() > deadlineMs) return 0; if (r.size < nl || r.size > 0x40000000ULL) continue;
         u64 off = 0;
         while (off < r.size) {
-            if (now() > deadlineMs) return 0; size_t toRead = (size_t)std::min<u64>(CHUNK, r.size - off); if (!toRead) break;
+            if (now_ms() > deadlineMs) return 0; size_t toRead = (size_t)std::min<u64>(CHUNK, r.size - off); if (!toRead) break;
             if (!ReadRaw(t, r.base+off, buf.data(), toRead)) { off += toRead; continue; }
             if (toRead >= nl) {
                 const uint8_t* end = buf.data() + (toRead - nl); const uint8_t* p = buf.data();
@@ -138,12 +148,11 @@ static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::v
 
 static bool FindQword(task_t t, u64 val, u64 deadlineMs, const std::vector<Range>& ranges, u64& out) {
     out = 0; const size_t CHUNK = 8*1024*1024; std::vector<u64> qbuf(CHUNK/8);
-    auto now = [](){ return (u64)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     for (const auto& r : ranges) {
-        if (now() > deadlineMs) return false; if (r.size < 8 || r.size > 0x40000000ULL) continue;
+        if (now_ms() > deadlineMs) return false; if (r.size < 8 || r.size > 0x40000000ULL) continue;
         u64 off = 0;
         while (off < r.size) {
-            if (now() > deadlineMs) return false; u64 abs = r.base + off;
+            if (now_ms() > deadlineMs) return false; u64 abs = r.base + off;
             if (abs & 7ULL) { off += (8 - (abs & 7ULL)); continue; }
             u64 remain = r.size - off; size_t toRead = (size_t)std::min<u64>(CHUNK, remain) & ~(size_t)7;
             if (toRead < 8) break; if (!ReadRaw(t, abs, qbuf.data(), toRead)) { off += toRead; continue; }
@@ -187,7 +196,7 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
 
     if (ranges.empty()) { grLog("FALHA: nenhuma região de memória"); return 0; }
 
-    u64 deadline = (u64)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() + 45000ULL;
+    u64 deadline = now_ms() + 45000ULL;
     u64 gfStr = FindString(t, "GameFacade", deadline, ranges);
     if (!gfStr) { grLog("FALHA: string 'GameFacade' não encontrada"); return 0; }
 
@@ -267,7 +276,7 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
     u64 items = 0; u32 size = 0;
     if (!Rd(t, listAddr + 0x10, &items, 8) || items < 0x100000000ULL) return false;
     if (!Rd(t, listAddr + 0x18, &size, 4)) return false;
-    if (size < 1 || size > 60) return false; 
+    if (size < 1 || size > 60) return false;
 
     u64 array_data = 0; u32 array_max = 0;
     if (!Rd(t, items + 0x10, &array_data, 8) || array_data < 0x100000000ULL) return false;
@@ -285,11 +294,19 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
 
 static void SetOffsetsLocked(u64 tr_off, u64 pos_off) { std::lock_guard<std::mutex> lk(g_stateMu); g_transform_off = tr_off; g_position_off = pos_off; }
 
-static u64 FindListFromMG(task_t t, u64 mg) {
-    if (!mg) return 0; std::vector<u64> bases = { mg }; u64 matchObj = 0;
+// v9.2: FindListFromMG agora recebe deadline. Checa a cada 256 iterações
+// para não martelar now_ms() em loop apertado.
+static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
+    if (!mg) return 0;
+    std::vector<u64> bases = { mg }; u64 matchObj = 0;
     if (Rd(t, mg + 0x90, &matchObj, 8) && matchObj > 0x100000000ULL) bases.push_back(matchObj);
+    int budget_tick = 0;
     for (u64 base : bases) {
         for (u64 off = 0; off < 0x40000; off += 8) {
+            if ((++budget_tick & 0xFF) == 0 && now_ms() > deadline_ms) {
+                if (!g_budget_logged.exchange(true)) grLog("FindListFromMG: deadline hit, abortando scan");
+                return 0;
+            }
             u64 listAddr = 0; if (!Rd(t, base + off, &listAddr, 8) || listAddr < 0x100000000ULL) continue;
             u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
             if (ValidateList(t, listAddr, tr_off, pos_off, &players)) {
@@ -306,16 +323,20 @@ static u64 FindListFromMG(task_t t, u64 mg) {
     return 0;
 }
 
-static u64 FindPlayerListGlobal(task_t t) {
+// v9.2: FindPlayerListGlobal recebe deadline e aborta dentro do chunk scan.
+// Corrige também o underflow de to_read < 0x20.
+static u64 FindPlayerListGlobal(task_t t, u64 deadline_ms) {
     auto ranges = Regions(t); if (ranges.empty()) return 0;
     grLog("Iniciando varredura global...");
     const size_t CHUNK_SIZE = 4 * 1024 * 1024; std::vector<uint8_t> buffer(CHUNK_SIZE);
     for (const auto& r : ranges) {
         if (r.size < 0x1000) continue;
         for (u64 off = 0; off < r.size; off += CHUNK_SIZE) {
+            if (now_ms() > deadline_ms) { grLog("FindPlayerListGlobal: deadline hit, abortando"); return 0; }
             size_t to_read = (size_t)std::min<u64>(CHUNK_SIZE, r.size - off);
             if (!ReadRaw(t, r.base + off, buffer.data(), to_read)) continue;
-            for (size_t i = 0; i < to_read - 0x20; i += 8) {
+            if (to_read < 0x20) continue; // v9.2: mata underflow de to_read - 0x20
+            for (size_t i = 0; i + 0x20 <= to_read; i += 8) { // v9.2: forma sem subtração
                 u64 list_addr = r.base + off + i; u64 items = 0; u32 size = 0;
                 memcpy(&items, buffer.data() + i + 0x10, 8);
                 memcpy(&size,  buffer.data() + i + 0x18, 4);
@@ -390,7 +411,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
             if (!std::isnan(aim[0]) && !std::isnan(aim[1]) && !(aim[0] == 0.0f && aim[1] == 0.0f)) return p.address;
         }
     }
-    for (const auto& p : rows) { 
+    for (const auto& p : rows) {
         if (!p.is_bot && p.have_transform && p.health > 0.0f && (fabsf(p.x) > 0.1f || fabsf(p.y) > 0.1f || fabsf(p.z) > 0.1f)) return p.address;
     }
     return 0;
@@ -401,12 +422,29 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     u64 listAddr = 0; u64 tr_off = 0, pos_off = 0;
     { std::lock_guard<std::mutex> lk(g_stateMu); listAddr = g_cached_list_addr; tr_off = g_transform_off; pos_off = g_position_off; }
     if (!listAddr) {
-        listAddr = FindListFromMG(t, mg);
+        // v9.2: rate-limit FindListFromMG a 1 tentativa/segundo.
+        bool should_try_list = false;
+        {
+            std::lock_guard<std::mutex> lk(g_list_attempt_mu);
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_list_attempt).count() >= 1000) {
+                g_last_list_attempt = now;
+                should_try_list = true;
+            }
+        }
+        if (should_try_list) {
+            u64 deadline = now_ms() + 200; // v9.2: 200 ms por chamada
+            listAddr = FindListFromMG(t, mg, deadline);
+        }
         if (!listAddr) {
             bool should_scan = false;
             { std::lock_guard<std::mutex> lk(g_stateMu); auto now = std::chrono::steady_clock::now();
               if (std::chrono::duration_cast<std::chrono::seconds>(now - g_last_scan_time).count() >= 5) { g_last_scan_time = now; should_scan = true; } }
-            if (should_scan) { listAddr = FindPlayerListGlobal(t); if (listAddr) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = listAddr; } }
+            if (should_scan) {
+                u64 deadline = now_ms() + 1500; // v9.2: 1500 ms para global
+                listAddr = FindPlayerListGlobal(t, deadline);
+                if (listAddr) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = listAddr; }
+            }
         } else { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = listAddr; }
         if (!listAddr) return 0;
         { std::lock_guard<std::mutex> lk(g_stateMu); tr_off = g_transform_off; pos_off = g_position_off; }
@@ -414,7 +452,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     u64 items = 0; u32 cnt  = 0;
     if (!Rd(t, listAddr + 0x10, &items, 8) || !items) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0; }
     if (!Rd(t, listAddr + 0x18, &cnt,  4) || cnt < 1 || cnt > 60) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0; }
-    
+
     out.reserve((size_t)cnt); int lastIsQuat = -1; int valid_count = 0; u64 name_off = g_name_off.load();
     for (u32 i = 0; i < cnt; ++i) {
         u64 p = 0; if (!Rd(t, items + 0x20 + (u64)i*8, &p, 8) || !p || p < 0x100000000ULL) continue;
@@ -450,7 +488,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
             }
         }
     }
-    
+
     return (int)out.size();
 }
 
@@ -532,7 +570,7 @@ void GameReader::AimbotThread() {
         float bestAng = cfg.aimbot_fov; u64 bestP = 0; float bestPitch = 0, bestYaw = 0;
         for (const auto& r : rows) {
             if (r.address == local || r.is_bot || r.team == lp->team || !r.have_transform) continue;
-            if (r.health <= 0.0f) continue; // v7.1: exclui 0 (morto) E -1 (falha de leitura)
+            if (r.health <= 0.0f) continue;
             float dx = r.x - lp->x; float dy = (r.y + 1.5f) - lp->y; float dz = r.z - lp->z;
             float tp, ty; VecToAngles(dx, dy, dz, tp, ty); float ad = AngleDist(lp->pitch, lp->yaw, tp, ty);
             if (ad < bestAng) { bestAng = ad; bestP = r.address; bestPitch = tp; bestYaw = ty; }
