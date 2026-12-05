@@ -30,18 +30,47 @@ park:
     blr     x21              // usleep(100000)
     b       park
 
-// x0 = args_struct { path, dlopen, pthread_exit, result_slot, usleep }
+// x0 = args_struct { path, dlopen, pthread_exit, result_slot, usleep,
+//                    mach_thread_self_fn, thread_info_fn, self_thread_id_slot }
 // x19=path x20=dlopen x21=pthread_exit x22=result_slot x23=usleep
+// x24=mach_thread_self x25=thread_info x26=args_struct x27=self_thread_id_slot
 _oll_thread_func:
     stp     x19, x20, [sp, #-16]!
     stp     x21, x22, [sp, #-16]!
-    stp     x23, x29, [sp, #-16]!
-    stp     x30, xzr, [sp, #-16]!
+    stp     x23, x24, [sp, #-16]!
+    stp     x25, x26, [sp, #-16]!
+    stp     x27, x28, [sp, #-16]!
+    stp     x29, x30, [sp, #-16]!
     mov     x29, sp
 
-    ldp     x19, x20, [x0]       // path, dlopen
-    ldp     x21, x22, [x0, #16]  // pthread_exit, result_slot
-    ldr     x23, [x0, #32]       // usleep (ponteiro da libc)
+    mov     x26, x0              // args_struct
+
+    ldp     x19, x20, [x26]      // path, dlopen
+    ldp     x21, x22, [x26, #16] // pthread_exit, result_slot
+    ldr     x23, [x26, #32]      // usleep_fn
+    ldr     x24, [x26, #40]      // mach_thread_self_fn
+    ldr     x25, [x26, #48]      // thread_info_fn
+    ldr     x27, [x26, #56]      // self_thread_id_slot
+
+    // Record own kernel-unique thread_id BEFORE dlopen.
+    // mach_thread_self() returns the port for the calling thread.
+    blr     x24
+    mov     w8, w0               // port name (target namespace)
+
+    // thread_info(port, THREAD_IDENTIFIER_INFO=18, buf, &cnt)
+    // struct thread_identifier_info = { u64 thread_id; u64 thread_handle; u64 dispatch_qaddr; }
+    // buf needs 24 bytes; count = THREAD_IDENTIFIER_INFO_COUNT = 6
+    sub     sp, sp, #32
+    mov     w0, w8
+    mov     w1, #18              // THREAD_IDENTIFIER_INFO
+    mov     x2, sp               // buf
+    add     x3, sp, #24          // &count
+    mov     w4, #6               // THREAD_IDENTIFIER_INFO_COUNT
+    str     w4, [x3]
+    blr     x25
+    ldr     x8, [sp]             // buf[0..7] = thread_id
+    str     x8, [x27]            // self_thread_id_slot = thread_id
+    add     sp, sp, #32
 
     // dlopen(path, RTLD_NOW=2)
     mov     x0, x19
@@ -67,7 +96,7 @@ poll_loop:
     ldr     w10, [x22, #260]
     cbnz    w10, do_exit
     mov     x0, #50000           // 50 ms
-    blr     x23                  // usleep(50000) — chamada libc, não syscall
+    blr     x23                  // usleep(50000)
     b       poll_loop
 
 do_exit:
@@ -78,8 +107,11 @@ do_exit:
     mov     x0, #0
     blr     x21                  // pthread_exit(NULL) — não retorna
 
-    ldp     x30, xzr, [sp], #16
-    ldp     x23, x29, [sp], #16
+    // Restore only reached if pthread_exit somehow returns (shouldn't).
+    ldp     x29, x30, [sp], #16
+    ldp     x27, x28, [sp], #16
+    ldp     x25, x26, [sp], #16
+    ldp     x23, x24, [sp], #16
     ldp     x21, x22, [sp], #16
     ldp     x19, x20, [sp], #16
     ret

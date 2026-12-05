@@ -8,10 +8,11 @@
 //   -1   bad arguments: null/empty path, non-absolute, not in allowlist,
 //        pid not found, or target == self
 //   -2   task_for_pid failed (missing entitlement or dead proc)
-//   -3   failed to resolve dlopen/pthread_create/pthread_exit/usleep
+//   -3   failed to resolve dlopen/pthread_create/pthread_exit/usleep/
+//        mach_thread_self/thread_info
 //   -4   mach_vm_allocate(path_addr) failed
 //   -5   mach_vm_write(path_addr) failed
-//   -6   mach_vm_allocate(result_slot/pthread_t_slot/args_struct) failed
+//   -6   mach_vm_allocate(result_slot/self_thread_id_slot/args_struct) failed
 //   -7   mach_vm_write(args_struct) failed
 //   -8   mach_vm_allocate(stack_addr) failed
 //   -9   mach_vm_protect(stack_addr) failed
@@ -28,44 +29,49 @@
 //     then parks in a usleep(100ms) loop. Killed via thread_terminate().
 //     thread_terminate is reliable because the bootstrap is in a syscall
 //     loop (interruptible).
-//   - "aux" pthread: runs dlopen, writes result flag 1/2/3 to
-//     result_slot+264, then polls result_slot+260 (shutdown) at 50 ms.
-//     On shutdown=1, writes intent=4 (result_slot+268) and dying=7
+//   - "aux" pthread: runs mach_thread_self() → thread_info(...) to record
+//     its own kernel-unique thread_id, then dlopen(), writes result flag
+//     1/2/3 to result_slot+264, then polls result_slot+260 (shutdown) at
+//     50 ms. On shutdown=1, writes intent=4 (result_slot+268) and dying=7
 //     (result_slot+272), then calls pthread_exit().
 //     NOTE: intent and dying are *intent signals*, not proof of death.
 //     pthread_exit does not return, so no in-memory flag can prove the
 //     thread is gone.
 //
-// Cleanup contract (v2 — real thread_info confirmation):
+// Cleanup contract (v3 — kernel-unique thread_id confirmation):
 //   1. thread_terminate() the bootstrap thread unconditionally.
 //   2. Write shutdown=1 to result_slot+260.
-//   3. ConfirmAuxDead() — reads the pthread_t from pthread_t_slot as a
-//      raw word. Darwin's pthread_t carries a mach port name in its low
-//      32 bits on supported xnu builds. Calls task_threads() on the
-//      target and compares port names. If the port is absent from the
-//      live thread list, OR the target's total thread count has fallen
-//      back to the pre-injection baseline, the aux thread is dead —
-//      confirmed by the kernel, not by a memory flag.
+//   3. ConfirmAuxDead() — reads the 8-byte thread_id the aux wrote to
+//      self_thread_id_slot BEFORE dlopen. Iterates task_threads() on the
+//      target, calls thread_info(THREAD_IDENTIFIER_INFO) on each thread,
+//      and compares thread_id fields. thread_id is a kernel-unique
+//      64-bit identifier that does NOT change across port namespaces,
+//      so this comparison is correct (unlike comparing mach port names).
+//      If no thread in the target carries the aux's thread_id across
+//      >=2 consecutive polls AND total thread count <= baseline, the
+//      aux thread is dead — confirmed by the kernel, not by a memory
+//      flag and not by a namespace-fragile port-name guess.
 //   4. Free path_addr, args_struct_addr, stack_addr, and the bootstrap
 //      thread port unconditionally (aux never touches them post-spawn).
-//   5. Free stub_remote, result_slot, and pthread_t_slot ONLY if step 3
-//      confirmed death.
+//   5. Free stub_remote, result_slot, and self_thread_id_slot ONLY if
+//      step 3 confirmed death.
 //   6. If step 3 did not confirm (rare — aux wedged in dlopen, or
-//      scheduler starved, or task_threads returns transient error),
+//      scheduler starved, or thread_info returns transient error),
 //      LEAK those three regions (~700 B). A leak beats use-after-free
 //      in a live thread, which would crash the target process.
 //
 // result_slot layout (384 B allocated):
-//   +260  shutdown   (injector → aux)
-//   +264  result     (aux → injector: 1=ok 2=pc failed 3=dlopen null)
-//   +268  intent     (aux → injector: 4 = about to pthread_exit)
-//   +272  dying      (aux → injector: 7 = written just before exit)
-//   +276..+383       unused
+//   +260  shutdown        (injector → aux)
+//   +264  result          (aux → injector: 1=ok 2=pc failed 3=dlopen null)
+//   +268  intent          (aux → injector: 4 = about to pthread_exit)
+//   +272  dying           (aux → injector: 7 = written just before exit)
+//   +276..+383            unused
 //
-// pthread_t_slot (8 B) holds the word written by pthread_create() inside
-// the target. The injector reads it, masks the low 32 bits as a mach port
-// name in the target's namespace, and iterates task_threads() looking for
-// that name. Absence from the live list is the confirmation.
+// self_thread_id_slot (8 B) holds the aux's own thread_id, written by
+// the aux via thread_info(mach_thread_self(), THREAD_IDENTIFIER_INFO)
+// before dlopen. This is the ONLY field the injector trusts to confirm
+// death — thread_id is a kernel attribute, port-name comparison across
+// namespaces is NOT reliable (the previous design's bug).
 
 #ifdef __cplusplus
 extern "C" {

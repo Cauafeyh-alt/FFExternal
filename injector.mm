@@ -3,6 +3,7 @@
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <mach/thread_act.h>
+#include <mach/thread_info.h>
 #include <mach/arm/thread_status.h>
 #include <mach/task_info.h>
 #include <sys/sysctl.h>
@@ -27,6 +28,9 @@ struct ThreadArgs {
     mach_vm_address_t pthread_exit;
     mach_vm_address_t result_slot;
     mach_vm_address_t usleep_fn;
+    mach_vm_address_t mach_thread_self_fn;
+    mach_vm_address_t thread_info_fn;
+    mach_vm_address_t self_thread_id_slot;
 };
 
 extern "C" void oll_pthread_bootstrap();
@@ -95,6 +99,16 @@ static void* resolve_sym(const char* name) {
     return sym;
 }
 
+static void* resolve_kernel_sym(const char* name) {
+    if (!name) return NULL;
+    void *h = dlopen("/usr/lib/system/libsystem_kernel.dylib", RTLD_NOW);
+    void *sym = h ? dlsym(h, name) : NULL;
+    if (!sym) {
+        sym = dlsym(RTLD_DEFAULT, name);
+    }
+    return sym;
+}
+
 static bool AuxDying(task_t task, mach_vm_address_t result_slot) {
     if (!task || !result_slot) return false;
     uint32_t dying = 0;
@@ -125,17 +139,29 @@ static bool GetThreadCount(task_t task, natural_t& count_out) {
     return true;
 }
 
-// ConfirmAuxDead — prova de kernel que a aux sumiu.
-// 
-// Para evitar o chute dos 32 bits inferiores do pthread_t, lemos a struct 
-// real _pthread no target (offset 0x10 = mach_port_t thread_port).
-// Se falhar, usa o fallback dos 32 bits (melhor que nada).
+// ConfirmAuxDead — kernel-unique thread_id confirmation.
+//
+// The previous design compared low 32 bits of pthread_t (port name in the
+// TARGET's namespace) against mach port names returned by task_threads
+// (port names in the INJECTOR's namespace). Port rights are renegotiated
+// on transfer between tasks, so those names NEVER match — the whole check
+// was silently wrong and the "conservative LEAK" path was masking it.
+//
+// thread_id (THREAD_IDENTIFIER_INFO) is a kernel-unique 64-bit attribute
+// that does NOT change across port namespaces. The aux writes its own
+// thread_id to self_thread_id_slot BEFORE dlopen; the injector reads it,
+// iterates task_threads on the target, calls thread_info on each thread,
+// and compares thread_id fields. This comparison is namespace-agnostic
+// and correct.
+//
+// If the aux never wrote thread_id (killed before dlopen, scheduler
+// starved), we cannot confirm — return false and let the caller LEAK.
 static bool ConfirmAuxDead(task_t task,
-                           mach_vm_address_t pthread_t_slot,
+                           mach_vm_address_t self_thread_id_slot,
                            natural_t baseline_count,
                            bool baseline_valid,
                            int timeout_ms) {
-    if (task == MACH_PORT_NULL || !pthread_t_slot) return false;
+    if (task == MACH_PORT_NULL || !self_thread_id_slot) return false;
     if (!baseline_valid) return false;
 
     auto start = std::chrono::steady_clock::now();
@@ -144,27 +170,14 @@ static bool ConfirmAuxDead(task_t task,
     const int kNeededConsecutive = 2;
 
     while (true) {
-        uint64_t pt = 0;
+        uint64_t self_tid = 0;
         mach_vm_size_t got = 0;
-        if (mach_vm_read_overwrite(task, pthread_t_slot, 8,
-                                    (mach_vm_address_t)&pt, &got) != KERN_SUCCESS
-            || got != 8) {
+        if (mach_vm_read_overwrite(task, self_thread_id_slot, 8,
+                                    (mach_vm_address_t)&self_tid, &got) != KERN_SUCCESS
+            || got != 8 || self_tid == 0) {
             consecutive_ok = 0;
         } else {
-            uint32_t port_name = (uint32_t)(pt & 0xFFFFFFFFu); // fallback
-            uint32_t struct_port = 0;
-            mach_vm_size_t got_port = 0;
-
-            // _pthread struct layout no xnu: 
-            // uint64_t sig; uint32_t option; uint32_t pad; mach_port_t thread_port;
-            // offset de thread_port = 0x10.
-            if (pt > 0x100000000ULL && 
-                mach_vm_read_overwrite(task, pt + 0x10, 4, (mach_vm_address_t)&struct_port, &got_port) == KERN_SUCCESS 
-                && got_port == 4 && struct_port != 0) {
-                port_name = struct_port;
-            }
-
-            bool found_in_list = false;
+            bool found = false;
             natural_t live_count = 0;
             bool count_ok_now = false;
 
@@ -173,14 +186,16 @@ static bool ConfirmAuxDead(task_t task,
             if (task_threads(task, &threads, &count) == KERN_SUCCESS && threads) {
                 live_count = (natural_t)count;
                 count_ok_now = (live_count <= baseline_count);
-                if (port_name != 0) {
-                    for (mach_msg_type_number_t i = 0; i < count; ++i) {
-                        if ((uint32_t)(uintptr_t)threads[i] == port_name) {
-                            found_in_list = true;
+                for (mach_msg_type_number_t i = 0; i < count; ++i) {
+                    if (threads[i] != MACH_PORT_NULL) {
+                        struct thread_identifier_info ti;
+                        memset(&ti, 0, sizeof(ti));
+                        mach_msg_type_number_t ti_cnt = THREAD_IDENTIFIER_INFO_COUNT;
+                        if (thread_info(threads[i], THREAD_IDENTIFIER_INFO,
+                                        (thread_info_t)&ti, &ti_cnt) == KERN_SUCCESS) {
+                            if (ti.thread_id == self_tid) found = true;
                         }
-                        if (threads[i] != MACH_PORT_NULL) {
-                            mach_port_deallocate(mach_task_self(), threads[i]);
-                        }
+                        mach_port_deallocate(mach_task_self(), threads[i]);
                     }
                 }
                 mach_vm_deallocate(mach_task_self(),
@@ -188,7 +203,7 @@ static bool ConfirmAuxDead(task_t task,
                                    (mach_vm_size_t)count * sizeof(thread_act_t));
             }
 
-            if (port_name != 0 && !found_in_list && count_ok_now) {
+            if (!found && count_ok_now) {
                 consecutive_ok++;
                 if (consecutive_ok >= kNeededConsecutive) return true;
             } else {
@@ -212,6 +227,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     mach_vm_address_t result_slot = 0;
     mach_vm_address_t args_struct_addr = 0;
     mach_vm_address_t pthread_t_slot = 0;
+    mach_vm_address_t self_thread_id_slot = 0;
 
     size_t path_len = 0;
     mach_vm_size_t stack_size = 0x100000;
@@ -227,10 +243,13 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     void* pthread_create_fn = NULL;
     void* pthread_exit_fn = NULL;
     void* usleep_fn = NULL;
+    void* mach_thread_self_fn = NULL;
+    void* thread_info_fn = NULL;
     uint32_t done_flag = 0;
     mach_vm_size_t got = 0;
 
-    ThreadArgs args = { 0, 0, 0, 0, 0 };
+    ThreadArgs args;
+    memset(&args, 0, sizeof(args));
     uint64_t offset_thread_func = 0;
 
     bool aux_dying_observed = false;
@@ -253,11 +272,14 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     injectLog("injector: task_for_pid ok");
 
     dlopen_addr = (mach_vm_address_t)(uintptr_t)dlsym(RTLD_DEFAULT, "dlopen");
-    pthread_create_fn = resolve_sym("pthread_create");
-    pthread_exit_fn = resolve_sym("pthread_exit");
-    usleep_fn = resolve_sym("usleep");
+    pthread_create_fn    = resolve_sym("pthread_create");
+    pthread_exit_fn      = resolve_sym("pthread_exit");
+    usleep_fn            = resolve_sym("usleep");
+    mach_thread_self_fn  = resolve_kernel_sym("mach_thread_self");
+    thread_info_fn       = resolve_kernel_sym("thread_info");
 
-    if (!dlopen_addr || !pthread_create_fn || !pthread_exit_fn || !usleep_fn) { ret = -3; goto out; }
+    if (!dlopen_addr || !pthread_create_fn || !pthread_exit_fn || !usleep_fn
+        || !mach_thread_self_fn || !thread_info_fn) { ret = -3; goto out; }
 
     path_len = strlen(dylib_path) + 1;
     if (mach_vm_allocate(task, &path_addr, (mach_vm_size_t)path_len, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -4; goto out; }
@@ -272,13 +294,17 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
 
     if (mach_vm_allocate(task, &result_slot, kResultSlotSize, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
     if (mach_vm_allocate(task, &pthread_t_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
+    if (mach_vm_allocate(task, &self_thread_id_slot, 8, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
     if (mach_vm_allocate(task, &args_struct_addr, sizeof(ThreadArgs), VM_FLAGS_ANYWHERE) != KERN_SUCCESS) { ret = -6; goto out; }
 
-    args.path         = path_addr;
-    args.dlopen       = dlopen_addr;
-    args.pthread_exit = (mach_vm_address_t)pthread_exit_fn;
-    args.result_slot  = result_slot;
-    args.usleep_fn    = (mach_vm_address_t)(uintptr_t)usleep_fn;
+    args.path                 = path_addr;
+    args.dlopen               = dlopen_addr;
+    args.pthread_exit         = (mach_vm_address_t)pthread_exit_fn;
+    args.result_slot          = result_slot;
+    args.usleep_fn            = (mach_vm_address_t)(uintptr_t)usleep_fn;
+    args.mach_thread_self_fn  = (mach_vm_address_t)(uintptr_t)mach_thread_self_fn;
+    args.thread_info_fn       = (mach_vm_address_t)(uintptr_t)thread_info_fn;
+    args.self_thread_id_slot  = self_thread_id_slot;
 
     if (mach_vm_write(task, args_struct_addr, (vm_offset_t)&args, sizeof(ThreadArgs)) != KERN_SUCCESS) { ret = -7; goto out; }
 
@@ -377,14 +403,14 @@ out:
         aux_confirmed_dead = true;
         injectLog("injector: pthread_create falhou antes do aux — cleanup total.");
     } else if (task != MACH_PORT_NULL && aux_dying_observed) {
-        if (ConfirmAuxDead(task, pthread_t_slot, n_baseline, n_baseline_valid, 5000)) {
+        if (ConfirmAuxDead(task, self_thread_id_slot, n_baseline, n_baseline_valid, 5000)) {
             aux_confirmed_dead = true;
             snprintf(buf, sizeof(buf),
-                     "injector: thread_info confirm (port struct + count<=baseline) baseline=%u.",
+                     "injector: thread_id confirm (kernel-attr match + count<=baseline) baseline=%u.",
                      (unsigned)n_baseline);
             injectLog(buf);
         } else {
-            injectLog("injector: thread_info NÃO confirmou morte — conservador, LEAK.");
+            injectLog("injector: thread_id NÃO confirmou morte — conservador, LEAK.");
         }
     } else if (task != MACH_PORT_NULL && !aux_dying_observed) {
         injectLog("injector: dying nunca observado — conservador, LEAK.");
@@ -392,15 +418,16 @@ out:
 
     if (task != MACH_PORT_NULL) {
         if (aux_confirmed_dead) {
-            injectLog("injector: liberando path/args/stub/result/pthread_slot.");
-            if (path_addr)        mach_vm_deallocate(task, path_addr,        (mach_vm_size_t)path_len);
-            if (args_struct_addr) mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
-            if (stub_remote)      mach_vm_deallocate(task, stub_remote,      stub_size);
-            if (result_slot)      mach_vm_deallocate(task, result_slot,      kResultSlotSize);
-            if (pthread_t_slot)   mach_vm_deallocate(task, pthread_t_slot,   8);
+            injectLog("injector: liberando path/args/stub/result/pthread_slot/self_tid.");
+            if (path_addr)           mach_vm_deallocate(task, path_addr,           (mach_vm_size_t)path_len);
+            if (args_struct_addr)    mach_vm_deallocate(task, args_struct_addr,    sizeof(ThreadArgs));
+            if (stub_remote)         mach_vm_deallocate(task, stub_remote,         stub_size);
+            if (result_slot)         mach_vm_deallocate(task, result_slot,         kResultSlotSize);
+            if (pthread_t_slot)      mach_vm_deallocate(task, pthread_t_slot,      8);
+            if (self_thread_id_slot) mach_vm_deallocate(task, self_thread_id_slot, 8);
         } else {
             snprintf(buf, sizeof(buf),
-                     "injector: aux NÃO confirmada morta — VAZANDO path(%zu)+args(%zu)+stub(%llu)+result(%llu)+pthread_slot(8).",
+                     "injector: aux NÃO confirmada morta — VAZANDO path(%zu)+args(%zu)+stub(%llu)+result(%llu)+pthread_slot(8)+self_tid(8).",
                      path_len, sizeof(ThreadArgs),
                      (unsigned long long)stub_size, (unsigned long long)kResultSlotSize);
             injectLog(buf);
