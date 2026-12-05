@@ -20,8 +20,9 @@ static NSString *const kKeyAimbotFOV = @"aimbot_fov";
 static NSString *const kTargetProc   = @"FreeFire";
 static NSString *const kOverlayDylib = @"FFOverlay.dylib";
 static NSString *const kProbeDylib   = @"FFOverlay_probe.dylib";
-static NSString *const kOverlayMarker = @"FFOverlay_ok.txt";
-static NSString *const kProbeMarker   = @"FFProbe_ok.txt";
+static NSString *const kOverlayMarker     = @"FFOverlay_ok.txt";    // ctor marker
+static NSString *const kOverlayDataMarker = @"FFOverlay_data.txt";  // v9.4: snapshot marker
+static NSString *const kProbeMarker       = @"FFProbe_ok.txt";
 
 static NSString *GroupDirContainer(void) {
     NSURL *url = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kAppGroupID];
@@ -78,6 +79,16 @@ static BOOL MarkerExistsFresh(NSString *fileName, NSDate *sinceDate) {
     }
     return NO;
 }
+static NSString *ReadMarkerAny(NSString *fileName) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    [paths addObject:[NSString stringWithFormat:@"%@/%@", kFallbackDir, fileName]];
+    [paths addObjectsFromArray:FindFilesInContainers(fileName)];
+    for (NSString *p in paths) {
+        NSString *s = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (s) return s;
+    }
+    return nil;
+}
 static NSError* DeleteMarkers(NSString *fileName) {
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
     [paths addObject:[NSString stringWithFormat:@"%@/%@", kFallbackDir, fileName]];
@@ -114,13 +125,6 @@ static BOOL SaveConfig(NSDictionary *d) {
     return any;
 }
 
-__attribute__((unused))
-static void WriteManualMarker(NSString *fileName) {
-    NSString *content = [NSString stringWithFormat:@"MANUAL\n%@\n", [NSDate date]];
-    [[NSFileManager defaultManager] createFileAtPath:[NSString stringWithFormat:@"%@/%@", kFallbackDir, fileName]
-                                            contents:[content dataUsingEncoding:NSUTF8StringEncoding] attributes:nil];
-}
-
 @interface FFViewController : UIViewController
 @property (nonatomic, strong) NSMutableDictionary *config;
 @property (nonatomic, strong) UISwitch   *espSwitch;
@@ -150,7 +154,7 @@ static void WriteManualMarker(NSString *fileName) {
     UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
     [self.view addSubview:scroll];
     CGFloat y = 40.0; CGFloat w = self.view.bounds.size.width - 40.0;
-    
+
     self.espSwitch = [self addSwitchRow:@"ESP (caixas)" y:y w:w in:scroll]; y += 50;
     self.lineSwitch = [self addSwitchRow:@"ESP (linhas)" y:y w:w in:scroll]; y += 50;
     self.nameSwitch = [self addSwitchRow:@"ESP (nomes)" y:y w:w in:scroll]; y += 50;
@@ -170,14 +174,14 @@ static void WriteManualMarker(NSString *fileName) {
     self.probeBtn = [self buttonWithTitle:@"Injetar Probe agora" action:@selector(injectProbeTapped) y:y w:w in:scroll]; y += 50;
     self.diagBtn = [self buttonWithTitle:@"Rodar Diagnóstico (Device)" action:@selector(runDiagnosticsTapped) y:y w:w in:scroll];
     self.diagBtn.backgroundColor = [UIColor colorWithRed:0.20 green:0.20 blue:0.50 alpha:1.0]; y += 50;
-    
+
     [self buttonWithTitle:@"Verificar markers (fresco)" action:@selector(checkMarkersTapped) y:y w:w in:scroll]; y += 50;
     [self buttonWithTitle:@"Apagar markers" action:@selector(clearMarkersTapped) y:y w:w in:scroll]; y += 50;
-    
-    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 220)];
+
+    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, y, w, 260)];
     self.statusLabel.numberOfLines = 0; self.statusLabel.textColor = [UIColor colorWithWhite:0.7 alpha:1.0];
-    self.statusLabel.font = [UIFont systemFontOfSize:11]; [scroll addSubview:self.statusLabel]; y += 240;
-    
+    self.statusLabel.font = [UIFont systemFontOfSize:11]; [scroll addSubview:self.statusLabel]; y += 280;
+
     scroll.contentSize = CGSizeMake(self.view.bounds.size.width, y);
     [self logStatus:[NSString stringWithFormat:@"Plist: %@", PlistPath()]];
 }
@@ -217,13 +221,25 @@ static void WriteManualMarker(NSString *fileName) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableString *report = [NSMutableString string];
         [report appendFormat:@"UID: %d\n", (int)getuid()];
+
+        // v9.4: mostra os dois markers separados — ctor e data.
+        NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-600];
+        BOOL ctorFresh = MarkerExistsFresh(kOverlayMarker, cutoff);
+        BOOL dataFresh = MarkerExistsFresh(kOverlayDataMarker, cutoff);
+        [report appendFormat:@"\n--- Markers ---\n"];
+        [report appendFormat:@"ctor (FFOverlay_ok): %s\n", ctorFresh ? "fresco" : "ausente/velho"];
+        [report appendFormat:@"data (FFOverlay_data): %s\n", dataFresh ? "fresco" : "ausente/velho"];
+        NSString *dataBody = ReadMarkerAny(kOverlayDataMarker);
+        if (dataBody) [report appendFormat:@"data conteudo:\n  %@\n",
+                       [dataBody stringByReplacingOccurrencesOfString:@"\n" withString:@"\n  "]];
+
         [report appendString:@"\n--- onInject.log (FF container) ---\n"];
         NSArray *logs = FindFilesInContainers(@"onInject.log");
         if (logs.count > 0) {
             NSString *logPath = logs[0]; [report appendFormat:@"Path: %@\n", logPath];
             NSString *log = [NSString stringWithContentsOfFile:logPath encoding:NSUTF8StringEncoding error:nil];
             NSArray *lines = [log componentsSeparatedByString:@"\n"];
-            NSUInteger start = lines.count > 20 ? lines.count - 20 : 0;
+            NSUInteger start = lines.count > 30 ? lines.count - 30 : 0;
             for (NSUInteger i = start; i < lines.count; ++i) {
                 NSString *ln = lines[i]; if (ln.length > 0) [report appendFormat:@"  %@\n", ln];
             }
@@ -234,27 +250,36 @@ static void WriteManualMarker(NSString *fileName) {
 - (void)checkMarkersTapped {
     NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-300];
     BOOL ov = MarkerExistsFresh(kOverlayMarker, cutoff);
+    BOOL dt = MarkerExistsFresh(kOverlayDataMarker, cutoff);
     BOOL pr = MarkerExistsFresh(kProbeMarker, cutoff);
-    [self logStatus:[NSString stringWithFormat:@"Overlay fresco: %s\nProbe fresco: %s", ov ? "SIM" : "não", pr ? "SIM" : "não"]];
+    [self logStatus:[NSString stringWithFormat:
+        @"Overlay ctor (ok): %s\nOverlay data (snapshot): %s\nProbe: %s",
+        ov ? "SIM" : "não", dt ? "SIM" : "não", pr ? "SIM" : "não"]];
 }
 - (void)clearMarkersTapped {
     NSError *e1 = DeleteMarkers(kOverlayMarker);
-    NSError *e2 = DeleteMarkers(kProbeMarker);
-    if (e1 || e2) {
+    NSError *e2 = DeleteMarkers(kOverlayDataMarker);
+    NSError *e3 = DeleteMarkers(kProbeMarker);
+    if (e1 || e2 || e3) {
         NSMutableString *errMsg = [NSMutableString stringWithString:@"Erro ao apagar markers:\n"];
         if (e1) {
-            [errMsg appendFormat:@"Overlay: domain=%@ code=%ld desc=%@\n",
+            [errMsg appendFormat:@"Ctor: domain=%@ code=%ld desc=%@\n",
                 e1.domain, (long)e1.code, e1.localizedDescription];
-            NSLog(@"[FFExternal] clearMarkers OVERLAY err: %@ userInfo=%@", e1, e1.userInfo);
+            NSLog(@"[FFExternal] clearMarkers CTOR err: %@ userInfo=%@", e1, e1.userInfo);
         }
         if (e2) {
-            [errMsg appendFormat:@"Probe: domain=%@ code=%ld desc=%@\n",
+            [errMsg appendFormat:@"Data: domain=%@ code=%ld desc=%@\n",
                 e2.domain, (long)e2.code, e2.localizedDescription];
-            NSLog(@"[FFExternal] clearMarkers PROBE err: %@ userInfo=%@", e2, e2.userInfo);
+            NSLog(@"[FFExternal] clearMarkers DATA err: %@ userInfo=%@", e2, e2.userInfo);
+        }
+        if (e3) {
+            [errMsg appendFormat:@"Probe: domain=%@ code=%ld desc=%@\n",
+                e3.domain, (long)e3.code, e3.localizedDescription];
+            NSLog(@"[FFExternal] clearMarkers PROBE err: %@ userInfo=%@", e3, e3.userInfo);
         }
         [self logStatus:errMsg];
     } else {
-        [self logStatus:@"Markers apagados com sucesso."];
+        [self logStatus:@"Markers apagados com sucesso (ctor + data + probe)."];
     }
 }
 - (void)logStatus:(NSString *)msg {
@@ -265,15 +290,15 @@ static void WriteManualMarker(NSString *fileName) {
     NSString *path = DylibPathInBundle(dylibName);
     if (!path) { done(-1, @"ausente", NO); return; }
     self.isInjecting = YES; self.injectBtn.enabled = NO; self.probeBtn.enabled = NO; self.diagBtn.enabled = NO;
-    
+
     self.config[kKeyESP]       = @(self.espSwitch.on);
     self.config[kKeyESPLine]   = @(self.lineSwitch.on);
     self.config[kKeyESPName]   = @(self.nameSwitch.on);
     self.config[kKeyESPHealth] = @(self.healthSwitch.on);
     self.config[kKeyAimbot]    = @(self.aimSwitch.on);
     self.config[kKeyAimbotFOV] = @(self.fovSlider.value);
-    
-    SaveConfig(self.config); DeleteMarkers(markerName); NSDate *t0 = [NSDate date];
+
+    SaveConfig(self.config); DeleteMarkers(markerName); DeleteMarkers(kOverlayDataMarker); NSDate *t0 = [NSDate date];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         int r = oll_inject([kTargetProc UTF8String], [path UTF8String]);
         BOOL fresh = NO;
@@ -287,7 +312,7 @@ static void WriteManualMarker(NSString *fileName) {
         });
     });
 }
-- (void)injectOverlayTapped { [self runInjectForDylib:kOverlayDylib marker:kOverlayMarker completion:^(int ret, NSString *path, BOOL fresh) { [self logStatus:[NSString stringWithFormat:@"Overlay ret=%d fresco=%s", ret, fresh?"SIM":"não"]]; }]; }
+- (void)injectOverlayTapped { [self runInjectForDylib:kOverlayDylib marker:kOverlayMarker completion:^(int ret, NSString *path, BOOL fresh) { [self logStatus:[NSString stringWithFormat:@"Overlay ret=%d ctor_fresco=%s", ret, fresh?"SIM":"não"]]; }]; }
 - (void)injectProbeTapped { [self runInjectForDylib:kProbeDylib marker:kProbeMarker completion:^(int ret, NSString *path, BOOL fresh) { [self logStatus:[NSString stringWithFormat:@"Probe ret=%d fresco=%s", ret, fresh?"SIM":"não"]]; }]; }
 @end
 

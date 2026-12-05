@@ -46,10 +46,16 @@ static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 static u64 g_cached_list_addr = 0;
 static auto g_last_scan_time = std::chrono::steady_clock::now();
 
-// v9.2: rate-limit para FindListFromMG. Sem isso, se MG válida mas lista
-// não encontrada, o loop martela 0x40000 leituras a cada 16 ms.
 static auto g_last_list_attempt = std::chrono::steady_clock::now() - std::chrono::hours(1);
 static std::mutex g_list_attempt_mu;
+
+// v9.4: rate-limit pra ResolveMatchGame. Sem isso, LoopThread tentava
+// resolver a cada 16 ms quando MG estava null (menu), cada tentativa
+// varrendo até 45 s.
+static auto g_last_mg_resolve = std::chrono::steady_clock::now() - std::chrono::hours(1);
+static std::mutex g_mg_resolve_mu;
+static int g_mg_attempts = 0;
+static constexpr int kMgResolveCooldownMs = 5000;
 
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
 
@@ -187,7 +193,10 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
     return false;
 }
 
-static u64 ResolveMatchGame(task_t t, u64& gfOut) {
+// v9.4: ResolveMatchGame recebe deadline externo. LoopThread usa 45 s
+// na primeira tentativa, 5 s nas retentativas — sem isso, menu/menu
+// ficava varrendo 45 s por ciclo de 16 ms.
+static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     gfOut = 0;
     auto ranges = Regions(t);
     char buf[128];
@@ -196,12 +205,12 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
 
     if (ranges.empty()) { grLog("FALHA: nenhuma região de memória"); return 0; }
 
-    u64 deadline = now_ms() + 45000ULL;
-    u64 gfStr = FindString(t, "GameFacade", deadline, ranges);
+    if (deadline_ms == 0) deadline_ms = now_ms() + 45000ULL;
+    u64 gfStr = FindString(t, "GameFacade", deadline_ms, ranges);
     if (!gfStr) { grLog("FALHA: string 'GameFacade' não encontrada"); return 0; }
 
     u64 namePtr = 0;
-    if (!FindQword(t, gfStr, deadline, ranges, namePtr)) { grLog("FALHA: referencia ao GameFacade não encontrada"); return 0; }
+    if (!FindQword(t, gfStr, deadline_ms, ranges, namePtr)) { grLog("FALHA: referencia ao GameFacade não encontrada"); return 0; }
 
     u64 cb = 0, sf = 0;
     if (!ResolveGF(t, namePtr, cb, sf)) { grLog("FALHA: classe/static fields do GameFacade não resolvidos"); return 0; }
@@ -211,9 +220,14 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut) {
     gfOut = sf; return mg;
 }
 
-static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
+// v9.4: deadline propagado pra dentro do IsValidPlayer. Antes, o scan
+// global abortava entre chunks, mas ValidateList→IsValidPlayer podia
+// varrer até 511 ponteiros por candidato sem checar prazo.
+static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u64 deadline_ms = 0) {
     if (!p || p < 0x100000000ULL) return false;
+    int tick = 0;
     for (u64 poff = 0x20; poff < 0x1000; poff += 8) {
+        if (deadline_ms && ((++tick & 0x1F) == 0) && now_ms() > deadline_ms) return false;
         u64 tr = 0; if (!Rd(t, p + poff, &tr, 8)) continue;
         if (tr < 0x100000000ULL || tr == p || tr == p + 8) continue;
         for (u64 v_off : {0x90ULL, 0x38ULL}) {
@@ -271,7 +285,9 @@ static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAdd
     }
 }
 
-static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off, std::vector<u64>* out_players) {
+// v9.4: ValidateList checa deadline entre candidatos e propaga pro
+// IsValidPlayer. O prazo global do FindPlayerListGlobal agora é rígido.
+static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off, std::vector<u64>* out_players, u64 deadline_ms = 0) {
     if (!listAddr || listAddr < 0x100000000ULL) return false;
     u64 items = 0; u32 size = 0;
     if (!Rd(t, listAddr + 0x10, &items, 8) || items < 0x100000000ULL) return false;
@@ -284,18 +300,17 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
 
     int valid_count = 0; if (out_players) out_players->clear();
     for (u32 i = 0; i < std::min<u32>(size, 10); ++i) {
+        if (deadline_ms && now_ms() > deadline_ms) return false;
         u64 p = 0; if (!Rd(t, array_data + 0x20 + i*8, &p, 8)) continue;
         if (out_players) out_players->push_back(p);
         u64 tr_off = 0, pos_off = 0;
-        if (IsValidPlayer(t, p, tr_off, pos_off)) { valid_count++; out_tr_off = tr_off; out_pos_off = pos_off; }
+        if (IsValidPlayer(t, p, tr_off, pos_off, deadline_ms)) { valid_count++; out_tr_off = tr_off; out_pos_off = pos_off; }
     }
     return valid_count >= 2;
 }
 
 static void SetOffsetsLocked(u64 tr_off, u64 pos_off) { std::lock_guard<std::mutex> lk(g_stateMu); g_transform_off = tr_off; g_position_off = pos_off; }
 
-// v9.2: FindListFromMG agora recebe deadline. Checa a cada 256 iterações
-// para não martelar now_ms() em loop apertado.
 static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
     if (!mg) return 0;
     std::vector<u64> bases = { mg }; u64 matchObj = 0;
@@ -309,7 +324,7 @@ static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
             }
             u64 listAddr = 0; if (!Rd(t, base + off, &listAddr, 8) || listAddr < 0x100000000ULL) continue;
             u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
-            if (ValidateList(t, listAddr, tr_off, pos_off, &players)) {
+            if (ValidateList(t, listAddr, tr_off, pos_off, &players, deadline_ms)) {
                 SetOffsetsLocked(tr_off, pos_off);
                 if (!players.empty()) ResolveNameOffsetForList(t, players);
                 if (!g_global_scan_logged.exchange(true)) {
@@ -323,8 +338,6 @@ static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
     return 0;
 }
 
-// v9.2: FindPlayerListGlobal recebe deadline e aborta dentro do chunk scan.
-// Corrige também o underflow de to_read < 0x20.
 static u64 FindPlayerListGlobal(task_t t, u64 deadline_ms) {
     auto ranges = Regions(t); if (ranges.empty()) return 0;
     grLog("Iniciando varredura global...");
@@ -335,15 +348,16 @@ static u64 FindPlayerListGlobal(task_t t, u64 deadline_ms) {
             if (now_ms() > deadline_ms) { grLog("FindPlayerListGlobal: deadline hit, abortando"); return 0; }
             size_t to_read = (size_t)std::min<u64>(CHUNK_SIZE, r.size - off);
             if (!ReadRaw(t, r.base + off, buffer.data(), to_read)) continue;
-            if (to_read < 0x20) continue; // v9.2: mata underflow de to_read - 0x20
-            for (size_t i = 0; i + 0x20 <= to_read; i += 8) { // v9.2: forma sem subtração
+            if (to_read < 0x20) continue;
+            for (size_t i = 0; i + 0x20 <= to_read; i += 8) {
+                if (now_ms() > deadline_ms) { grLog("FindPlayerListGlobal: deadline hit no chunk, abortando"); return 0; }
                 u64 list_addr = r.base + off + i; u64 items = 0; u32 size = 0;
                 memcpy(&items, buffer.data() + i + 0x10, 8);
                 memcpy(&size,  buffer.data() + i + 0x18, 4);
                 if (size < 1 || size > 60) continue;
                 if (items < 0x100000000ULL) continue;
                 u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
-                if (ValidateList(t, list_addr, tr_off, pos_off, &players)) {
+                if (ValidateList(t, list_addr, tr_off, pos_off, &players, deadline_ms)) {
                     SetOffsetsLocked(tr_off, pos_off);
                     if (!players.empty()) ResolveNameOffsetForList(t, players);
                     char buf[256]; snprintf(buf, sizeof(buf), "GLOBAL: Lista em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx", (unsigned long long)list_addr, size, (unsigned long long)tr_off, (unsigned long long)pos_off);
@@ -422,7 +436,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     u64 listAddr = 0; u64 tr_off = 0, pos_off = 0;
     { std::lock_guard<std::mutex> lk(g_stateMu); listAddr = g_cached_list_addr; tr_off = g_transform_off; pos_off = g_position_off; }
     if (!listAddr) {
-        // v9.2: rate-limit FindListFromMG a 1 tentativa/segundo.
         bool should_try_list = false;
         {
             std::lock_guard<std::mutex> lk(g_list_attempt_mu);
@@ -433,7 +446,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
             }
         }
         if (should_try_list) {
-            u64 deadline = now_ms() + 200; // v9.2: 200 ms por chamada
+            u64 deadline = now_ms() + 200;
             listAddr = FindListFromMG(t, mg, deadline);
         }
         if (!listAddr) {
@@ -441,7 +454,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
             { std::lock_guard<std::mutex> lk(g_stateMu); auto now = std::chrono::steady_clock::now();
               if (std::chrono::duration_cast<std::chrono::seconds>(now - g_last_scan_time).count() >= 5) { g_last_scan_time = now; should_scan = true; } }
             if (should_scan) {
-                u64 deadline = now_ms() + 1500; // v9.2: 1500 ms para global
+                u64 deadline = now_ms() + 1500;
                 listAddr = FindPlayerListGlobal(t, deadline);
                 if (listAddr) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = listAddr; }
             }
@@ -527,10 +540,50 @@ void GameReader::LoopThread() {
         if (!t) { taskOk_.store(false); { std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0); } AttachTask(); std::this_thread::sleep_for(std::chrono::milliseconds(500)); continue; }
         taskOk_.store(true);
         u64 mg = mg_.load();
-        if (!mg || !ValidateMG(t, mg)) {
-            u64 gf = 0; mg = ResolveMatchGame(t, gf); mg_.store(mg); gf_.store(gf);
-            if (mg && !g_mg_logged.load()) { if (g_mg_logged.exchange(true) == false) { char buf[128]; snprintf(buf, sizeof(buf), "MatchGame resolvido em 0x%llx", (unsigned long long)mg); grLog(buf); } }
-            if (!mg) { if (++failStreak > 60) { taskOk_.store(false); InvalidateTask(); failStreak = 0; AttachTask(); std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0); } } else { failStreak = 0; }
+        bool mg_valid = mg && ValidateMG(t, mg);
+        if (!mg_valid) {
+            // v9.4: rate-limit ResolveMatchGame. Cooldown de 5s entre
+            // tentativas. 1ª tentativa depois de iniciar = 45s budget
+            // (jogo pode estar entrando em partida). Retries = 5s budget
+            // (menu, sem chance real, evita martelar 45s por ciclo).
+            bool should_resolve = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mg_resolve_mu);
+                auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_mg_resolve).count() >= kMgResolveCooldownMs) {
+                    should_resolve = true;
+                }
+            }
+            if (!should_resolve) {
+                { std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0); }
+                ReleaseTask(t);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+            u64 budget_ms = (g_mg_attempts == 0) ? 45000ULL : 5000ULL;
+            u64 deadline = now_ms() + budget_ms;
+            g_mg_attempts++;
+            u64 gf = 0;
+            mg = ResolveMatchGame(t, gf, deadline);
+            mg_.store(mg);
+            gf_.store(gf);
+            {
+                std::lock_guard<std::mutex> lk(g_mg_resolve_mu);
+                g_last_mg_resolve = std::chrono::steady_clock::now();
+            }
+            if (mg && !g_mg_logged.load()) {
+                if (g_mg_logged.exchange(true) == false) {
+                    char buf[128];
+                    snprintf(buf, sizeof(buf), "MatchGame resolvido em 0x%llx (attempt=%d)", (unsigned long long)mg, g_mg_attempts);
+                    grLog(buf);
+                }
+            }
+            if (!mg) {
+                if (++failStreak > 60) {
+                    taskOk_.store(false); InvalidateTask(); failStreak = 0; AttachTask();
+                    std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0);
+                }
+            } else { failStreak = 0; }
         }
         if (mg) {
             u64 local = 0; std::vector<PlayerRow> rows; int n = WalkPlayers(t, mg, local, rows);

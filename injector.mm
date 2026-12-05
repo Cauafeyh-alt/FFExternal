@@ -205,11 +205,17 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     pid_t pid = -1;
     task_t task = MACH_PORT_NULL;
 
-    // v9.3: allocation tracking. Each *_ok flips to true only after a
-    // successful mach_vm_allocate; cleanup uses flags, not ret. Fixes the
-    // -10/-11/-12/-13 leak path where stack_addr/path_addr/args_struct_addr
-    // were already allocated but got skipped because only ret==-15 did
-    // full cleanup.
+    // v9.4: allocation + lifecycle tracking separado.
+    // - *_ok flags: alloc sucedeu, precisa de free no out:
+    // - bootstrap_created: thread_create_running retornou OK com port != NULL
+    // - bootstrap_terminated: thread_terminate retornou KERN_SUCCESS
+    // - aux_never_ran: pthread_create dentro do target falhou (ret == -15)
+    // - aux_confirmed_dead: ConfirmAuxDead via thread_id retornou true
+    //
+    // Regras de free (fix dos dois CRÍTICOS do audit):
+    //   stack, stub  -> livre se !bootstrap_created || bootstrap_terminated
+    //   path, args, result, pthread_t_slot, self_tid
+    //               -> livre se aux_never_ran || aux_confirmed_dead || !bootstrap_created
     bool path_ok            = false;
     bool stack_ok           = false;
     bool stub_remote_ok     = false;
@@ -217,6 +223,8 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     bool pthread_t_slot_ok  = false;
     bool self_tid_slot_ok   = false;
     bool args_struct_ok     = false;
+    bool bootstrap_created  = false;
+    bool bootstrap_terminated = false;
 
     mach_vm_address_t dlopen_addr = 0;
     mach_vm_address_t path_addr = 0;
@@ -251,7 +259,6 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
     uint64_t offset_thread_func = 0;
 
     bool aux_dying_observed = false;
-    bool bootstrap_terminated_ok = false;
     bool aux_confirmed_dead = false;
     bool aux_never_ran = false;
     natural_t n_baseline = 0;
@@ -341,6 +348,7 @@ int oll_inject(const char* target_proc, const char* dylib_path) {
         ret = -10;
         goto out;
     }
+    bootstrap_created = true;
 
     injectLog("injector: bootstrap criada, aguardando result...");
 
@@ -374,12 +382,18 @@ out:
     }
 
     if (thread != MACH_PORT_NULL) {
+        // v9.4: retry thread_terminate uma vez. Se ainda falhar, NÃO
+        // setamos bootstrap_terminated — bootstrap pode estar vivo.
         kern_return_t tk = thread_terminate(thread);
+        if (tk != KERN_SUCCESS) {
+            usleep(100000);
+            tk = thread_terminate(thread);
+        }
         if (tk == KERN_SUCCESS) {
-            bootstrap_terminated_ok = true;
+            bootstrap_terminated = true;
             injectLog("injector: bootstrap thread_terminate OK.");
         } else {
-            snprintf(buf, sizeof(buf), "injector: thread_terminate falhou kr=%d.", (int)tk);
+            snprintf(buf, sizeof(buf), "injector: thread_terminate falhou kr=%d após retry.", (int)tk);
             injectLog(buf);
         }
         usleep(50000);
@@ -423,47 +437,60 @@ out:
     }
 
     if (task != MACH_PORT_NULL) {
-        // v9.3: cleanup por allocation flag. Sempre libera o que sabemos
-        // que alocou e que a aux não toca mais (path, args, stack). Só
-        // segura stub/result/pthread_t_slot/self_tid se a aux pode estar viva.
+        // v9.4: dois gates independentes.
+        //
+        // safe_bootstrap: bootstrap não pode estar executando código do
+        // stub nem usando o stack. Só é seguro se:
+        //   - bootstrap nunca foi criado (thread_create_running falhou), OU
+        //   - thread_terminate retornou KERN_SUCCESS.
+        // Não usamos mais thread == MACH_PORT_NULL — o port é
+        // deallocado logo após thread_terminate, o que falsearia a checagem.
+        bool safe_bootstrap = !bootstrap_created || bootstrap_terminated;
 
-        bool safe_to_free_aux_regions = aux_confirmed_dead;
+        // safe_aux: aux nunca vai tocar path, args, result, pthread_t_slot,
+        // self_tid de novo. Só é seguro se:
+        //   - pthread_create dentro do target falhou (aux_never_ran), OU
+        //   - ConfirmAuxDead retornou true, OU
+        //   - bootstrap nunca foi criado (nada rodou, nada a fazer).
+        bool safe_aux = aux_never_ran || aux_confirmed_dead || !bootstrap_created;
 
-        if (path_ok) {
-            mach_vm_deallocate(task, path_addr, (mach_vm_size_t)path_len);
-            path_ok = false;
-        }
-        if (args_struct_ok) {
-            mach_vm_deallocate(task, args_struct_addr, sizeof(ThreadArgs));
-            args_struct_ok = false;
-        }
-        if (stack_ok) {
-            if (bootstrap_terminated_ok || aux_never_ran || thread == MACH_PORT_NULL) {
-                mach_vm_deallocate(task, stack_addr, stack_size);
-                stack_ok = false;
-            } else {
-                injectLog("injector: bootstrap não confirmou morte — VAZANDO stack.");
-            }
-        }
-
-        if (safe_to_free_aux_regions) {
-            injectLog("injector: liberando stub/result/pthread_slot/self_tid.");
-            if (stub_remote_ok)    { mach_vm_deallocate(task, stub_remote,         stub_size);        stub_remote_ok = false; }
-            if (result_slot_ok)    { mach_vm_deallocate(task, result_slot,         kResultSlotSize); result_slot_ok = false; }
-            if (pthread_t_slot_ok) { mach_vm_deallocate(task, pthread_t_slot,      8);               pthread_t_slot_ok = false; }
-            if (self_tid_slot_ok)  { mach_vm_deallocate(task, self_thread_id_slot, 8);               self_tid_slot_ok = false; }
+        if (safe_aux) {
+            if (path_ok)           { mach_vm_deallocate(task, path_addr,           (mach_vm_size_t)path_len); path_ok = false; }
+            if (args_struct_ok)    { mach_vm_deallocate(task, args_struct_addr,    sizeof(ThreadArgs));        args_struct_ok = false; }
+            if (result_slot_ok)    { mach_vm_deallocate(task, result_slot,         kResultSlotSize);          result_slot_ok = false; }
+            if (pthread_t_slot_ok) { mach_vm_deallocate(task, pthread_t_slot,      8);                        pthread_t_slot_ok = false; }
+            if (self_tid_slot_ok)  { mach_vm_deallocate(task, self_thread_id_slot, 8);                        self_tid_slot_ok = false; }
         } else {
             snprintf(buf, sizeof(buf),
-                     "injector: aux NÃO confirmada morta — VAZANDO stub(%d)+result(%d)+pthread_slot(%d)+self_tid(%d).",
-                     stub_remote_ok, result_slot_ok, pthread_t_slot_ok, self_tid_slot_ok);
+                     "injector: aux NÃO confirmada morta — VAZANDO path(%d)+args(%d)+result(%d)+pthread_slot(%d)+self_tid(%d).",
+                     path_ok, args_struct_ok, result_slot_ok, pthread_t_slot_ok, self_tid_slot_ok);
+            injectLog(buf);
+        }
+
+        if (safe_bootstrap) {
+            if (stack_ok)       { mach_vm_deallocate(task, stack_addr, stack_size); stack_ok = false; }
+            // stub_remote é executado por bootstrap (park) E por aux (oll_thread_func).
+            // Livre só quando ambos sumiram — mas por segurança o stub é
+            // gated em safe_bootstrap && safe_aux.
+            if (stub_remote_ok && safe_aux) {
+                mach_vm_deallocate(task, stub_remote, stub_size);
+                stub_remote_ok = false;
+            } else if (stub_remote_ok) {
+                injectLog("injector: stub ainda referenciado por aux — VAZANDO stub.");
+            }
+        } else {
+            snprintf(buf, sizeof(buf),
+                     "injector: bootstrap não confirmou morte — VAZANDO stack(%d)+stub(%d).",
+                     stack_ok, stub_remote_ok);
             injectLog(buf);
         }
 
         mach_port_deallocate(mach_task_self(), task);
     }
 
-    snprintf(buf, sizeof(buf), "injector: retornando %d (bootstrap_ok=%d aux_dead=%d)",
-             ret, bootstrap_terminated_ok, aux_confirmed_dead);
+    snprintf(buf, sizeof(buf),
+             "injector: retornando %d (bootstrap_created=%d bootstrap_terminated=%d aux_never_ran=%d aux_dead=%d)",
+             ret, bootstrap_created, bootstrap_terminated, aux_never_ran, aux_confirmed_dead);
     injectLog(buf);
     return ret;
 }
