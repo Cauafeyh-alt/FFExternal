@@ -61,11 +61,6 @@ static u64 now_ms() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// v9.6: cálculo de sub-budget sem underflow u64.
-// Antes: `deadline_ms ? (now_ms() + (deadline_ms - now_ms()) / 2) : 0`.
-// Duas chamadas de now_ms() → se prazo já expirou entre elas,
-// (deadline_ms - now_ms()) vira negativo em u64 = wrap enorme.
-// Agora: uma leitura de now, comparação antes da subtração.
 static u64 half_budget_deadline(u64 deadline_ms) {
     if (!deadline_ms) return 0;
     u64 now = now_ms();
@@ -123,10 +118,6 @@ static bool AttachTask() {
 
 struct Range { u64 base, size; };
 
-// v9.6: deadline checado a cada iteração (não a cada 64).
-// Com tick de 64, region walk podia estourar o budget em segmentos
-// finos. Cada iteração faz uma syscall mach_vm_region anyway — o
-// now_ms() adicional (monotonic clock) é barato comparado.
 static std::vector<Range> Regions(task_t t, u64 deadline_ms = 0) {
     std::vector<Range> out; mach_vm_address_t cur = 0;
     for (;;) {
@@ -146,6 +137,11 @@ static std::vector<Range> Regions(task_t t, u64 deadline_ms = 0) {
     return out;
 }
 
+// v9.7: FindString checa deadline DENTRO do loop do memchr também.
+// Antes, um único bloco de 4 MB com needle[0] frequente (ex: '\0' buscando
+// "GameFacade\0") fazia milhares de memcmp sem checar o prazo. Agora,
+// counter a cada 1024 hits checa now_ms(). O custo é desprezível: 10ns
+// de monotonic clock contra 4KB de memcmp potencial.
 static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::vector<Range>& ranges) {
     if (!needle || !*needle) return 0;
     size_t nl = strlen(needle); const size_t CHUNK = 4*1024*1024; std::vector<uint8_t> buf(CHUNK);
@@ -157,7 +153,10 @@ static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::v
             if (!ReadRaw(t, r.base+off, buf.data(), toRead)) { off += toRead; continue; }
             if (toRead >= nl) {
                 const uint8_t* end = buf.data() + (toRead - nl); const uint8_t* p = buf.data();
+                int inner_tick = 0;
                 while (p <= end) {
+                    // v9.7: deadline check a cada 1024 hits do memchr
+                    if ((++inner_tick & 0x3FF) == 0 && now_ms() > deadlineMs) return 0;
                     const void* hit = memchr(p, (uint8_t)needle[0], (size_t)(end-p)+1); if (!hit) break;
                     const uint8_t* hp = (const uint8_t*)hit;
                     if (memcmp(hp, needle, nl) == 0) return r.base + off + (u64)(hp - buf.data());
@@ -170,6 +169,10 @@ static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::v
     return 0;
 }
 
+// v9.7: FindQword checa deadline DENTRO do loop interno também.
+// Um bloco de 8 MB tem 1M qwords. Sem check, um scan de bloco podia
+// rodar muito além do prazo. Counter a cada 4096 qwords = 32 KB
+// escaneado entre checagens.
 static bool FindQword(task_t t, u64 val, u64 deadlineMs, const std::vector<Range>& ranges, u64& out) {
     out = 0; const size_t CHUNK = 8*1024*1024; std::vector<u64> qbuf(CHUNK/8);
     for (const auto& r : ranges) {
@@ -181,7 +184,11 @@ static bool FindQword(task_t t, u64 val, u64 deadlineMs, const std::vector<Range
             u64 remain = r.size - off; size_t toRead = (size_t)std::min<u64>(CHUNK, remain) & ~(size_t)7;
             if (toRead < 8) break; if (!ReadRaw(t, abs, qbuf.data(), toRead)) { off += toRead; continue; }
             size_t nq = toRead / 8;
-            for (size_t i = 0; i < nq; ++i) if (qbuf[i] == val) { out = abs + (u64)i*8; return true; }
+            for (size_t i = 0; i < nq; ++i) {
+                // v9.7: deadline check a cada 4096 qwords dentro do bloco
+                if ((i & 0xFFF) == 0 && i > 0 && now_ms() > deadlineMs) return false;
+                if (qbuf[i] == val) { out = abs + (u64)i*8; return true; }
+            }
             off += toRead;
         }
     }
@@ -213,7 +220,6 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
 
 static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     gfOut = 0;
-    // v9.6: half_budget_deadline — sem chamada dupla de now_ms(), sem underflow.
     u64 regions_deadline = half_budget_deadline(deadline_ms);
     auto ranges = Regions(t, regions_deadline);
     char buf[128];
@@ -254,9 +260,6 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u6
     return false;
 }
 
-// v9.6: TryResolveNameOffset checa deadline dentro do loop de off.
-// Sem isso, ResolveNameOffsetForList podia varrer 0x2E0 bytes × 3 players
-// sem respeitar nenhum prazo.
 static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* out_str, size_t cap, u64 deadline_ms = 0) {
     if (!playerAddr || playerAddr < 0x100000000ULL) return false;
     for (u64 off = 0x20; off <= 0x300; off += 8) {
@@ -278,10 +281,6 @@ static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* o
     return false;
 }
 
-// v9.6: ResolveNameOffsetForList recebe deadline do chamador.
-// Sem deadline, ele pode sobreviver ao budget da varredura principal
-// e estourar o teto absoluto. Chamador em WalkPlayers e FindList*
-// agora passa o deadline da operação.
 static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAddrs, u64 deadline_ms = 0) {
     if (g_name_off.load() != 0) return;
     std::unordered_map<u64, int> votes;
@@ -331,6 +330,9 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
 
 static void SetOffsetsLocked(u64 tr_off, u64 pos_off) { std::lock_guard<std::mutex> lk(g_stateMu); g_transform_off = tr_off; g_position_off = pos_off; }
 
+// v9.7: FindListFromMG checa deadline a cada 16 iterações (era 256).
+// Cada iteração faz Rd() de 8 bytes + validações; with & 0x0F, a cada
+// 128 bytes escaneados batemos now_ms() — 10ns contra syscall já paga.
 static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
     if (!mg) return 0;
     std::vector<u64> bases = { mg }; u64 matchObj = 0;
@@ -338,7 +340,8 @@ static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
     int budget_tick = 0;
     for (u64 base : bases) {
         for (u64 off = 0; off < 0x40000; off += 8) {
-            if ((++budget_tick & 0xFF) == 0 && now_ms() > deadline_ms) {
+            // v9.7: & 0x0F = a cada 16 iterações (era 0xFF = 256)
+            if ((++budget_tick & 0x0F) == 0 && now_ms() > deadline_ms) {
                 if (!g_budget_logged.exchange(true)) grLog("FindListFromMG: deadline hit, abortando scan");
                 return 0;
             }
@@ -346,7 +349,7 @@ static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
             u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
             if (ValidateList(t, listAddr, tr_off, pos_off, &players, deadline_ms)) {
                 SetOffsetsLocked(tr_off, pos_off);
-                if (!players.empty()) ResolveNameOffsetForList(t, players, deadline_ms);  // v9.6: propaga deadline
+                if (!players.empty()) ResolveNameOffsetForList(t, players, deadline_ms);
                 if (!g_global_scan_logged.exchange(true)) {
                     char buf[256]; snprintf(buf, sizeof(buf), "LISTA ENCONTRADA (MG)! TransfOff=0x%llx | PosOff=0x%llx", (unsigned long long)tr_off, (unsigned long long)pos_off);
                     grLog(buf);
@@ -381,7 +384,7 @@ static u64 FindPlayerListGlobal(task_t t, u64 deadline_ms) {
                 u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
                 if (ValidateList(t, list_addr, tr_off, pos_off, &players, deadline_ms)) {
                     SetOffsetsLocked(tr_off, pos_off);
-                    if (!players.empty()) ResolveNameOffsetForList(t, players, deadline_ms);  // v9.6: propaga deadline
+                    if (!players.empty()) ResolveNameOffsetForList(t, players, deadline_ms);
                     char buf[256]; snprintf(buf, sizeof(buf), "GLOBAL: Lista em 0x%llx (cnt=%u) | TransfOff=0x%llx | PosOff=0x%llx", (unsigned long long)list_addr, size, (unsigned long long)tr_off, (unsigned long long)pos_off);
                     grLog(buf);
                     return list_addr;
