@@ -75,7 +75,7 @@ static void oll_write_ok(void) {
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = [UIColor clearColor];
-        self.userInteractionEnabled = NO;
+        self.userInteractionEnabled = NO; // Libera o toque
         self.opaque = NO;
         self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
         [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -94,7 +94,7 @@ static void oll_write_ok(void) {
 
     if (snap.empty()) {
         if (!g_logged_empty) {
-            tweakLog("HUD: Snapshot VAZIO. Nada pra desenhar (Local Player não achado?).");
+            tweakLog("HUD: Snapshot VAZIO. Nada pra desenhar.");
             g_logged_empty = true;
         }
         return;
@@ -137,6 +137,7 @@ static void oll_write_ok(void) {
 @implementation FFOverlayVC
 - (void)loadView {
     self.view = [[FFOverlayView alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    self.view.userInteractionEnabled = NO; // Garante que a View não come o toque
 }
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { return NO; }
 @end
@@ -189,11 +190,9 @@ static void oll_boot_overlay(void) {
 
     if (@available(iOS 13.0, *)) {
         if (activeScene) {
-            tweakLog("UIWindowScene ativa encontrada.");
             g_overlayWin = [[UIWindow alloc] initWithWindowScene:activeScene];
             g_overlayWin.frame = activeScene.coordinateSpace.bounds;
         } else {
-            tweakLog("ALERTA: UIWindowScene NAO ENCONTRADA. Usando initWithFrame.");
             g_overlayWin = [[UIWindow alloc] initWithFrame:sb];
         }
     } else {
@@ -203,10 +202,11 @@ static void oll_boot_overlay(void) {
     g_overlayWin.windowLevel = UIWindowLevelAlert + 1000;
     g_overlayWin.backgroundColor = [UIColor clearColor];
     g_overlayWin.rootViewController = [[FFOverlayVC alloc] init];
+    g_overlayWin.userInteractionEnabled = NO; // A JANELA INTEIRA É IGNORADA PELO TOUCH
     g_overlayWin.hidden = NO;
     [g_overlayWin makeKeyAndVisible];
 
-    tweakLog("UIWindow inicializada e makeKeyAndVisible.");
+    tweakLog("UIWindow inicializada (userInteraction=NO).");
 
     FFSyncConfigLoop();
 }
