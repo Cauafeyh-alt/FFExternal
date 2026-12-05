@@ -54,67 +54,47 @@ jobs:
       - name: Verify version sync (control <-> tweak/control <-> Info.plist)
         run: |
           set -e
+          # Normaliza: remove CR, LF, tabs, spaces das pontas e do meio do valor.
+          strip() { printf '%s' "$1" | tr -d '[:space:]'; }
 
-          # v9.10: helper de trim robusto — remove CR, LF, TAB, spaces.
-          # awk '{print $2}' não limpava \r (Windows line ending) nem
-          # trailing spaces. Uso: read_field Version control
-          read_field() {
-            local key="$1" file="$2"
-            # tr -d '\r' mata CRLF. sed tira whitespace no fim.
-            # awk $2 pega o valor após o ':' com espaços removidos.
-            tr -d '\r' < "$file" \
-              | grep -E "^${key}:" \
-              | head -n1 \
-              | sed -E "s/^${key}:[[:space:]]*//; s/[[:space:]]+$//"
-          }
+          PLIST_SHORT="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)"
+          PLIST_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Info.plist)"
+          EXPECTED="$(strip "${PLIST_SHORT}-${PLIST_BUILD}")"
 
-          # Diagnóstico permanente: hexdump da linha Version quando falhar
-          dump_version_line() {
-            local file="$1"
-            echo "--- hexdump de 'Version:' em $file ---"
-            tr -d '\r' < "$file" | grep -nE '^Version:' | head -n3 | od -c
-            echo "--- fim hexdump ---"
-          }
-
-          PLIST_SHORT="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist | tr -d '\r\n[:space:]')"
-          PLIST_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Info.plist | tr -d '\r\n[:space:]')"
-          EXPECTED="${PLIST_SHORT}-${PLIST_BUILD}"
-
-          echo "Info.plist: ${PLIST_SHORT} / build ${PLIST_BUILD} -> esperado em control: ${EXPECTED}"
+          echo "Info.plist: '${PLIST_SHORT}' / build '${PLIST_BUILD}' -> esperado em control: '${EXPECTED}'"
 
           # control raiz
           if [ ! -f control ]; then
             echo "ERRO: control (raiz) ausente"
             exit 1
           fi
-          CONTROL_VER="$(read_field Version control)"
+          CONTROL_VER_RAW="$(grep -E '^Version:' control | awk '{print $2}')"
+          CONTROL_VER="$(strip "$CONTROL_VER_RAW")"
           if [ "$CONTROL_VER" != "$EXPECTED" ]; then
             echo "ERRO: control Version='${CONTROL_VER}' diverge de Info.plist ('${EXPECTED}')"
-            dump_version_line control
             exit 1
           fi
-          echo "OK: control Version=${CONTROL_VER}"
+          echo "OK: control Version='${CONTROL_VER}'"
 
           # tweak/control
           if [ ! -f tweak/control ]; then
             echo "ERRO: tweak/control ausente"
             exit 1
           fi
-          TWEAK_VER="$(read_field Version tweak/control)"
+          TWEAK_VER_RAW="$(grep -E '^Version:' tweak/control | awk '{print $2}')"
+          TWEAK_VER="$(strip "$TWEAK_VER_RAW")"
           if [ "$TWEAK_VER" != "$EXPECTED" ]; then
             echo "ERRO: tweak/control Version='${TWEAK_VER}' diverge de Info.plist ('${EXPECTED}')"
-            dump_version_line tweak/control
             exit 1
           fi
-          echo "OK: tweak/control Version=${TWEAK_VER}"
+          echo "OK: tweak/control Version='${TWEAK_VER}'"
 
           # tweak/control Depends: mobilesubstrate puro é regressão (rootless quebra)
-          DEPENDS_LINE="$(tr -d '\r' < tweak/control | grep -E '^Depends:' | head -n1)"
+          DEPENDS_LINE="$(grep -E '^Depends:' tweak/control || true)"
           if printf '%s' "$DEPENDS_LINE" | grep -q 'mobilesubstrate' \
              && ! printf '%s' "$DEPENDS_LINE" | grep -q 'ellekit'; then
             echo "ERRO: tweak/control Depends declara só mobilesubstrate (sem ellekit)."
             echo "      Rootless/ElleKit vai falhar instalar. Use 'ellekit | mobilesubstrate'."
-            echo "      Linha atual: $DEPENDS_LINE"
             exit 1
           fi
           echo "OK: tweak/control Depends aceita ellekit ou mobilesubstrate"
@@ -154,13 +134,13 @@ jobs:
       - name: Verify Info.plist version inside built app matches source
         run: |
           set -e
-          SRC_SHORT="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist | tr -d '\r\n[:space:]')"
-          SRC_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Info.plist | tr -d '\r\n[:space:]')"
-          APP_SHORT="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/FFExternal.app/Info.plist | tr -d '\r\n[:space:]')"
-          APP_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/FFExternal.app/Info.plist | tr -d '\r\n[:space:]')"
+          SRC_SHORT="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)"
+          SRC_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Info.plist)"
+          APP_SHORT="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/FFExternal.app/Info.plist)"
+          APP_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/FFExternal.app/Info.plist)"
           if [ "$SRC_SHORT" != "$APP_SHORT" ] || [ "$SRC_BUILD" != "$APP_BUILD" ]; then
             echo "ERRO: Info.plist empacotado diverge do fonte"
-            echo "  fonte:     ${SRC_SHORT}/${SRC_BUILD}"
+            echo "  fonte:    ${SRC_SHORT}/${SRC_BUILD}"
             echo "  empacotado: ${APP_SHORT}/${APP_BUILD}"
             exit 1
           fi
