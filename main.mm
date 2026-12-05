@@ -237,13 +237,21 @@ static void WriteManualMarker(NSString *fileName) {
     BOOL pr = MarkerExistsFresh(kProbeMarker, cutoff);
     [self logStatus:[NSString stringWithFormat:@"Overlay fresco: %s\nProbe fresco: %s", ov ? "SIM" : "não", pr ? "SIM" : "não"]];
 }
-- (void)clearMarkersTapped { 
-    NSError *e1 = DeleteMarkers(kOverlayMarker); 
-    NSError *e2 = DeleteMarkers(kProbeMarker); 
+- (void)clearMarkersTapped {
+    NSError *e1 = DeleteMarkers(kOverlayMarker);
+    NSError *e2 = DeleteMarkers(kProbeMarker);
     if (e1 || e2) {
         NSMutableString *errMsg = [NSMutableString stringWithString:@"Erro ao apagar markers:\n"];
-        if (e1) [errMsg appendFormat:@"Overlay: %@\n", e1.localizedDescription];
-        if (e2) [errMsg appendFormat:@"Probe: %@\n", e2.localizedDescription];
+        if (e1) {
+            [errMsg appendFormat:@"Overlay: domain=%@ code=%ld desc=%@\n",
+                e1.domain, (long)e1.code, e1.localizedDescription];
+            NSLog(@"[FFExternal] clearMarkers OVERLAY err: %@ userInfo=%@", e1, e1.userInfo);
+        }
+        if (e2) {
+            [errMsg appendFormat:@"Probe: domain=%@ code=%ld desc=%@\n",
+                e2.domain, (long)e2.code, e2.localizedDescription];
+            NSLog(@"[FFExternal] clearMarkers PROBE err: %@ userInfo=%@", e2, e2.userInfo);
+        }
         [self logStatus:errMsg];
     } else {
         [self logStatus:@"Markers apagados com sucesso."];

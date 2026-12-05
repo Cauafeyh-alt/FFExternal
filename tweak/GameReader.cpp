@@ -371,7 +371,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     u64 bestDeltaAddr = 0; float bestDelta = 0.5f;
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform) continue;
-        if (p.health == 0.0f) continue; 
+        if (p.health <= 0.0f) continue; // v6.1: exclui 0 (morto) E -1 (falha de leitura)
         float aim[2] = {0.0f, 0.0f}; if (!Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) continue;
         if (std::isnan(aim[0]) || std::isnan(aim[1])) continue;
         auto it = g_lastAimRot.find(p.address);
@@ -385,13 +385,13 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     if (bestDeltaAddr) return bestDeltaAddr;
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform) continue;
-        if (p.health == 0.0f) continue;
+        if (p.health <= 0.0f) continue; // v6.1: idem
         float aim[2] = {0.0f, 0.0f}; if (Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) {
             if (!std::isnan(aim[0]) && !std::isnan(aim[1]) && !(aim[0] == 0.0f && aim[1] == 0.0f)) return p.address;
         }
     }
     for (const auto& p : rows) { 
-        if (!p.is_bot && p.have_transform && p.health != 0.0f && (fabsf(p.x) > 0.1f || fabsf(p.y) > 0.1f || fabsf(p.z) > 0.1f)) return p.address; 
+        if (!p.is_bot && p.have_transform && p.health > 0.0f && (fabsf(p.x) > 0.1f || fabsf(p.y) > 0.1f || fabsf(p.z) > 0.1f)) return p.address; // v6.1
     }
     return 0;
 }
