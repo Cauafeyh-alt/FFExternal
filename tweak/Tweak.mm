@@ -44,8 +44,7 @@ static void tweakLog(const char* fmt, ...) {
 }
 
 static NSString *GroupDir(void) {
-    NSURL *url = [[NSFileManager defaultManager]
-                  containerURLForSecurityApplicationGroupIdentifier:kAppGroupID];
+    NSURL *url = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kAppGroupID];
     if (url) return url.path;
     return kFallback;
 }
@@ -58,10 +57,7 @@ static void oll_write_ok(void) {
     NSString *content = [NSString stringWithFormat:@"FFOverlay carregou+leu\n%@\n", [NSDate date]];
     for (int i = 0; i < 2; ++i) {
         NSError *err = nil;
-        BOOL ok = [content writeToFile:paths[i]
-                            atomically:YES
-                              encoding:NSUTF8StringEncoding
-                                 error:&err];
+        BOOL ok = [content writeToFile:paths[i] atomically:YES encoding:NSUTF8StringEncoding error:&err];
         if (ok) chmod([paths[i] UTF8String], 0644);
     }
 }
@@ -75,7 +71,7 @@ static void oll_write_ok(void) {
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = [UIColor clearColor];
-        self.userInteractionEnabled = NO; // Libera o toque
+        self.userInteractionEnabled = NO;
         self.opaque = NO;
         self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
         [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -105,12 +101,6 @@ static void oll_write_ok(void) {
         }
     }
 
-    UIFont *font = [UIFont boldSystemFontOfSize:11];
-    NSDictionary *attrs = @{
-        NSFontAttributeName: font,
-        NSForegroundColorAttributeName: [UIColor colorWithRed:0.0 green:1.0 blue:0.6 alpha:1.0]
-    };
-
     for (const auto& e : snap) {
         if (!e.visible) continue;
 
@@ -137,7 +127,7 @@ static void oll_write_ok(void) {
 @implementation FFOverlayVC
 - (void)loadView {
     self.view = [[FFOverlayView alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    self.view.userInteractionEnabled = NO; // Garante que a View não come o toque
+    self.view.userInteractionEnabled = NO;
 }
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { return NO; }
 @end
@@ -202,7 +192,7 @@ static void oll_boot_overlay(void) {
     g_overlayWin.windowLevel = UIWindowLevelAlert + 1000;
     g_overlayWin.backgroundColor = [UIColor clearColor];
     g_overlayWin.rootViewController = [[FFOverlayVC alloc] init];
-    g_overlayWin.userInteractionEnabled = NO; // A JANELA INTEIRA É IGNORADA PELO TOUCH
+    g_overlayWin.userInteractionEnabled = NO;
     g_overlayWin.hidden = NO;
     [g_overlayWin makeKeyAndVisible];
 

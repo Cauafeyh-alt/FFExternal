@@ -38,6 +38,7 @@ static std::atomic<bool> g_rotation_logged{false};
 static std::atomic<bool> g_mg_logged{false};
 static std::atomic<bool> g_global_scan_logged{false};
 static std::atomic<bool> g_local_logged{false};
+static std::atomic<bool> g_name_scan_logged{false};
 
 static std::mutex g_stateMu;
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
@@ -209,7 +210,6 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
         for (u64 v_off : {0x90ULL, 0x38ULL}) {
             float pos[3]; if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
             if (std::isnan(pos[0]) || std::isinf(pos[0]) || std::isnan(pos[1]) || std::isinf(pos[1])) continue;
-            // Rejeita pos 0.0, 0.0, 0.0 (que a lista falsa tava pegando)
             if (fabsf(pos[0]) < 0.1f && fabsf(pos[1]) < 0.1f && fabsf(pos[2]) < 0.1f) continue;
             if (fabsf(pos[0]) > 2000 || fabsf(pos[1]) > 2000 || fabsf(pos[2]) > 2000) continue;
             out_tr_off = poff; out_pos_off = v_off; return true;
@@ -218,13 +218,55 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off) {
     return false;
 }
 
+static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* out_str, size_t cap) {
+    if (!playerAddr || playerAddr < 0x100000000ULL) return false;
+    for (u64 off = 0x20; off <= 0x300; off += 8) {
+        u64 strPtr = 0;
+        if (!Rd(t, playerAddr + off, &strPtr, 8)) continue;
+        if (strPtr < 0x100000000ULL) continue;
+        char tmp[32] = {0};
+        if (!ReadCString(t, strPtr, tmp, sizeof(tmp))) continue;
+        out_off = off;
+        if (out_str && cap) {
+            size_t n = strnlen(tmp, sizeof(tmp));
+            if (n >= cap) n = cap - 1;
+            memcpy(out_str, tmp, n);
+            out_str[n] = 0;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAddrs) {
+    if (g_name_off.load() != 0) return;
+    std::unordered_map<u64, int> votes;
+    for (size_t i = 0; i < playerAddrs.size() && i < 3; ++i) {
+        u64 off = 0;
+        if (TryResolveNameOffset(t, playerAddrs[i], off, nullptr, 0)) {
+            votes[off]++;
+        }
+    }
+    u64 bestOff = 0;
+    int bestVotes = 0;
+    for (auto& kv : votes) {
+        if (kv.second > bestVotes) { bestVotes = kv.second; bestOff = kv.first; }
+    }
+    if (bestVotes >= 2) {
+        g_name_off.store(bestOff);
+        if (!g_name_scan_logged.exchange(true)) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "NAME OFF resolvido: 0x%llx (votos=%d)", (unsigned long long)bestOff, bestVotes);
+            grLog(buf);
+        }
+    }
+}
+
 static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off, std::vector<u64>* out_players) {
     if (!listAddr || listAddr < 0x100000000ULL) return false;
     u64 items = 0; u32 size = 0;
     if (!Rd(t, listAddr + 0x10, &items, 8) || items < 0x100000000ULL) return false;
     if (!Rd(t, listAddr + 0x18, &size, 4)) return false;
-    
-    // FreeFire NUNCA tem mais de 52 players. 65 é a lista de objs falsos.
     if (size < 1 || size > 60) return false; 
 
     u64 array_data = 0; u32 array_max = 0;
@@ -236,7 +278,6 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
         u64 p = 0; if (!Rd(t, array_data + 0x20 + i*8, &p, 8)) continue;
         if (out_players) out_players->push_back(p);
         u64 tr_off = 0, pos_off = 0;
-        // O jogador precisa ter posicao real (nao pode ser 0,0,0)
         if (IsValidPlayer(t, p, tr_off, pos_off)) { valid_count++; out_tr_off = tr_off; out_pos_off = pos_off; }
     }
     return valid_count >= 2;
@@ -253,6 +294,7 @@ static u64 FindListFromMG(task_t t, u64 mg) {
             u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
             if (ValidateList(t, listAddr, tr_off, pos_off, &players)) {
                 SetOffsetsLocked(tr_off, pos_off);
+                if (!players.empty()) ResolveNameOffsetForList(t, players);
                 if (!g_global_scan_logged.exchange(true)) {
                     char buf[256]; snprintf(buf, sizeof(buf), "LISTA ENCONTRADA (MG)! TransfOff=0x%llx | PosOff=0x%llx", (unsigned long long)tr_off, (unsigned long long)pos_off);
                     grLog(buf);
@@ -349,7 +391,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     for (const auto& p : rows) { 
         if (!p.is_bot && p.have_transform && (fabsf(p.x) > 0.1f || fabsf(p.y) > 0.1f || fabsf(p.z) > 0.1f)) return p.address; 
     }
-    return 0; // Se não achar, retorna 0 (não desenha nada) em vez de bugar a lista.
+    return 0;
 }
 
 static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& out) {
@@ -394,13 +436,11 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     {
         std::lock_guard<std::mutex> lk(g_stateMu);
         localOut = PickLocalPlayer(t, out);
-        
         if (!g_local_logged.load()) {
             if (g_local_logged.exchange(true) == false) {
                 char buf[256];
                 if (localOut) {
-                    snprintf(buf, sizeof(buf), "Jogadores: %d. Local Player: 0x%llx (P0 Pos %.1f,%.1f,%.1f | Rot %.1f,%.1f)", 
-                             valid_count, (unsigned long long)localOut, out[0].x, out[0].y, out[0].z, out[0].pitch, out[0].yaw);
+                    snprintf(buf, sizeof(buf), "Jogadores: %d. Local Player: 0x%llx (P0 Pos %.1f,%.1f,%.1f | Rot %.1f,%.1f)", valid_count, (unsigned long long)localOut, out[0].x, out[0].y, out[0].z, out[0].pitch, out[0].yaw);
                 } else {
                     snprintf(buf, sizeof(buf), "Jogadores: %d. ALERTA: Local Player NAO ACHADO.", valid_count);
                 }
