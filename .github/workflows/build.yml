@@ -51,6 +51,49 @@ jobs:
           fi
           echo "OK: nenhuma rot no código"
 
+      - name: Verify version sync (control <-> tweak/control <-> Info.plist)
+        run: |
+          set -e
+          # Info.plist: CFBundleShortVersionString + CFBundleVersion
+          PLIST_SHORT="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)"
+          PLIST_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Info.plist)"
+          EXPECTED="${PLIST_SHORT}-${PLIST_BUILD}"
+
+          echo "Info.plist: ${PLIST_SHORT} / build ${PLIST_BUILD} -> esperado em control: ${EXPECTED}"
+
+          # control raiz
+          if [ ! -f control ]; then
+            echo "ERRO: control (raiz) ausente"
+            exit 1
+          fi
+          CONTROL_VER="$(grep -E '^Version:' control | awk '{print $2}')"
+          if [ "$CONTROL_VER" != "$EXPECTED" ]; then
+            echo "ERRO: control Version=${CONTROL_VER} diverge de Info.plist (${EXPECTED})"
+            exit 1
+          fi
+          echo "OK: control Version=${CONTROL_VER}"
+
+          # tweak/control
+          if [ ! -f tweak/control ]; then
+            echo "ERRO: tweak/control ausente"
+            exit 1
+          fi
+          TWEAK_VER="$(grep -E '^Version:' tweak/control | awk '{print $2}')"
+          if [ "$TWEAK_VER" != "$EXPECTED" ]; then
+            echo "ERRO: tweak/control Version=${TWEAK_VER} diverge de Info.plist (${EXPECTED})"
+            exit 1
+          fi
+          echo "OK: tweak/control Version=${TWEAK_VER}"
+
+          # tweak/control Depends: mobilesubstrate puro é regressão (rootless quebra)
+          if grep -E '^Depends:' tweak/control | grep -q 'mobilesubstrate' \
+             && ! grep -E '^Depends:' tweak/control | grep -q 'ellekit'; then
+            echo "ERRO: tweak/control Depends declara só mobilesubstrate (sem ellekit)."
+            echo "      Rootless/ElleKit vai falhar instalar. Use 'ellekit | mobilesubstrate'."
+            exit 1
+          fi
+          echo "OK: tweak/control Depends aceita ellekit ou mobilesubstrate"
+
       - name: Verify sources present
         run: |
           set -e
@@ -82,6 +125,21 @@ jobs:
             unzip -l "$TIPA" | grep -q "$entry" || (echo "ERRO: $entry ausente no TIPA"; exit 1)
           done
           echo "TIPA estrutura OK"
+
+      - name: Verify Info.plist version inside built app matches source
+        run: |
+          set -e
+          SRC_SHORT="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)"
+          SRC_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Info.plist)"
+          APP_SHORT="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/FFExternal.app/Info.plist)"
+          APP_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/FFExternal.app/Info.plist)"
+          if [ "$SRC_SHORT" != "$APP_SHORT" ] || [ "$SRC_BUILD" != "$APP_BUILD" ]; then
+            echo "ERRO: Info.plist empacotado diverge do fonte"
+            echo "  fonte:    ${SRC_SHORT}/${SRC_BUILD}"
+            echo "  empacotado: ${APP_SHORT}/${APP_BUILD}"
+            exit 1
+          fi
+          echo "OK: Info.plist empacotado ${APP_SHORT}/${APP_BUILD} bate com fonte"
 
       - name: Verify Mach-O architectures
         run: |
