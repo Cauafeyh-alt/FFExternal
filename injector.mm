@@ -22,6 +22,11 @@ static constexpr mach_vm_address_t kOffShutdown = 260;
 static constexpr mach_vm_address_t kOffResult   = 264;
 static constexpr mach_vm_address_t kOffDying    = 272;
 
+// THREAD_IDENTIFIER_INFO is defined in <mach/thread_info.h> as 4.
+// struct thread_identifier_info is 24 bytes (u64 thread_id, u64 thread_handle,
+// u64 dispatch_qaddr). THREAD_IDENTIFIER_INFO_COUNT = 6.
+static constexpr thread_flavor_t kThreadIdentifierInfo = THREAD_IDENTIFIER_INFO;
+
 struct ThreadArgs {
     mach_vm_address_t path;
     mach_vm_address_t dlopen;
@@ -141,21 +146,15 @@ static bool GetThreadCount(task_t task, natural_t& count_out) {
 
 // ConfirmAuxDead — kernel-unique thread_id confirmation.
 //
-// The previous design compared low 32 bits of pthread_t (port name in the
-// TARGET's namespace) against mach port names returned by task_threads
-// (port names in the INJECTOR's namespace). Port rights are renegotiated
-// on transfer between tasks, so those names NEVER match — the whole check
-// was silently wrong and the "conservative LEAK" path was masking it.
-//
-// thread_id (THREAD_IDENTIFIER_INFO) is a kernel-unique 64-bit attribute
+// thread_id (THREAD_IDENTIFIER_INFO=4) is a kernel-unique 64-bit attribute
 // that does NOT change across port namespaces. The aux writes its own
-// thread_id to self_thread_id_slot BEFORE dlopen; the injector reads it,
-// iterates task_threads on the target, calls thread_info on each thread,
-// and compares thread_id fields. This comparison is namespace-agnostic
-// and correct.
+// thread_id to self_thread_id_slot BEFORE dlopen (only on KERN_SUCCESS);
+// the injector reads it, iterates task_threads on the target, calls
+// thread_info on each thread, and compares thread_id fields.
 //
 // If the aux never wrote thread_id (killed before dlopen, scheduler
-// starved), we cannot confirm — return false and let the caller LEAK.
+// starved, or thread_info failed in the stub), we cannot confirm — return
+// false and let the caller LEAK.
 static bool ConfirmAuxDead(task_t task,
                            mach_vm_address_t self_thread_id_slot,
                            natural_t baseline_count,
@@ -191,7 +190,7 @@ static bool ConfirmAuxDead(task_t task,
                         struct thread_identifier_info ti;
                         memset(&ti, 0, sizeof(ti));
                         mach_msg_type_number_t ti_cnt = THREAD_IDENTIFIER_INFO_COUNT;
-                        if (thread_info(threads[i], THREAD_IDENTIFIER_INFO,
+                        if (thread_info(threads[i], kThreadIdentifierInfo,
                                         (thread_info_t)&ti, &ti_cnt) == KERN_SUCCESS) {
                             if (ti.thread_id == self_tid) found = true;
                         }

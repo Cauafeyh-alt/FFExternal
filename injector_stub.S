@@ -57,19 +57,22 @@ _oll_thread_func:
     blr     x24
     mov     w8, w0               // port name (target namespace)
 
-    // thread_info(port, THREAD_IDENTIFIER_INFO=18, buf, &cnt)
+    // thread_info(port, THREAD_IDENTIFIER_INFO, buf, &cnt)
+    // THREAD_IDENTIFIER_INFO = 4  (XNU osfmk/mach/thread_info.h)
     // struct thread_identifier_info = { u64 thread_id; u64 thread_handle; u64 dispatch_qaddr; }
-    // buf needs 24 bytes; count = THREAD_IDENTIFIER_INFO_COUNT = 6
+    // sizeof = 24; THREAD_IDENTIFIER_INFO_COUNT = 24/4 = 6
     sub     sp, sp, #32
     mov     w0, w8
-    mov     w1, #18              // THREAD_IDENTIFIER_INFO
+    mov     w1, #4               // THREAD_IDENTIFIER_INFO  <-- CORRIGIDO (era 18)
     mov     x2, sp               // buf
     add     x3, sp, #24          // &count
     mov     w4, #6               // THREAD_IDENTIFIER_INFO_COUNT
     str     w4, [x3]
     blr     x25
+    cbnz    w0, skip_tid_write   // <-- CORRIGIDO: se thread_info falhou, NÃO escreve
     ldr     x8, [sp]             // buf[0..7] = thread_id
     str     x8, [x27]            // self_thread_id_slot = thread_id
+skip_tid_write:
     add     sp, sp, #32
 
     // dlopen(path, RTLD_NOW=2)

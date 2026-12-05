@@ -38,27 +38,33 @@
 //     pthread_exit does not return, so no in-memory flag can prove the
 //     thread is gone.
 //
-// Cleanup contract (v3 — kernel-unique thread_id confirmation):
+// thread_id acquisition (v9.1 fix):
+//   The stub calls thread_info(mach_thread_self(), THREAD_IDENTIFIER_INFO=4,
+//   &buf, &count) BEFORE dlopen. struct thread_identifier_info is 24 bytes
+//   (u64 thread_id, u64 thread_handle, u64 dispatch_qaddr), count = 6.
+//   The stub ONLY writes buf->thread_id to self_thread_id_slot if
+//   thread_info returns KERN_SUCCESS (w0 == 0). On failure the slot
+//   remains zero and ConfirmAuxDead() cannot confirm — the caller LEAKs
+//   conservatively.
+//
+// Cleanup contract (v3.1 — kernel-unique thread_id confirmation):
 //   1. thread_terminate() the bootstrap thread unconditionally.
 //   2. Write shutdown=1 to result_slot+260.
 //   3. ConfirmAuxDead() — reads the 8-byte thread_id the aux wrote to
 //      self_thread_id_slot BEFORE dlopen. Iterates task_threads() on the
-//      target, calls thread_info(THREAD_IDENTIFIER_INFO) on each thread,
+//      target, calls thread_info(THREAD_IDENTIFIER_INFO=4) on each thread,
 //      and compares thread_id fields. thread_id is a kernel-unique
 //      64-bit identifier that does NOT change across port namespaces,
-//      so this comparison is correct (unlike comparing mach port names).
+//      so this comparison is correct.
 //      If no thread in the target carries the aux's thread_id across
 //      >=2 consecutive polls AND total thread count <= baseline, the
-//      aux thread is dead — confirmed by the kernel, not by a memory
-//      flag and not by a namespace-fragile port-name guess.
+//      aux thread is dead — confirmed by the kernel.
 //   4. Free path_addr, args_struct_addr, stack_addr, and the bootstrap
-//      thread port unconditionally (aux never touches them post-spawn).
+//      thread port unconditionally.
 //   5. Free stub_remote, result_slot, and self_thread_id_slot ONLY if
 //      step 3 confirmed death.
-//   6. If step 3 did not confirm (rare — aux wedged in dlopen, or
-//      scheduler starved, or thread_info returns transient error),
-//      LEAK those three regions (~700 B). A leak beats use-after-free
-//      in a live thread, which would crash the target process.
+//   6. If step 3 did not confirm, LEAK those three regions (~700 B).
+//      A leak beats use-after-free in a live thread.
 //
 // result_slot layout (384 B allocated):
 //   +260  shutdown        (injector → aux)
@@ -68,10 +74,9 @@
 //   +276..+383            unused
 //
 // self_thread_id_slot (8 B) holds the aux's own thread_id, written by
-// the aux via thread_info(mach_thread_self(), THREAD_IDENTIFIER_INFO)
-// before dlopen. This is the ONLY field the injector trusts to confirm
-// death — thread_id is a kernel attribute, port-name comparison across
-// namespaces is NOT reliable (the previous design's bug).
+// the aux via thread_info(mach_thread_self(), THREAD_IDENTIFIER_INFO=4)
+// before dlopen, ONLY on KERN_SUCCESS. This is the ONLY field the
+// injector trusts to confirm death.
 
 #ifdef __cplusplus
 extern "C" {
