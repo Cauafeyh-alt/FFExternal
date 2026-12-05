@@ -1,7 +1,7 @@
 Package: com.ollie.ffexternal
 Name: FFExternal
 Depends: firmware (>= 15.0)
-Version: 1.0.0
+Version: 1.0.10-96
 Architecture: iphoneos-arm64
 Description: FFExternal — standalone injector app for FreeFire overlay. Requires jailbreak with task_for_pid-allow entitlement (Dopamine/palera1n/TrollStore). No substrate needed.
 Maintainer: ollie
