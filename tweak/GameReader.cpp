@@ -371,7 +371,7 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     u64 bestDeltaAddr = 0; float bestDelta = 0.5f;
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform) continue;
-        if (p.health <= 0.0f) continue; // v6.1: exclui 0 (morto) E -1 (falha de leitura)
+        if (p.health <= 0.0f) continue;
         float aim[2] = {0.0f, 0.0f}; if (!Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) continue;
         if (std::isnan(aim[0]) || std::isnan(aim[1])) continue;
         auto it = g_lastAimRot.find(p.address);
@@ -385,13 +385,13 @@ static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
     if (bestDeltaAddr) return bestDeltaAddr;
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform) continue;
-        if (p.health <= 0.0f) continue; // v6.1: idem
+        if (p.health <= 0.0f) continue;
         float aim[2] = {0.0f, 0.0f}; if (Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) {
             if (!std::isnan(aim[0]) && !std::isnan(aim[1]) && !(aim[0] == 0.0f && aim[1] == 0.0f)) return p.address;
         }
     }
     for (const auto& p : rows) { 
-        if (!p.is_bot && p.have_transform && p.health > 0.0f && (fabsf(p.x) > 0.1f || fabsf(p.y) > 0.1f || fabsf(p.z) > 0.1f)) return p.address; // v6.1
+        if (!p.is_bot && p.have_transform && p.health > 0.0f && (fabsf(p.x) > 0.1f || fabsf(p.y) > 0.1f || fabsf(p.z) > 0.1f)) return p.address;
     }
     return 0;
 }
@@ -531,7 +531,8 @@ void GameReader::AimbotThread() {
         if (!lp || !lp->have_transform) { ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
         float bestAng = cfg.aimbot_fov; u64 bestP = 0; float bestPitch = 0, bestYaw = 0;
         for (const auto& r : rows) {
-            if (r.address == local || r.is_bot || r.team == lp->team || !r.have_transform || r.health == 0.0f) continue;
+            if (r.address == local || r.is_bot || r.team == lp->team || !r.have_transform) continue;
+            if (r.health <= 0.0f) continue; // v7.1: exclui 0 (morto) E -1 (falha de leitura)
             float dx = r.x - lp->x; float dy = (r.y + 1.5f) - lp->y; float dz = r.z - lp->z;
             float tp, ty; VecToAngles(dx, dy, dz, tp, ty); float ad = AngleDist(lp->pitch, lp->yaw, tp, ty);
             if (ad < bestAng) { bestAng = ad; bestP = r.address; bestPitch = tp; bestYaw = ty; }
