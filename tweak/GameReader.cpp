@@ -49,9 +49,6 @@ static auto g_last_scan_time = std::chrono::steady_clock::now();
 static auto g_last_list_attempt = std::chrono::steady_clock::now() - std::chrono::hours(1);
 static std::mutex g_list_attempt_mu;
 
-// v9.4: rate-limit pra ResolveMatchGame. Sem isso, LoopThread tentava
-// resolver a cada 16 ms quando MG estava null (menu), cada tentativa
-// varrendo até 45 s.
 static auto g_last_mg_resolve = std::chrono::steady_clock::now() - std::chrono::hours(1);
 static std::mutex g_mg_resolve_mu;
 static int g_mg_attempts = 0;
@@ -113,9 +110,18 @@ static bool AttachTask() {
 }
 
 struct Range { u64 base, size; };
-static std::vector<Range> Regions(task_t t) {
+
+// v9.5: Regions recebe deadline. Antes, address space fragmentado podia
+// estourar qualquer budget do chamador. Checa deadline a cada 64
+// regiões pra não martelar now_ms() em loop apertado.
+static std::vector<Range> Regions(task_t t, u64 deadline_ms = 0) {
     std::vector<Range> out; mach_vm_address_t cur = 0;
+    int budget_tick = 0;
     for (;;) {
+        if (deadline_ms && ((++budget_tick & 0x3F) == 0) && now_ms() > deadline_ms) {
+            grLog("Regions: deadline hit, abortando region walk");
+            break;
+        }
         mach_vm_address_t a = cur; mach_vm_size_t sz = 0;
         vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t obj = MACH_PORT_NULL;
@@ -193,12 +199,12 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
     return false;
 }
 
-// v9.4: ResolveMatchGame recebe deadline externo. LoopThread usa 45 s
-// na primeira tentativa, 5 s nas retentativas — sem isso, menu/menu
-// ficava varrendo 45 s por ciclo de 16 ms.
 static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     gfOut = 0;
-    auto ranges = Regions(t);
+    // v9.5: Regions recebe deadline. Metade do budget pra ele, pra
+    // sobrar pro FindString/FindQword dentro do tempo.
+    u64 regions_deadline = deadline_ms ? (now_ms() + (deadline_ms - now_ms()) / 2) : 0;
+    auto ranges = Regions(t, regions_deadline);
     char buf[128];
     snprintf(buf, sizeof(buf), "Regiões de memória encontradas: %zu", ranges.size());
     grLog(buf);
@@ -220,9 +226,6 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     gfOut = sf; return mg;
 }
 
-// v9.4: deadline propagado pra dentro do IsValidPlayer. Antes, o scan
-// global abortava entre chunks, mas ValidateList→IsValidPlayer podia
-// varrer até 511 ponteiros por candidato sem checar prazo.
 static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u64 deadline_ms = 0) {
     if (!p || p < 0x100000000ULL) return false;
     int tick = 0;
@@ -285,8 +288,6 @@ static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAdd
     }
 }
 
-// v9.4: ValidateList checa deadline entre candidatos e propaga pro
-// IsValidPlayer. O prazo global do FindPlayerListGlobal agora é rígido.
 static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off, std::vector<u64>* out_players, u64 deadline_ms = 0) {
     if (!listAddr || listAddr < 0x100000000ULL) return false;
     u64 items = 0; u32 size = 0;
@@ -339,7 +340,10 @@ static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
 }
 
 static u64 FindPlayerListGlobal(task_t t, u64 deadline_ms) {
-    auto ranges = Regions(t); if (ranges.empty()) return 0;
+    // v9.5: Regions com deadline — metade do budget pra ele, resto pra scan.
+    u64 regions_deadline = deadline_ms ? (now_ms() + (deadline_ms - now_ms()) / 2) : 0;
+    auto ranges = Regions(t, regions_deadline);
+    if (ranges.empty()) return 0;
     grLog("Iniciando varredura global...");
     const size_t CHUNK_SIZE = 4 * 1024 * 1024; std::vector<uint8_t> buffer(CHUNK_SIZE);
     for (const auto& r : ranges) {
@@ -542,10 +546,6 @@ void GameReader::LoopThread() {
         u64 mg = mg_.load();
         bool mg_valid = mg && ValidateMG(t, mg);
         if (!mg_valid) {
-            // v9.4: rate-limit ResolveMatchGame. Cooldown de 5s entre
-            // tentativas. 1ª tentativa depois de iniciar = 45s budget
-            // (jogo pode estar entrando em partida). Retries = 5s budget
-            // (menu, sem chance real, evita martelar 45s por ciclo).
             bool should_resolve = false;
             {
                 std::lock_guard<std::mutex> lk(g_mg_resolve_mu);

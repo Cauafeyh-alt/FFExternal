@@ -52,27 +52,25 @@ static NSString *GroupDir(void) {
     return kFallback;
 }
 
-// v9.3: marker duplo, separado por fase.
-// - kCtorMarker: escrito no fim do constructor — prova que a dylib carregou.
-//   NÃO depende de task port, snapshot, ou UI. Se este arquivo existe
-//   fresco, a injeção e o construtor funcionaram.
-// - kDataMarker: escrito quando o GameReader finalmente produz snapshot
-//   com >= 1 jogador — prova que MatchGame foi resolvido e leitura de
-//   memória funcionou. Independe do ctor marker.
-static void writeMarker(NSString *name, NSString *body) {
+// v9.5: writeMarker retorna BOOL. true só se ALGUM dos dois paths
+// gravou. Antes, g_wrote_* era true mesmo com os dois writes falhando,
+// e o diagnóstico mentia.
+static BOOL writeMarker(NSString *name, NSString *body) {
     NSString *paths[2] = {
         [NSString stringWithFormat:@"%@/%@", GroupDir(), name],
         [NSString stringWithFormat:@"%@/%@", kFallback, name]
     };
     NSData *data = [[body stringByAppendingFormat:@"\n%@\n", [NSDate date]]
                     dataUsingEncoding:NSUTF8StringEncoding];
+    BOOL any_ok = NO;
     for (int i = 0; i < 2; ++i) {
         NSError *err = nil;
         BOOL ok = [data writeToFile:paths[i] options:NSDataWritingAtomic error:&err];
-        if (ok) chmod([paths[i] UTF8String], 0644);
+        if (ok) { chmod([paths[i] UTF8String], 0644); any_ok = YES; }
         else tweakLog("marker write falhou em %s: %s",
                       [paths[i] UTF8String], err ? err.localizedDescription.UTF8String : "?");
     }
+    return any_ok;
 }
 
 @interface FFOverlayView : UIView
@@ -198,8 +196,6 @@ static void FFSyncConfigLoop(void) {
         FFReadSharedConfig(cfg);
         oll::GameReader::Instance().SetConfig(cfg);
 
-        // v9.3: data marker separado — prova que MatchGame resolveu e
-        // snapshot contém jogadores. Independe do ctor marker.
         if (!g_wrote_data_marker && oll::GameReader::Instance().HaveTaskPort()) {
             auto snap = oll::GameReader::Instance().GetSnapshot();
             if (!snap.empty()) {
@@ -207,9 +203,15 @@ static void FFSyncConfigLoop(void) {
                     @"FFOverlay data OK\npid=%d\nuid=%d\nplayers=%zu\nmg=0x%llx",
                     (int)getpid(), (int)getuid(), snap.size(),
                     (unsigned long long)oll::GameReader::Instance().MatchGameAddr()];
-                writeMarker(kDataMarker, body);
-                g_wrote_data_marker = true;
-                tweakLog("marker DATA escrito (players=%zu)", snap.size());
+                // v9.5: só marca g_wrote_data_marker se write realmente
+                // ocorreu. Se falhar, tenta de novo no próximo tick (o
+                // marker pode falhar por race com o path sandbox).
+                if (writeMarker(kDataMarker, body)) {
+                    g_wrote_data_marker = true;
+                    tweakLog("marker DATA escrito (players=%zu)", snap.size());
+                } else {
+                    tweakLog("marker DATA write FALHOU — retry próximo tick");
+                }
             }
         }
 
@@ -217,6 +219,8 @@ static void FFSyncConfigLoop(void) {
     });
 }
 
+// v9.4: oll_boot_overlay já roda na main queue (dispatch_after em
+// oll_overlay_init). Pode usar UIKit à vontade aqui.
 static void oll_boot_overlay(void) {
     CGRect sb = [UIScreen mainScreen].bounds;
     g_screenW = (float)sb.size.width;
@@ -261,20 +265,22 @@ static void oll_boot_overlay(void) {
 
 __attribute__((constructor))
 static void oll_overlay_init(void) {
-    // v9.3: marker de ctor escrito AQUI, antes de qualquer boot de UI.
-    // Se este marker existe fresco, a dylib carregou e o construtor rodou
-    // — independente de MatchGame ter sido resolvido, snapshot ter
-    // populado, ou UIWindow ter subido. Separa "carregou" de "achou dados".
+    // v9.4: NADA de UIKit aqui. O ctor roda na thread aux do injector,
+    // não na main. [UIScreen mainScreen] sai do ctor; só fica em
+    // oll_boot_overlay (main queue).
+    // v9.5: writeMarker retorna BOOL — g_wrote_ctor_marker só true se
+    // algum path gravou.
     @autoreleasepool {
         const char *home = getenv("HOME");
-        CGRect sb = [UIScreen mainScreen].bounds;
         NSString *body = [NSString stringWithFormat:
-            @"FFOverlay ctor OK\npid=%d\nuid=%d\nhome=%s\nscreen=%.0fx%.0f",
+            @"FFOverlay ctor OK\npid=%d\nuid=%d\nhome=%s",
             (int)getpid(), (int)getuid(),
-            home ? home : "(null)",
-            sb.size.width, sb.size.height];
-        writeMarker(kCtorMarker, body);
-        g_wrote_ctor_marker = true;
+            home ? home : "(null)"];
+        if (writeMarker(kCtorMarker, body)) {
+            g_wrote_ctor_marker = true;
+        } else {
+            tweakLog("marker CTOR write FALHOU — dylib carregou mas marker ausente");
+        }
     }
     tweakLog("oll_overlay_init ctor entrou (pid=%d, uid=%d)", (int)getpid(), (int)getuid());
 
