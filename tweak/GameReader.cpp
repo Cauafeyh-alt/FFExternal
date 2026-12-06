@@ -42,6 +42,7 @@ static std::atomic<bool> g_name_scan_logged{false};
 static std::atomic<bool> g_budget_logged{false};
 static std::atomic<bool> g_gf_string_diag_logged{false};
 static std::atomic<bool> g_gf_class_diag_logged{false};
+static std::atomic<bool> g_mg_validate_logged{false};
 
 static std::mutex g_stateMu;
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
@@ -59,10 +60,6 @@ static constexpr int kMgResolveCooldownMs     = 5000;
 static constexpr int kMgResolveCooldownSlowMs = 30000;
 static constexpr int kMgFailBackoffAfter      = 3;
 
-// v9.12: MG guard. Se a MatchGame resolvida não produzir lista válida
-// após N tentativas (FindListFromMG + FindPlayerListGlobal), invalida
-// e força nova resolução. Sem isso, mg=0x200000000 falso positivo fica
-// travado pra sempre e o ESP nunca popula.
 static int g_mg_bad_attempts = 0;
 static constexpr int kMgBadThreshold = 3;
 
@@ -216,18 +213,17 @@ static bool FindQword(task_t t, u64 val, u64 deadlineMs, const std::vector<Range
     return false;
 }
 
-// v9.12: ValidateMG mais rígida. Rejeita valores redondos demais e
-// exige que mg+0x90 (MatchGame_M_Match) aponte pra algo cujo +0x0 ou
-// +0x8 seja ponteiro. Se falhar tudo, é falso positivo.
+// v9.13: ValidateMG relaxada. Removida a rejeição de potência de 2 —
+// o MatchGame real pode estar em 0x200000000 (8 GB, heap iOS).
+// Bound superior de 1 TB pra rejeitar lixo absurdo.
+// Exige: *(mg + 0x90) >= 0x100000000, e o objeto em *(mg+0x90) tem
+// *(m+0x0) OU *(m+0x8) sendo ponteiro plausível. Isso filtra lixo.
 static bool ValidateMG(task_t t, u64 mg) {
     if (!mg || mg < 0x100000000ULL) return false;
-    // Rejeita potências de 2 grandes: 0x200000000, 0x400000000, etc.
-    // MatchGame real é alocada no heap com endereço não alinhado a GB.
-    if ((mg & (mg - 1)) == 0 && mg >= 0x100000000ULL) return false;
+    if (mg >= 0x10000000000ULL) return false; // 1 TB upper bound
     u64 m = 0;
     if (!Rd(t, mg + Offsets::MatchGame_M_Match, &m, 8)) return false;
     if (m < 0x100000000ULL) return false;
-    // Requer que o objeto em m+0x0 ou m+0x8 seja ponteiro plausível
     u64 a = 0, b = 0;
     if (!Rd(t, m + 0x0, &a, 8)) return false;
     if (!Rd(t, m + 0x8, &b, 8)) return false;
@@ -235,12 +231,28 @@ static bool ValidateMG(task_t t, u64 mg) {
     return true;
 }
 
+// v9.13: ResolveGF com dump expandido e log de near-miss.
+//
+// - nameOffs = { 0x10 } porque o dump do run anterior confirmou que
+//   cb+0x10 = namePtr. Não perdemos tempo em outros.
+// - sfOffs expandido pra 30 candidatos (0x58..0xE8 + 0x08..0x50).
+// - No fail total, dumpa bytes em *(cb + sfOff) para cada sfOff que
+//   produza ponteiro de heap. Isso mostra onde está o static_fields.
+// - Loga cada "near miss": curMatch >= 0x100000000 mas ValidateMG
+//   rejeitou. Diz qual sfOff produziu o valor e qual foi.
 static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) {
-    static const u64 nameOffs[] = { 0x10, 0x18, 0x08, 0x20, 0x28, 0x30, 0x38, 0x40 };
-    static const u64 sfOffs[]   = { 0xB8,0xB0,0xC0,0xA8,0xC8,0xD0,0xD8,0xE0,0xE8,
-                                    0x08,0x10,0x18,0x20,0x28,0x30,0x38,0x40,0x48,0x50 };
+    static const u64 nameOffs[] = { 0x10 };
+    static const u64 sfOffs[]   = { 0x58, 0x60, 0x68, 0x70,
+                                    0x78, 0x80, 0x88, 0x90,
+                                    0x98, 0xA0, 0xA8, 0xB0,
+                                    0xB8, 0xC0, 0xC8, 0xD0,
+                                    0xD8, 0xE0, 0xE8,
+                                    0x08, 0x10, 0x18, 0x20,
+                                    0x28, 0x30, 0x38, 0x40,
+                                    0x48, 0x50 };
     char hex[200];
-    char buf[400];
+    char buf[512];
+    int near_miss_count = 0;
 
     for (u64 no : nameOffs) {
         if (namePtr < no) continue; u64 cb = namePtr - no;
@@ -250,24 +262,74 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
             u64 curGame = 0, curMatch = 0;
             if (!Rd(t, sf+0x0, &curGame, 8)) continue;
             if (!Rd(t, sf+0x8, &curMatch, 8)) continue;
-            if (!curMatch || !ValidateMG(t, curMatch)) continue;
-            classBase = cb; staticFields = sf; return true;
+            if (!curMatch || curMatch < 0x100000000ULL) continue;
+            if (!ValidateMG(t, curMatch)) {
+                // near-miss: curMatch parece ponteiro mas ValidateMG rejeitou.
+                near_miss_count++;
+                if (near_miss_count <= 6) {
+                    snprintf(buf, sizeof(buf),
+                             "DIAG near-miss no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx curMatch=0x%llx",
+                             (unsigned long long)no, (unsigned long long)so,
+                             (unsigned long long)cb, (unsigned long long)sf,
+                             (unsigned long long)curMatch);
+                    grLog(buf);
+                }
+                continue;
+            }
+            classBase = cb; staticFields = sf;
+            snprintf(buf, sizeof(buf),
+                     "GF resolved no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx mg=0x%llx",
+                     (unsigned long long)no, (unsigned long long)so,
+                     (unsigned long long)cb, (unsigned long long)sf,
+                     (unsigned long long)curMatch);
+            grLog(buf);
+            return true;
         }
     }
 
+    // Diagnóstico: dumpar *(cb + sfOff) pra cada sfOff que produza
+    // ponteiro de heap. Isso mostra onde vive o static_fields.
     if (!g_gf_class_diag_logged.exchange(true)) {
-        grLog("DIAG ResolveGF: all nameOffs x sfOffs failed");
-        dump_hex32(t, namePtr, hex, sizeof(hex));
-        snprintf(buf, sizeof(buf), "DIAG namePtr=0x%llx bytes: %s",
-                 (unsigned long long)namePtr, hex);
-        grLog(buf);
+        grLog("DIAG ResolveGF: all sfOffs failed, dumping cb+sfOff candidates");
+
         for (u64 no : nameOffs) {
             if (namePtr < no) continue;
             u64 cb = namePtr - no;
+
+            // Dump dos 32 bytes em cb primeiro (ancora)
             dump_hex32(t, cb, hex, sizeof(hex));
-            snprintf(buf, sizeof(buf), "DIAG nameOff=0x%llx -> cb=0x%llx bytes: %s",
-                     (unsigned long long)no, (unsigned long long)cb, hex);
+            snprintf(buf, sizeof(buf), "DIAG cb=0x%llx bytes: %s",
+                     (unsigned long long)cb, hex);
             grLog(buf);
+
+            // Para cada sfOff: ler *(cb + sfOff). Se for ponteiro de heap,
+            // dumpar 32 bytes em sf (mostra estrutura do bloco apontado).
+            for (u64 so : sfOffs) {
+                u64 sfAddr = cb + so; u64 sf = 0;
+                if (!Rd(t, sfAddr, &sf, 8)) continue;
+                if (sf < 0x100000000ULL) continue; // zero ou lixo baixo
+                if (sf >= 0x10000000000ULL) continue; // lixo alto
+
+                // Lê os primeiros 16 bytes de sf pra saber se parece
+                // static_fields (dois ponteiros consecutivos = curGame, curMatch)
+                u64 f0 = 0, f8 = 0;
+                bool ok0 = Rd(t, sf + 0x00, &f0, 8);
+                bool ok8 = Rd(t, sf + 0x08, &f8, 8);
+                if (ok0 && ok8) {
+                    snprintf(buf, sizeof(buf),
+                             "DIAG cb+sfOff sf=0x%llx so=0x%llx *(sf+0)=0x%llx *(sf+8)=0x%llx",
+                             (unsigned long long)cb, (unsigned long long)so,
+                             (unsigned long long)sf,
+                             (unsigned long long)f0, (unsigned long long)f8);
+                    grLog(buf);
+                }
+
+                // Dump 32 bytes em sf pra ver estrutura completa
+                dump_hex32(t, sf, hex, sizeof(hex));
+                snprintf(buf, sizeof(buf), "DIAG sf=0x%llx bytes: %s",
+                         (unsigned long long)sf, hex);
+                grLog(buf);
+            }
         }
     }
     return false;
@@ -311,10 +373,24 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     }
 
     u64 mg = 0;
-    if (!Rd(t, sf+0x8, &mg, 8) || !ValidateMG(t, mg)) {
-        grLog("FALHA: MatchGame invalida");
+    if (!Rd(t, sf+0x8, &mg, 8)) {
+        grLog("FALHA: leitura de sf+0x8 falhou");
         return 0;
     }
+
+    // Log quando MG aceita (uma vez por execução)
+    if (!g_mg_validate_logged.exchange(true)) {
+        u64 m = 0, a = 0, b = 0;
+        Rd(t, mg + Offsets::MatchGame_M_Match, &m, 8);
+        Rd(t, m + 0x0, &a, 8);
+        Rd(t, m + 0x8, &b, 8);
+        snprintf(buf, sizeof(buf),
+                 "DIAG ValidateMG accept: mg=0x%llx m=0x%llx a=0x%llx b=0x%llx",
+                 (unsigned long long)mg, (unsigned long long)m,
+                 (unsigned long long)a, (unsigned long long)b);
+        grLog(buf);
+    }
+
     gfOut = sf;
     snprintf(buf, sizeof(buf), "GF resolvido: cb=0x%llx sf=0x%llx mg=0x%llx",
              (unsigned long long)cb, (unsigned long long)sf, (unsigned long long)mg);
@@ -566,11 +642,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     if (!Rd(t, listAddr + 0x10, &items, 8) || !items) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0; }
     if (!Rd(t, listAddr + 0x18, &cnt,  4) || cnt < 1 || cnt > 60) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0; }
 
-    // v9.12: BUG FIX — leitura correta via array_data.
-    // Antes lia players de *(items + 0x20 + i*8), mas ValidateList e a
-    // estrutura Unity/Mono leem de *(array_data + 0x20 + i*8) onde
-    // array_data = *(items + 0x10). Sem essa indireção, WalkPlayers
-    // lia lixo e retornava 0 jogadores mesmo com ValidateList OK.
     u64 array_data = 0;
     if (!Rd(t, items + 0x10, &array_data, 8) || array_data < 0x100000000ULL) {
         std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0;
@@ -707,9 +778,6 @@ void GameReader::LoopThread() {
         if (mg) {
             u64 local = 0; std::vector<PlayerRow> rows; int n = WalkPlayers(t, mg, local, rows);
 
-            // v9.12: MG guard. Se mg é válida mas WalkPlayers retorna 0
-            // em N ciclos seguidos, provavelmente é falso positivo.
-            // Invalida mg_ e reseta cached list pra forçar nova resolução.
             if (n == 0) {
                 g_mg_bad_attempts++;
                 if (g_mg_bad_attempts >= kMgBadThreshold) {

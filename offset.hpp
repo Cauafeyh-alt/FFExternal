@@ -15,11 +15,6 @@ namespace Offsets {
     constexpr uintptr_t JM_Candidate_Max  = 0x200;
     constexpr uintptr_t JM_Candidate_Step = 0x8;
 
-    // v9.12: descoberta dinâmica em 2026-12-06 (FF build atual):
-    //   TransfOff=0x3D0, PosOff=0x38
-    // Defaults ajustados pros valores reais do device. Descoberta
-    // em runtime (SetOffsetsLocked) continua sobrescrevendo, mas se
-    // ela falhar no próximo spawn, os defaults já estão certos.
     constexpr uintptr_t Player_MainCameraTransform = 0x3D0;
     constexpr uintptr_t Player_TeamModeID          = 0x434;
     constexpr uintptr_t Player_IsClientBot         = 0x4A0;
