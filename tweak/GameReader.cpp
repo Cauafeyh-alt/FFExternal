@@ -40,6 +40,8 @@ static std::atomic<bool> g_global_scan_logged{false};
 static std::atomic<bool> g_local_logged{false};
 static std::atomic<bool> g_name_scan_logged{false};
 static std::atomic<bool> g_budget_logged{false};
+static std::atomic<bool> g_gf_string_diag_logged{false};
+static std::atomic<bool> g_gf_class_diag_logged{false};
 
 static std::mutex g_stateMu;
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
@@ -52,7 +54,10 @@ static std::mutex g_list_attempt_mu;
 static auto g_last_mg_resolve = std::chrono::steady_clock::now() - std::chrono::hours(1);
 static std::mutex g_mg_resolve_mu;
 static int g_mg_attempts = 0;
-static constexpr int kMgResolveCooldownMs = 5000;
+static int g_mg_fail_streak = 0;
+static constexpr int kMgResolveCooldownMs     = 5000;
+static constexpr int kMgResolveCooldownSlowMs = 30000;
+static constexpr int kMgFailBackoffAfter      = 3;
 
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
 
@@ -88,6 +93,28 @@ static bool WriteRaw(task_t t, u64 addr, const void* buf, u64 sz) {
 }
 static bool Rd(task_t t, u64 a, void* b, size_t s) { return ReadRaw(t,a,b,s); }
 static bool Wr(task_t t, u64 a, const void* b, size_t s) { return WriteRaw(t,a,b,s); }
+
+// v9.11: dump helper — chama mach_vm_read_overwrite direto pra evitar
+// dependência de forward declaration.
+static void dump_hex32(task_t t, u64 addr, char* out, size_t out_cap) {
+    if (!out || out_cap < 4) return;
+    if (t == MACH_PORT_NULL || addr < 0x100000000ULL) {
+        snprintf(out, out_cap, "(bad addr)");
+        return;
+    }
+    uint8_t buf[32] = {0};
+    mach_vm_size_t got = 0;
+    if (mach_vm_read_overwrite(t, (mach_vm_address_t)addr, 32,
+                               (mach_vm_address_t)(uintptr_t)buf, &got) != KERN_SUCCESS
+        || got != 32) {
+        snprintf(out, out_cap, "(read fail @0x%llx)", (unsigned long long)addr);
+        return;
+    }
+    size_t off = 0;
+    for (size_t i = 0; i < 32 && off + 4 < out_cap; i++) {
+        off += snprintf(out + off, out_cap - off, "%02x ", buf[i]);
+    }
+}
 
 static bool ReadCString(task_t t, u64 addr, char* out, size_t cap) {
     if (!addr || addr < 0x100000000ULL || cap < 2) return false;
@@ -137,11 +164,6 @@ static std::vector<Range> Regions(task_t t, u64 deadline_ms = 0) {
     return out;
 }
 
-// v9.7: FindString checa deadline DENTRO do loop do memchr também.
-// Antes, um único bloco de 4 MB com needle[0] frequente (ex: '\0' buscando
-// "GameFacade\0") fazia milhares de memcmp sem checar o prazo. Agora,
-// counter a cada 1024 hits checa now_ms(). O custo é desprezível: 10ns
-// de monotonic clock contra 4KB de memcmp potencial.
 static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::vector<Range>& ranges) {
     if (!needle || !*needle) return 0;
     size_t nl = strlen(needle); const size_t CHUNK = 4*1024*1024; std::vector<uint8_t> buf(CHUNK);
@@ -155,7 +177,6 @@ static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::v
                 const uint8_t* end = buf.data() + (toRead - nl); const uint8_t* p = buf.data();
                 int inner_tick = 0;
                 while (p <= end) {
-                    // v9.7: deadline check a cada 1024 hits do memchr
                     if ((++inner_tick & 0x3FF) == 0 && now_ms() > deadlineMs) return 0;
                     const void* hit = memchr(p, (uint8_t)needle[0], (size_t)(end-p)+1); if (!hit) break;
                     const uint8_t* hp = (const uint8_t*)hit;
@@ -169,10 +190,6 @@ static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::v
     return 0;
 }
 
-// v9.7: FindQword checa deadline DENTRO do loop interno também.
-// Um bloco de 8 MB tem 1M qwords. Sem check, um scan de bloco podia
-// rodar muito além do prazo. Counter a cada 4096 qwords = 32 KB
-// escaneado entre checagens.
 static bool FindQword(task_t t, u64 val, u64 deadlineMs, const std::vector<Range>& ranges, u64& out) {
     out = 0; const size_t CHUNK = 8*1024*1024; std::vector<u64> qbuf(CHUNK/8);
     for (const auto& r : ranges) {
@@ -185,7 +202,6 @@ static bool FindQword(task_t t, u64 val, u64 deadlineMs, const std::vector<Range
             if (toRead < 8) break; if (!ReadRaw(t, abs, qbuf.data(), toRead)) { off += toRead; continue; }
             size_t nq = toRead / 8;
             for (size_t i = 0; i < nq; ++i) {
-                // v9.7: deadline check a cada 4096 qwords dentro do bloco
                 if ((i & 0xFFF) == 0 && i > 0 && now_ms() > deadlineMs) return false;
                 if (qbuf[i] == val) { out = abs + (u64)i*8; return true; }
             }
@@ -200,9 +216,15 @@ static bool ValidateMG(task_t t, u64 mg) {
     u64 m = 0; return Rd(t, mg + 0x90, &m, 8) && m > 0x100000000ULL;
 }
 
+// v9.11: ResolveGF com nameOffs/sfOffs expandidos + dump one-shot na
+// primeira falha total.
 static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) {
-    static const u64 nameOffs[]  = { 0x10, 0x18, 0x08, 0x20 };
-    static const u64 sfOffs[]    = { 0xB8,0xB0,0xC0,0xA8,0xC8,0xD0,0xD8,0xE0,0xE8,0x08,0x10,0x18,0x20 };
+    static const u64 nameOffs[] = { 0x10, 0x18, 0x08, 0x20, 0x28, 0x30, 0x38, 0x40 };
+    static const u64 sfOffs[]   = { 0xB8,0xB0,0xC0,0xA8,0xC8,0xD0,0xD8,0xE0,0xE8,
+                                    0x08,0x10,0x18,0x20,0x28,0x30,0x38,0x40,0x48,0x50 };
+    char hex[200];
+    char buf[400];
+
     for (u64 no : nameOffs) {
         if (namePtr < no) continue; u64 cb = namePtr - no;
         for (u64 so : sfOffs) {
@@ -215,6 +237,22 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
             classBase = cb; staticFields = sf; return true;
         }
     }
+
+    if (!g_gf_class_diag_logged.exchange(true)) {
+        grLog("DIAG ResolveGF: all nameOffs x sfOffs failed");
+        dump_hex32(t, namePtr, hex, sizeof(hex));
+        snprintf(buf, sizeof(buf), "DIAG namePtr=0x%llx bytes: %s",
+                 (unsigned long long)namePtr, hex);
+        grLog(buf);
+        for (u64 no : nameOffs) {
+            if (namePtr < no) continue;
+            u64 cb = namePtr - no;
+            dump_hex32(t, cb, hex, sizeof(hex));
+            snprintf(buf, sizeof(buf), "DIAG nameOff=0x%llx -> cb=0x%llx bytes: %s",
+                     (unsigned long long)no, (unsigned long long)cb, hex);
+            grLog(buf);
+        }
+    }
     return false;
 }
 
@@ -222,7 +260,7 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     gfOut = 0;
     u64 regions_deadline = half_budget_deadline(deadline_ms);
     auto ranges = Regions(t, regions_deadline);
-    char buf[128];
+    char buf[256];
     snprintf(buf, sizeof(buf), "Regiões de memória encontradas: %zu", ranges.size());
     grLog(buf);
 
@@ -232,15 +270,39 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     u64 gfStr = FindString(t, "GameFacade", deadline_ms, ranges);
     if (!gfStr) { grLog("FALHA: string 'GameFacade' não encontrada"); return 0; }
 
+    if (!g_gf_string_diag_logged.exchange(true)) {
+        char bytes[40] = {0};
+        if (Rd(t, gfStr, bytes, 32)) {
+            snprintf(buf, sizeof(buf), "DIAG GameFacade string @0x%llx = '%c%c%c%c%c%c%c%c%c%c%c...'",
+                     (unsigned long long)gfStr,
+                     bytes[0], bytes[1], bytes[2], bytes[3], bytes[4],
+                     bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10]);
+            grLog(buf);
+        }
+    }
+
     u64 namePtr = 0;
-    if (!FindQword(t, gfStr, deadline_ms, ranges, namePtr)) { grLog("FALHA: referencia ao GameFacade não encontrada"); return 0; }
+    if (!FindQword(t, gfStr, deadline_ms, ranges, namePtr)) {
+        grLog("FALHA: referencia ao GameFacade não encontrada");
+        return 0;
+    }
 
     u64 cb = 0, sf = 0;
-    if (!ResolveGF(t, namePtr, cb, sf)) { grLog("FALHA: classe/static fields do GameFacade não resolvidos"); return 0; }
+    if (!ResolveGF(t, namePtr, cb, sf)) {
+        grLog("FALHA: classe/static fields do GameFacade não resolvidos");
+        return 0;
+    }
 
     u64 mg = 0;
-    if (!Rd(t, sf+0x8, &mg, 8) || !ValidateMG(t, mg)) { grLog("FALHA: MatchGame invalida"); return 0; }
-    gfOut = sf; return mg;
+    if (!Rd(t, sf+0x8, &mg, 8) || !ValidateMG(t, mg)) {
+        grLog("FALHA: MatchGame invalida");
+        return 0;
+    }
+    gfOut = sf;
+    snprintf(buf, sizeof(buf), "GF resolvido: cb=0x%llx sf=0x%llx mg=0x%llx",
+             (unsigned long long)cb, (unsigned long long)sf, (unsigned long long)mg);
+    grLog(buf);
+    return mg;
 }
 
 static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u64 deadline_ms = 0) {
@@ -330,9 +392,6 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
 
 static void SetOffsetsLocked(u64 tr_off, u64 pos_off) { std::lock_guard<std::mutex> lk(g_stateMu); g_transform_off = tr_off; g_position_off = pos_off; }
 
-// v9.7: FindListFromMG checa deadline a cada 16 iterações (era 256).
-// Cada iteração faz Rd() de 8 bytes + validações; with & 0x0F, a cada
-// 128 bytes escaneados batemos now_ms() — 10ns contra syscall já paga.
 static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
     if (!mg) return 0;
     std::vector<u64> bases = { mg }; u64 matchObj = 0;
@@ -340,7 +399,6 @@ static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
     int budget_tick = 0;
     for (u64 base : bases) {
         for (u64 off = 0; off < 0x40000; off += 8) {
-            // v9.7: & 0x0F = a cada 16 iterações (era 0xFF = 256)
             if ((++budget_tick & 0x0F) == 0 && now_ms() > deadline_ms) {
                 if (!g_budget_logged.exchange(true)) grLog("FindListFromMG: deadline hit, abortando scan");
                 return 0;
@@ -567,18 +625,21 @@ void GameReader::LoopThread() {
         u64 mg = mg_.load();
         bool mg_valid = mg && ValidateMG(t, mg);
         if (!mg_valid) {
+            int cooldown = (g_mg_fail_streak >= kMgFailBackoffAfter)
+                           ? kMgResolveCooldownSlowMs
+                           : kMgResolveCooldownMs;
             bool should_resolve = false;
             {
                 std::lock_guard<std::mutex> lk(g_mg_resolve_mu);
                 auto now = std::chrono::steady_clock::now();
-                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_mg_resolve).count() >= kMgResolveCooldownMs) {
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_mg_resolve).count() >= cooldown) {
                     should_resolve = true;
                 }
             }
             if (!should_resolve) {
                 { std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0); }
                 ReleaseTask(t);
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
             u64 budget_ms = (g_mg_attempts == 0) ? 45000ULL : 5000ULL;
@@ -592,19 +653,28 @@ void GameReader::LoopThread() {
                 std::lock_guard<std::mutex> lk(g_mg_resolve_mu);
                 g_last_mg_resolve = std::chrono::steady_clock::now();
             }
-            if (mg && !g_mg_logged.load()) {
-                if (g_mg_logged.exchange(true) == false) {
-                    char buf[128];
-                    snprintf(buf, sizeof(buf), "MatchGame resolvido em 0x%llx (attempt=%d)", (unsigned long long)mg, g_mg_attempts);
-                    grLog(buf);
+            if (mg) {
+                g_mg_fail_streak = 0;
+                failStreak = 0;
+                if (!g_mg_logged.load()) {
+                    if (g_mg_logged.exchange(true) == false) {
+                        char buf[128];
+                        snprintf(buf, sizeof(buf), "MatchGame resolvido em 0x%llx (attempt=%d)", (unsigned long long)mg, g_mg_attempts);
+                        grLog(buf);
+                    }
                 }
-            }
-            if (!mg) {
+            } else {
+                g_mg_fail_streak++;
+                if (g_mg_fail_streak == kMgFailBackoffAfter) {
+                    char bbuf[128];
+                    snprintf(bbuf, sizeof(bbuf), "Backoff: %d falhas consecutivas, cooldown 5s -> 30s", kMgFailBackoffAfter);
+                    grLog(bbuf);
+                }
                 if (++failStreak > 60) {
                     taskOk_.store(false); InvalidateTask(); failStreak = 0; AttachTask();
                     std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0);
                 }
-            } else { failStreak = 0; }
+            }
         }
         if (mg) {
             u64 local = 0; std::vector<PlayerRow> rows; int n = WalkPlayers(t, mg, local, rows);

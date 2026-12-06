@@ -49,28 +49,37 @@ static void tweakLog(const char* fmt, ...) {
 static NSString *GroupDir(void) {
     NSURL *url = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kAppGroupID];
     if (url) return url.path;
-    return kFallback;
+    return nil;
 }
 
-// v9.5: writeMarker retorna BOOL. true só se ALGUM dos dois paths
-// gravou. Antes, g_wrote_* era true mesmo com os dois writes falhando,
-// e o diagnóstico mentia.
+// v9.11: writeMarker tenta HOME/Documents → App Group → /var/mobile.
+// HOME do FF é o único path que o sandbox garante escrita (uid 501).
 static BOOL writeMarker(NSString *name, NSString *body) {
-    NSString *paths[2] = {
-        [NSString stringWithFormat:@"%@/%@", GroupDir(), name],
-        [NSString stringWithFormat:@"%@/%@", kFallback, name]
-    };
+    NSMutableArray<NSString*> *candidates = [NSMutableArray array];
+    const char *home = getenv("HOME");
+    if (home) {
+        [candidates addObject:[NSString stringWithFormat:@"%s/Documents/%@", home, name]];
+    }
+    NSString *gd = GroupDir();
+    if (gd) {
+        [candidates addObject:[NSString stringWithFormat:@"%@/%@", gd, name]];
+    }
+    [candidates addObject:[NSString stringWithFormat:@"%@/%@", kFallback, name]];
+
     NSData *data = [[body stringByAppendingFormat:@"\n%@\n", [NSDate date]]
                     dataUsingEncoding:NSUTF8StringEncoding];
-    BOOL any_ok = NO;
-    for (int i = 0; i < 2; ++i) {
+    for (NSString *path in candidates) {
         NSError *err = nil;
-        BOOL ok = [data writeToFile:paths[i] options:NSDataWritingAtomic error:&err];
-        if (ok) { chmod([paths[i] UTF8String], 0644); any_ok = YES; }
-        else tweakLog("marker write falhou em %s: %s",
-                      [paths[i] UTF8String], err ? err.localizedDescription.UTF8String : "?");
+        BOOL ok = [data writeToFile:path options:NSDataWritingAtomic error:&err];
+        if (ok) {
+            chmod([path UTF8String], 0644);
+            tweakLog("marker '%s' escrito em %s", [name UTF8String], [path UTF8String]);
+            return YES;
+        }
+        tweakLog("marker write falhou em %s: %s",
+                 [path UTF8String], err ? err.localizedDescription.UTF8String : "?");
     }
-    return any_ok;
+    return NO;
 }
 
 @interface FFOverlayView : UIView
@@ -174,11 +183,18 @@ static BOOL writeMarker(NSString *name, NSString *body) {
 @end
 
 static void FFReadSharedConfig(oll::FFConfig& out) {
-    NSString *containerPath = [NSString stringWithFormat:@"%@/%@", GroupDir(), kPlistName];
-    NSString *fallbackPath = [NSString stringWithFormat:@"%@/%@", kFallback, kPlistName];
+    const char *home = getenv("HOME");
+    NSMutableArray<NSString*> *candidates = [NSMutableArray array];
+    if (home) [candidates addObject:[NSString stringWithFormat:@"%s/Documents/%@", home, kPlistName]];
+    NSString *gd = GroupDir();
+    if (gd) [candidates addObject:[NSString stringWithFormat:@"%@/%@", gd, kPlistName]];
+    [candidates addObject:[NSString stringWithFormat:@"%@/%@", kFallback, kPlistName]];
 
-    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:containerPath];
-    if (!d) d = [NSDictionary dictionaryWithContentsOfFile:fallbackPath];
+    NSDictionary *d = nil;
+    for (NSString *p in candidates) {
+        d = [NSDictionary dictionaryWithContentsOfFile:p];
+        if (d) break;
+    }
     if (!d) return;
 
     if (d[@"esp_box"])        out.esp_box       = [d[@"esp_box"] boolValue];
@@ -203,9 +219,6 @@ static void FFSyncConfigLoop(void) {
                     @"FFOverlay data OK\npid=%d\nuid=%d\nplayers=%zu\nmg=0x%llx",
                     (int)getpid(), (int)getuid(), snap.size(),
                     (unsigned long long)oll::GameReader::Instance().MatchGameAddr()];
-                // v9.5: só marca g_wrote_data_marker se write realmente
-                // ocorreu. Se falhar, tenta de novo no próximo tick (o
-                // marker pode falhar por race com o path sandbox).
                 if (writeMarker(kDataMarker, body)) {
                     g_wrote_data_marker = true;
                     tweakLog("marker DATA escrito (players=%zu)", snap.size());
@@ -219,8 +232,6 @@ static void FFSyncConfigLoop(void) {
     });
 }
 
-// v9.4: oll_boot_overlay já roda na main queue (dispatch_after em
-// oll_overlay_init). Pode usar UIKit à vontade aqui.
 static void oll_boot_overlay(void) {
     CGRect sb = [UIScreen mainScreen].bounds;
     g_screenW = (float)sb.size.width;
@@ -265,11 +276,6 @@ static void oll_boot_overlay(void) {
 
 __attribute__((constructor))
 static void oll_overlay_init(void) {
-    // v9.4: NADA de UIKit aqui. O ctor roda na thread aux do injector,
-    // não na main. [UIScreen mainScreen] sai do ctor; só fica em
-    // oll_boot_overlay (main queue).
-    // v9.5: writeMarker retorna BOOL — g_wrote_ctor_marker só true se
-    // algum path gravou.
     @autoreleasepool {
         const char *home = getenv("HOME");
         NSString *body = [NSString stringWithFormat:
