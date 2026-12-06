@@ -100,22 +100,14 @@ static bool Wr(task_t t, u64 a, const void* b, size_t s) { return WriteRaw(t,a,b
 
 static void dump_hex32(task_t t, u64 addr, char* out, size_t out_cap) {
     if (!out || out_cap < 4) return;
-    if (t == MACH_PORT_NULL || addr < 0x100000000ULL) {
-        snprintf(out, out_cap, "(bad addr)");
-        return;
-    }
+    if (t == MACH_PORT_NULL || addr < 0x100000000ULL) { snprintf(out, out_cap, "(bad addr)"); return; }
     uint8_t buf[32] = {0};
     mach_vm_size_t got = 0;
     if (mach_vm_read_overwrite(t, (mach_vm_address_t)addr, 32,
                                (mach_vm_address_t)(uintptr_t)buf, &got) != KERN_SUCCESS
-        || got != 32) {
-        snprintf(out, out_cap, "(read fail @0x%llx)", (unsigned long long)addr);
-        return;
-    }
+        || got != 32) { snprintf(out, out_cap, "(read fail @0x%llx)", (unsigned long long)addr); return; }
     size_t off = 0;
-    for (size_t i = 0; i < 32 && off + 4 < out_cap; i++) {
-        off += snprintf(out + off, out_cap - off, "%02x ", buf[i]);
-    }
+    for (size_t i = 0; i < 32 && off + 4 < out_cap; i++) off += snprintf(out + off, out_cap - off, "%02x ", buf[i]);
 }
 
 static bool ReadCString(task_t t, u64 addr, char* out, size_t cap) {
@@ -150,10 +142,7 @@ struct Range { u64 base, size; };
 static std::vector<Range> Regions(task_t t, u64 deadline_ms = 0) {
     std::vector<Range> out; mach_vm_address_t cur = 0;
     for (;;) {
-        if (deadline_ms && now_ms() > deadline_ms) {
-            grLog("Regions: deadline hit, abortando region walk");
-            break;
-        }
+        if (deadline_ms && now_ms() > deadline_ms) { grLog("Regions: deadline hit, abortando region walk"); break; }
         mach_vm_address_t a = cur; mach_vm_size_t sz = 0;
         vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t obj = MACH_PORT_NULL;
@@ -213,43 +202,47 @@ static bool FindQword(task_t t, u64 val, u64 deadlineMs, const std::vector<Range
     return false;
 }
 
-// v9.13: ValidateMG relaxada. Removida a rejeição de potência de 2 —
-// o MatchGame real pode estar em 0x200000000 (8 GB, heap iOS).
-// Bound superior de 1 TB pra rejeitar lixo absurdo.
-// Exige: *(mg + 0x90) >= 0x100000000, e o objeto em *(mg+0x90) tem
-// *(m+0x0) OU *(m+0x8) sendo ponteiro plausível. Isso filtra lixo.
+// v9.14: ValidateMG estrutural. Exige:
+//   - mg != cb e mg != sf (chamado pelo caller, mg é o param)
+//   - mg em [4GB, 1TB)
+//   - *(mg + 0x90) = m válido
+//   - m+0x10 = items_ptr (heap)
+//   - m+0x18 = count em [1, 60]  ← FILTRO CHAVE: 0x4000, 0xabababab caem
+//   - m+0x20 = array_data_ptr (heap) OU m+0x10 aponta pra array header
+// Sem essa checagem, mg=cb passava porque *m+0x0 era ponteiro e *m+0x8 era 0x4000.
 static bool ValidateMG(task_t t, u64 mg) {
     if (!mg || mg < 0x100000000ULL) return false;
-    if (mg >= 0x10000000000ULL) return false; // 1 TB upper bound
+    if (mg >= 0x10000000000ULL) return false;
     u64 m = 0;
     if (!Rd(t, mg + Offsets::MatchGame_M_Match, &m, 8)) return false;
-    if (m < 0x100000000ULL) return false;
-    u64 a = 0, b = 0;
-    if (!Rd(t, m + 0x0, &a, 8)) return false;
-    if (!Rd(t, m + 0x8, &b, 8)) return false;
-    if (a < 0x100000000ULL && b < 0x100000000ULL) return false;
+    if (m < 0x100000000ULL || m >= 0x10000000000ULL) return false;
+    // Requer estrutura de List em m:
+    //   m+0x10 = items_ptr
+    //   m+0x18 = count (1..60)
+    u64 items = 0; u32 count = 0;
+    if (!Rd(t, m + 0x10, &items, 8)) return false;
+    if (items < 0x100000000ULL || items >= 0x10000000000ULL) return false;
+    if (!Rd(t, m + 0x18, &count, 4)) return false;
+    if (count < 1 || count > 60) return false;
+    // items tem estrutura de array: +0x10 = array_data, +0x18 = array_max
+    u64 array_data = 0; u32 array_max = 0;
+    if (!Rd(t, items + 0x10, &array_data, 8)) return false;
+    if (array_data < 0x100000000ULL || array_data >= 0x10000000000ULL) return false;
+    if (!Rd(t, items + 0x18, &array_max, 4)) return false;
+    if (array_max < count) return false;
     return true;
 }
 
-// v9.13: ResolveGF com dump expandido e log de near-miss.
-//
-// - nameOffs = { 0x10 } porque o dump do run anterior confirmou que
-//   cb+0x10 = namePtr. Não perdemos tempo em outros.
-// - sfOffs expandido pra 30 candidatos (0x58..0xE8 + 0x08..0x50).
-// - No fail total, dumpa bytes em *(cb + sfOff) para cada sfOff que
-//   produza ponteiro de heap. Isso mostra onde está o static_fields.
-// - Loga cada "near miss": curMatch >= 0x100000000 mas ValidateMG
-//   rejeitou. Diz qual sfOff produziu o valor e qual foi.
+// v9.14: ResolveGF com rejeição de mg==cb e mg==sf.
+// nameOffs = { 0x10 } já provado. sfOffs 30 candidatos.
+// Pós-ValidateMG, rejeita se curMatch == cb || curMatch == sf || curMatch == (u64)no.
+// Isso mata o falso positivo mg=cb imediato.
 static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) {
     static const u64 nameOffs[] = { 0x10 };
-    static const u64 sfOffs[]   = { 0x58, 0x60, 0x68, 0x70,
-                                    0x78, 0x80, 0x88, 0x90,
-                                    0x98, 0xA0, 0xA8, 0xB0,
-                                    0xB8, 0xC0, 0xC8, 0xD0,
-                                    0xD8, 0xE0, 0xE8,
-                                    0x08, 0x10, 0x18, 0x20,
-                                    0x28, 0x30, 0x38, 0x40,
-                                    0x48, 0x50 };
+    static const u64 sfOffs[]   = { 0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90,
+                                    0x98, 0xA0, 0xA8, 0xB0, 0xB8, 0xC0, 0xC8, 0xD0,
+                                    0xD8, 0xE0, 0xE8, 0x08, 0x10, 0x18, 0x20, 0x28,
+                                    0x30, 0x38, 0x40, 0x48, 0x50 };
     char hex[200];
     char buf[512];
     int near_miss_count = 0;
@@ -263,10 +256,11 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
             if (!Rd(t, sf+0x0, &curGame, 8)) continue;
             if (!Rd(t, sf+0x8, &curMatch, 8)) continue;
             if (!curMatch || curMatch < 0x100000000ULL) continue;
+            // v9.14: rejeita MatchGame == cb / sf / no (auto-referência = falso positivo)
+            if (curMatch == cb || curMatch == sf || curMatch == no) continue;
             if (!ValidateMG(t, curMatch)) {
-                // near-miss: curMatch parece ponteiro mas ValidateMG rejeitou.
                 near_miss_count++;
-                if (near_miss_count <= 6) {
+                if (near_miss_count <= 4) {
                     snprintf(buf, sizeof(buf),
                              "DIAG near-miss no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx curMatch=0x%llx",
                              (unsigned long long)no, (unsigned long long)so,
@@ -287,31 +281,18 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
         }
     }
 
-    // Diagnóstico: dumpar *(cb + sfOff) pra cada sfOff que produza
-    // ponteiro de heap. Isso mostra onde vive o static_fields.
     if (!g_gf_class_diag_logged.exchange(true)) {
         grLog("DIAG ResolveGF: all sfOffs failed, dumping cb+sfOff candidates");
-
         for (u64 no : nameOffs) {
             if (namePtr < no) continue;
             u64 cb = namePtr - no;
-
-            // Dump dos 32 bytes em cb primeiro (ancora)
             dump_hex32(t, cb, hex, sizeof(hex));
-            snprintf(buf, sizeof(buf), "DIAG cb=0x%llx bytes: %s",
-                     (unsigned long long)cb, hex);
+            snprintf(buf, sizeof(buf), "DIAG cb=0x%llx bytes: %s", (unsigned long long)cb, hex);
             grLog(buf);
-
-            // Para cada sfOff: ler *(cb + sfOff). Se for ponteiro de heap,
-            // dumpar 32 bytes em sf (mostra estrutura do bloco apontado).
             for (u64 so : sfOffs) {
                 u64 sfAddr = cb + so; u64 sf = 0;
                 if (!Rd(t, sfAddr, &sf, 8)) continue;
-                if (sf < 0x100000000ULL) continue; // zero ou lixo baixo
-                if (sf >= 0x10000000000ULL) continue; // lixo alto
-
-                // Lê os primeiros 16 bytes de sf pra saber se parece
-                // static_fields (dois ponteiros consecutivos = curGame, curMatch)
+                if (sf < 0x100000000ULL || sf >= 0x10000000000ULL) continue;
                 u64 f0 = 0, f8 = 0;
                 bool ok0 = Rd(t, sf + 0x00, &f0, 8);
                 bool ok8 = Rd(t, sf + 0x08, &f8, 8);
@@ -323,12 +304,6 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
                              (unsigned long long)f0, (unsigned long long)f8);
                     grLog(buf);
                 }
-
-                // Dump 32 bytes em sf pra ver estrutura completa
-                dump_hex32(t, sf, hex, sizeof(hex));
-                snprintf(buf, sizeof(buf), "DIAG sf=0x%llx bytes: %s",
-                         (unsigned long long)sf, hex);
-                grLog(buf);
             }
         }
     }
@@ -373,21 +348,18 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     }
 
     u64 mg = 0;
-    if (!Rd(t, sf+0x8, &mg, 8)) {
-        grLog("FALHA: leitura de sf+0x8 falhou");
-        return 0;
-    }
+    if (!Rd(t, sf+0x8, &mg, 8)) { grLog("FALHA: leitura de sf+0x8 falhou"); return 0; }
 
-    // Log quando MG aceita (uma vez por execução)
     if (!g_mg_validate_logged.exchange(true)) {
-        u64 m = 0, a = 0, b = 0;
+        u64 m = 0, it = 0; u32 ct = 0, am = 0;
         Rd(t, mg + Offsets::MatchGame_M_Match, &m, 8);
-        Rd(t, m + 0x0, &a, 8);
-        Rd(t, m + 0x8, &b, 8);
+        Rd(t, m + 0x10, &it, 8);
+        Rd(t, m + 0x18, &ct, 4);
+        Rd(t, it + 0x18, &am, 4);
         snprintf(buf, sizeof(buf),
-                 "DIAG ValidateMG accept: mg=0x%llx m=0x%llx a=0x%llx b=0x%llx",
+                 "DIAG ValidateMG accept: mg=0x%llx m=0x%llx items=0x%llx count=%u array_max=%u",
                  (unsigned long long)mg, (unsigned long long)m,
-                 (unsigned long long)a, (unsigned long long)b);
+                 (unsigned long long)it, ct, am);
         grLog(buf);
     }
 
@@ -398,17 +370,26 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     return mg;
 }
 
+// v9.14: IsValidPlayer com validação adicional — exige rotação válida também.
 static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u64 deadline_ms = 0) {
-    if (!p || p < 0x100000000ULL) return false;
+    if (!p || p < 0x100000000ULL || p >= 0x10000000000ULL) return false;
     for (u64 poff = 0x20; poff < 0x1000; poff += 8) {
         if (deadline_ms && now_ms() > deadline_ms) return false;
         u64 tr = 0; if (!Rd(t, p + poff, &tr, 8)) continue;
-        if (tr < 0x100000000ULL || tr == p || tr == p + 8) continue;
+        if (tr < 0x100000000ULL || tr >= 0x10000000000ULL || tr == p || tr == p + 8) continue;
         for (u64 v_off : {0x38ULL, 0x90ULL}) {
             float pos[3]; if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
             if (std::isnan(pos[0]) || std::isinf(pos[0]) || std::isnan(pos[1]) || std::isinf(pos[1]) || std::isnan(pos[2]) || std::isinf(pos[2])) continue;
-            if (fabsf(pos[0]) < 0.1f && fabsf(pos[1]) < 0.1f && fabsf(pos[2]) < 0.1f) continue;
-            if (fabsf(pos[0]) > 2000 || fabsf(pos[1]) > 2000 || fabsf(pos[2]) > 2000) continue;
+            if (fabsf(pos[0]) < 0.5f && fabsf(pos[1]) < 0.5f && fabsf(pos[2]) < 0.5f) continue;
+            if (fabsf(pos[0]) > 500 || fabsf(pos[1]) > 500 || fabsf(pos[2]) > 500) continue;
+            // Rotação válida (Euler ou Quat) em tr+0xA0
+            float rot[4]; if (!Rd(t, tr + Offsets::Transform_Rotation, rot, sizeof(rot))) continue;
+            for (int k = 0; k < 4; k++) if (std::isnan(rot[k]) || std::isinf(rot[k])) continue;
+            if (fabsf(rot[0]) > 720 || fabsf(rot[1]) > 720) {
+                // Pode ser quaternion — checa magnitude
+                float mag = rot[0]*rot[0] + rot[1]*rot[1] + rot[2]*rot[2] + rot[3]*rot[3];
+                if (mag < 0.5f || mag > 1.5f) continue;
+            }
             out_tr_off = poff; out_pos_off = v_off; return true;
         }
     }
@@ -421,7 +402,7 @@ static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* o
         if (deadline_ms && now_ms() > deadline_ms) return false;
         u64 strPtr = 0;
         if (!Rd(t, playerAddr + off, &strPtr, 8)) continue;
-        if (strPtr < 0x100000000ULL) continue;
+        if (strPtr < 0x100000000ULL || strPtr >= 0x10000000000ULL) continue;
         char tmp[32] = {0};
         if (!ReadCString(t, strPtr, tmp, sizeof(tmp))) continue;
         out_off = off;
@@ -442,15 +423,10 @@ static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAdd
     for (size_t i = 0; i < playerAddrs.size() && i < 3; ++i) {
         if (deadline_ms && now_ms() > deadline_ms) return;
         u64 off = 0;
-        if (TryResolveNameOffset(t, playerAddrs[i], off, nullptr, 0, deadline_ms)) {
-            votes[off]++;
-        }
+        if (TryResolveNameOffset(t, playerAddrs[i], off, nullptr, 0, deadline_ms)) votes[off]++;
     }
-    u64 bestOff = 0;
-    int bestVotes = 0;
-    for (auto& kv : votes) {
-        if (kv.second > bestVotes) { bestVotes = kv.second; bestOff = kv.first; }
-    }
+    u64 bestOff = 0; int bestVotes = 0;
+    for (auto& kv : votes) if (kv.second > bestVotes) { bestVotes = kv.second; bestOff = kv.first; }
     if (bestVotes >= 2) {
         g_name_off.store(bestOff);
         if (!g_name_scan_logged.exchange(true)) {
@@ -480,7 +456,8 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
         u64 tr_off = 0, pos_off = 0;
         if (IsValidPlayer(t, p, tr_off, pos_off, deadline_ms)) { valid_count++; out_tr_off = tr_off; out_pos_off = pos_off; }
     }
-    return valid_count >= 2;
+    // v9.14: exige ≥3 válidos (era 2). Reduz falso positivo da lista fake.
+    return valid_count >= 3;
 }
 
 static void SetOffsetsLocked(u64 tr_off, u64 pos_off) { std::lock_guard<std::mutex> lk(g_stateMu); g_transform_off = tr_off; g_position_off = pos_off; }
@@ -531,7 +508,7 @@ static u64 FindPlayerListGlobal(task_t t, u64 deadline_ms) {
                 memcpy(&items, buffer.data() + i + 0x10, 8);
                 memcpy(&size,  buffer.data() + i + 0x18, 4);
                 if (size < 1 || size > 60) continue;
-                if (items < 0x100000000ULL) continue;
+                if (items < 0x100000000ULL || items >= 0x10000000000ULL) continue;
                 u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
                 if (ValidateList(t, list_addr, tr_off, pos_off, &players, deadline_ms)) {
                     SetOffsetsLocked(tr_off, pos_off);
@@ -617,8 +594,7 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
             std::lock_guard<std::mutex> lk(g_list_attempt_mu);
             auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_list_attempt).count() >= 1000) {
-                g_last_list_attempt = now;
-                should_try_list = true;
+                g_last_list_attempt = now; should_try_list = true;
             }
         }
         if (should_try_list) {
@@ -641,7 +617,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     u64 items = 0; u32 cnt  = 0;
     if (!Rd(t, listAddr + 0x10, &items, 8) || !items) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0; }
     if (!Rd(t, listAddr + 0x18, &cnt,  4) || cnt < 1 || cnt > 60) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0; }
-
     u64 array_data = 0;
     if (!Rd(t, items + 0x10, &array_data, 8) || array_data < 0x100000000ULL) {
         std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0;
@@ -683,7 +658,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
             }
         }
     }
-
     return (int)out.size();
 }
 
@@ -724,37 +698,26 @@ void GameReader::LoopThread() {
         u64 mg = mg_.load();
         bool mg_valid = mg && ValidateMG(t, mg);
         if (!mg_valid) {
-            int cooldown = (g_mg_fail_streak >= kMgFailBackoffAfter)
-                           ? kMgResolveCooldownSlowMs
-                           : kMgResolveCooldownMs;
+            int cooldown = (g_mg_fail_streak >= kMgFailBackoffAfter) ? kMgResolveCooldownSlowMs : kMgResolveCooldownMs;
             bool should_resolve = false;
             {
                 std::lock_guard<std::mutex> lk(g_mg_resolve_mu);
                 auto now = std::chrono::steady_clock::now();
-                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_mg_resolve).count() >= cooldown) {
-                    should_resolve = true;
-                }
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_mg_resolve).count() >= cooldown) should_resolve = true;
             }
             if (!should_resolve) {
                 { std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0); }
-                ReleaseTask(t);
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                continue;
+                ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue;
             }
             u64 budget_ms = (g_mg_attempts == 0) ? 45000ULL : 5000ULL;
             u64 deadline = now_ms() + budget_ms;
             g_mg_attempts++;
             u64 gf = 0;
             mg = ResolveMatchGame(t, gf, deadline);
-            mg_.store(mg);
-            gf_.store(gf);
-            {
-                std::lock_guard<std::mutex> lk(g_mg_resolve_mu);
-                g_last_mg_resolve = std::chrono::steady_clock::now();
-            }
+            mg_.store(mg); gf_.store(gf);
+            { std::lock_guard<std::mutex> lk(g_mg_resolve_mu); g_last_mg_resolve = std::chrono::steady_clock::now(); }
             if (mg) {
-                g_mg_fail_streak = 0;
-                failStreak = 0;
+                g_mg_fail_streak = 0; failStreak = 0;
                 if (!g_mg_logged.load()) {
                     if (g_mg_logged.exchange(true) == false) {
                         char buf[128];
@@ -777,23 +740,16 @@ void GameReader::LoopThread() {
         }
         if (mg) {
             u64 local = 0; std::vector<PlayerRow> rows; int n = WalkPlayers(t, mg, local, rows);
-
             if (n == 0) {
                 g_mg_bad_attempts++;
                 if (g_mg_bad_attempts >= kMgBadThreshold) {
                     char buf[128];
-                    snprintf(buf, sizeof(buf),
-                             "MG guard: %d ciclos sem jogadores, invalidando mg=0x%llx",
-                             g_mg_bad_attempts, (unsigned long long)mg);
+                    snprintf(buf, sizeof(buf), "MG guard: %d ciclos sem jogadores, invalidando mg=0x%llx", g_mg_bad_attempts, (unsigned long long)mg);
                     grLog(buf);
-                    mg_.store(0);
-                    g_mg_bad_attempts = 0;
-                    std::lock_guard<std::mutex> lk(g_stateMu);
-                    g_cached_list_addr = 0;
+                    mg_.store(0); g_mg_bad_attempts = 0;
+                    std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0;
                 }
-            } else {
-                g_mg_bad_attempts = 0;
-            }
+            } else g_mg_bad_attempts = 0;
 
             local_.store(local); count_.store(n);
             oll_screen_size(screenW, screenH); if (screenW < 1 || screenH < 1) { screenW = 390; screenH = 844; }
