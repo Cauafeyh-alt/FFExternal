@@ -59,6 +59,13 @@ static constexpr int kMgResolveCooldownMs     = 5000;
 static constexpr int kMgResolveCooldownSlowMs = 30000;
 static constexpr int kMgFailBackoffAfter      = 3;
 
+// v9.12: MG guard. Se a MatchGame resolvida não produzir lista válida
+// após N tentativas (FindListFromMG + FindPlayerListGlobal), invalida
+// e força nova resolução. Sem isso, mg=0x200000000 falso positivo fica
+// travado pra sempre e o ESP nunca popula.
+static int g_mg_bad_attempts = 0;
+static constexpr int kMgBadThreshold = 3;
+
 static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
 
 static u64 now_ms() {
@@ -94,8 +101,6 @@ static bool WriteRaw(task_t t, u64 addr, const void* buf, u64 sz) {
 static bool Rd(task_t t, u64 a, void* b, size_t s) { return ReadRaw(t,a,b,s); }
 static bool Wr(task_t t, u64 a, const void* b, size_t s) { return WriteRaw(t,a,b,s); }
 
-// v9.11: dump helper — chama mach_vm_read_overwrite direto pra evitar
-// dependência de forward declaration.
 static void dump_hex32(task_t t, u64 addr, char* out, size_t out_cap) {
     if (!out || out_cap < 4) return;
     if (t == MACH_PORT_NULL || addr < 0x100000000ULL) {
@@ -211,13 +216,25 @@ static bool FindQword(task_t t, u64 val, u64 deadlineMs, const std::vector<Range
     return false;
 }
 
+// v9.12: ValidateMG mais rígida. Rejeita valores redondos demais e
+// exige que mg+0x90 (MatchGame_M_Match) aponte pra algo cujo +0x0 ou
+// +0x8 seja ponteiro. Se falhar tudo, é falso positivo.
 static bool ValidateMG(task_t t, u64 mg) {
     if (!mg || mg < 0x100000000ULL) return false;
-    u64 m = 0; return Rd(t, mg + 0x90, &m, 8) && m > 0x100000000ULL;
+    // Rejeita potências de 2 grandes: 0x200000000, 0x400000000, etc.
+    // MatchGame real é alocada no heap com endereço não alinhado a GB.
+    if ((mg & (mg - 1)) == 0 && mg >= 0x100000000ULL) return false;
+    u64 m = 0;
+    if (!Rd(t, mg + Offsets::MatchGame_M_Match, &m, 8)) return false;
+    if (m < 0x100000000ULL) return false;
+    // Requer que o objeto em m+0x0 ou m+0x8 seja ponteiro plausível
+    u64 a = 0, b = 0;
+    if (!Rd(t, m + 0x0, &a, 8)) return false;
+    if (!Rd(t, m + 0x8, &b, 8)) return false;
+    if (a < 0x100000000ULL && b < 0x100000000ULL) return false;
+    return true;
 }
 
-// v9.11: ResolveGF com nameOffs/sfOffs expandidos + dump one-shot na
-// primeira falha total.
 static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) {
     static const u64 nameOffs[] = { 0x10, 0x18, 0x08, 0x20, 0x28, 0x30, 0x38, 0x40 };
     static const u64 sfOffs[]   = { 0xB8,0xB0,0xC0,0xA8,0xC8,0xD0,0xD8,0xE0,0xE8,
@@ -311,7 +328,7 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u6
         if (deadline_ms && now_ms() > deadline_ms) return false;
         u64 tr = 0; if (!Rd(t, p + poff, &tr, 8)) continue;
         if (tr < 0x100000000ULL || tr == p || tr == p + 8) continue;
-        for (u64 v_off : {0x90ULL, 0x38ULL}) {
+        for (u64 v_off : {0x38ULL, 0x90ULL}) {
             float pos[3]; if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
             if (std::isnan(pos[0]) || std::isinf(pos[0]) || std::isnan(pos[1]) || std::isinf(pos[1]) || std::isnan(pos[2]) || std::isinf(pos[2])) continue;
             if (fabsf(pos[0]) < 0.1f && fabsf(pos[1]) < 0.1f && fabsf(pos[2]) < 0.1f) continue;
@@ -549,9 +566,20 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     if (!Rd(t, listAddr + 0x10, &items, 8) || !items) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0; }
     if (!Rd(t, listAddr + 0x18, &cnt,  4) || cnt < 1 || cnt > 60) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0; }
 
+    // v9.12: BUG FIX — leitura correta via array_data.
+    // Antes lia players de *(items + 0x20 + i*8), mas ValidateList e a
+    // estrutura Unity/Mono leem de *(array_data + 0x20 + i*8) onde
+    // array_data = *(items + 0x10). Sem essa indireção, WalkPlayers
+    // lia lixo e retornava 0 jogadores mesmo com ValidateList OK.
+    u64 array_data = 0;
+    if (!Rd(t, items + 0x10, &array_data, 8) || array_data < 0x100000000ULL) {
+        std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0;
+    }
+
     out.reserve((size_t)cnt); int lastIsQuat = -1; int valid_count = 0; u64 name_off = g_name_off.load();
     for (u32 i = 0; i < cnt; ++i) {
-        u64 p = 0; if (!Rd(t, items + 0x20 + (u64)i*8, &p, 8) || !p || p < 0x100000000ULL) continue;
+        u64 p = 0;
+        if (!Rd(t, array_data + 0x20 + (u64)i*8, &p, 8) || !p || p < 0x100000000ULL) continue;
         PlayerRow pr{}; pr.address = p;
         u64 tr = 0; if (!Rd(t, p + tr_off, &tr, 8) || !tr) continue; pr.transform = tr;
         if (!ReadVec3(t, tr + pos_off, pr.x, pr.y, pr.z)) continue;
@@ -678,6 +706,27 @@ void GameReader::LoopThread() {
         }
         if (mg) {
             u64 local = 0; std::vector<PlayerRow> rows; int n = WalkPlayers(t, mg, local, rows);
+
+            // v9.12: MG guard. Se mg é válida mas WalkPlayers retorna 0
+            // em N ciclos seguidos, provavelmente é falso positivo.
+            // Invalida mg_ e reseta cached list pra forçar nova resolução.
+            if (n == 0) {
+                g_mg_bad_attempts++;
+                if (g_mg_bad_attempts >= kMgBadThreshold) {
+                    char buf[128];
+                    snprintf(buf, sizeof(buf),
+                             "MG guard: %d ciclos sem jogadores, invalidando mg=0x%llx",
+                             g_mg_bad_attempts, (unsigned long long)mg);
+                    grLog(buf);
+                    mg_.store(0);
+                    g_mg_bad_attempts = 0;
+                    std::lock_guard<std::mutex> lk(g_stateMu);
+                    g_cached_list_addr = 0;
+                }
+            } else {
+                g_mg_bad_attempts = 0;
+            }
+
             local_.store(local); count_.store(n);
             oll_screen_size(screenW, screenH); if (screenW < 1 || screenH < 1) { screenW = 390; screenH = 844; }
             std::vector<FFEntity> ents; const PlayerRow* localRow = nullptr;
