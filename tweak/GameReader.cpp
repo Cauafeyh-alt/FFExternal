@@ -202,29 +202,17 @@ static bool FindQword(task_t t, u64 val, u64 deadlineMs, const std::vector<Range
     return false;
 }
 
-// v9.14: ValidateMG estrutural. Exige:
-//   - mg != cb e mg != sf (chamado pelo caller, mg é o param)
-//   - mg em [4GB, 1TB)
-//   - *(mg + 0x90) = m válido
-//   - m+0x10 = items_ptr (heap)
-//   - m+0x18 = count em [1, 60]  ← FILTRO CHAVE: 0x4000, 0xabababab caem
-//   - m+0x20 = array_data_ptr (heap) OU m+0x10 aponta pra array header
-// Sem essa checagem, mg=cb passava porque *m+0x0 era ponteiro e *m+0x8 era 0x4000.
+// v9.15: ValidateMG strong (List completa). Confirmada no dump v9.14.
 static bool ValidateMG(task_t t, u64 mg) {
-    if (!mg || mg < 0x100000000ULL) return false;
-    if (mg >= 0x10000000000ULL) return false;
+    if (!mg || mg < 0x100000000ULL || mg >= 0x10000000000ULL) return false;
     u64 m = 0;
     if (!Rd(t, mg + Offsets::MatchGame_M_Match, &m, 8)) return false;
     if (m < 0x100000000ULL || m >= 0x10000000000ULL) return false;
-    // Requer estrutura de List em m:
-    //   m+0x10 = items_ptr
-    //   m+0x18 = count (1..60)
     u64 items = 0; u32 count = 0;
     if (!Rd(t, m + 0x10, &items, 8)) return false;
     if (items < 0x100000000ULL || items >= 0x10000000000ULL) return false;
     if (!Rd(t, m + 0x18, &count, 4)) return false;
     if (count < 1 || count > 60) return false;
-    // items tem estrutura de array: +0x10 = array_data, +0x18 = array_max
     u64 array_data = 0; u32 array_max = 0;
     if (!Rd(t, items + 0x10, &array_data, 8)) return false;
     if (array_data < 0x100000000ULL || array_data >= 0x10000000000ULL) return false;
@@ -233,72 +221,76 @@ static bool ValidateMG(task_t t, u64 mg) {
     return true;
 }
 
-// v9.14: ResolveGF com rejeição de mg==cb e mg==sf.
-// nameOffs = { 0x10 } já provado. sfOffs 30 candidatos.
-// Pós-ValidateMG, rejeita se curMatch == cb || curMatch == sf || curMatch == (u64)no.
-// Isso mata o falso positivo mg=cb imediato.
+// v9.15: ResolveGF com sfOff range 0x00..0x400 step 8. Sem chute.
+// nameOff=0x10 (provado), cb = namePtr-0x10 = cb_real+0x70 (do dump).
+// Scan cobre cb_real+0x70..cb_real+0x470 — static_fields cabe em qualquer layout il2cpp moderno.
+// Filtro: sf e curMatch ambos ptr de heap, curMatch != cb, curMatch != sf.
 static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) {
     static const u64 nameOffs[] = { 0x10 };
-    static const u64 sfOffs[]   = { 0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90,
-                                    0x98, 0xA0, 0xA8, 0xB0, 0xB8, 0xC0, 0xC8, 0xD0,
-                                    0xD8, 0xE0, 0xE8, 0x08, 0x10, 0x18, 0x20, 0x28,
-                                    0x30, 0x38, 0x40, 0x48, 0x50 };
-    char hex[200];
+    const u64 sf_start = 0x00;
+    const u64 sf_end   = 0x400;
+    const u64 sf_step  = 0x08;
     char buf[512];
     int near_miss_count = 0;
 
     for (u64 no : nameOffs) {
-        if (namePtr < no) continue; u64 cb = namePtr - no;
-        for (u64 so : sfOffs) {
-            u64 sfAddr = SafeAdd(cb, so); u64 sf = 0;
-            if (!Rd(t, sfAddr, &sf, 8) || sf < 0x100000000ULL) continue;
+        if (namePtr < no) continue;
+        u64 cb = namePtr - no;
+        for (u64 so = sf_start; so < sf_end; so += sf_step) {
+            u64 sfAddr = SafeAdd(cb, so);
+            u64 sf = 0;
+            if (!Rd(t, sfAddr, &sf, 8)) continue;
+            if (sf < 0x100000000ULL || sf >= 0x10000000000ULL) continue;
             u64 curGame = 0, curMatch = 0;
-            if (!Rd(t, sf+0x0, &curGame, 8)) continue;
-            if (!Rd(t, sf+0x8, &curMatch, 8)) continue;
-            if (!curMatch || curMatch < 0x100000000ULL) continue;
-            // v9.14: rejeita MatchGame == cb / sf / no (auto-referência = falso positivo)
+            if (!Rd(t, sf + 0x00, &curGame, 8)) continue;
+            if (!Rd(t, sf + 0x08, &curMatch, 8)) continue;
+            if (curMatch < 0x100000000ULL || curMatch >= 0x10000000000ULL) continue;
             if (curMatch == cb || curMatch == sf || curMatch == no) continue;
             if (!ValidateMG(t, curMatch)) {
                 near_miss_count++;
-                if (near_miss_count <= 4) {
+                if (near_miss_count <= 6) {
                     snprintf(buf, sizeof(buf),
-                             "DIAG near-miss no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx curMatch=0x%llx",
+                             "DIAG near-miss no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx curGame=0x%llx curMatch=0x%llx",
                              (unsigned long long)no, (unsigned long long)so,
                              (unsigned long long)cb, (unsigned long long)sf,
-                             (unsigned long long)curMatch);
+                             (unsigned long long)curGame, (unsigned long long)curMatch);
                     grLog(buf);
                 }
                 continue;
             }
             classBase = cb; staticFields = sf;
             snprintf(buf, sizeof(buf),
-                     "GF resolved no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx mg=0x%llx",
+                     "GF resolved no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx curGame=0x%llx mg=0x%llx",
                      (unsigned long long)no, (unsigned long long)so,
                      (unsigned long long)cb, (unsigned long long)sf,
-                     (unsigned long long)curMatch);
+                     (unsigned long long)curGame, (unsigned long long)curMatch);
             grLog(buf);
             return true;
         }
     }
 
     if (!g_gf_class_diag_logged.exchange(true)) {
-        grLog("DIAG ResolveGF: all sfOffs failed, dumping cb+sfOff candidates");
+        grLog("DIAG ResolveGF: sfOff range 0x00..0x400 failed, dumping cb+sfOff candidates with heap ptrs");
         for (u64 no : nameOffs) {
             if (namePtr < no) continue;
             u64 cb = namePtr - no;
+            char hex[200];
             dump_hex32(t, cb, hex, sizeof(hex));
             snprintf(buf, sizeof(buf), "DIAG cb=0x%llx bytes: %s", (unsigned long long)cb, hex);
             grLog(buf);
-            for (u64 so : sfOffs) {
+            for (u64 so = sf_start; so < sf_end; so += sf_step) {
                 u64 sfAddr = cb + so; u64 sf = 0;
                 if (!Rd(t, sfAddr, &sf, 8)) continue;
                 if (sf < 0x100000000ULL || sf >= 0x10000000000ULL) continue;
                 u64 f0 = 0, f8 = 0;
-                bool ok0 = Rd(t, sf + 0x00, &f0, 8);
-                bool ok8 = Rd(t, sf + 0x08, &f8, 8);
-                if (ok0 && ok8) {
+                Rd(t, sf + 0x00, &f0, 8);
+                Rd(t, sf + 0x08, &f8, 8);
+                // Filtro: só loga se AMBOS f0 e f8 são ptr de heap (candidato real)
+                bool f0_ptr = (f0 >= 0x100000000ULL && f0 < 0x10000000000ULL);
+                bool f8_ptr = (f8 >= 0x100000000ULL && f8 < 0x10000000000ULL);
+                if (f0_ptr && f8_ptr) {
                     snprintf(buf, sizeof(buf),
-                             "DIAG cb+sfOff sf=0x%llx so=0x%llx *(sf+0)=0x%llx *(sf+8)=0x%llx",
+                             "DIAG cb+sfOff cb=0x%llx so=0x%llx sf=0x%llx *(sf+0)=0x%llx *(sf+8)=0x%llx",
                              (unsigned long long)cb, (unsigned long long)so,
                              (unsigned long long)sf,
                              (unsigned long long)f0, (unsigned long long)f8);
@@ -370,7 +362,6 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     return mg;
 }
 
-// v9.14: IsValidPlayer com validação adicional — exige rotação válida também.
 static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u64 deadline_ms = 0) {
     if (!p || p < 0x100000000ULL || p >= 0x10000000000ULL) return false;
     for (u64 poff = 0x20; poff < 0x1000; poff += 8) {
@@ -382,11 +373,11 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u6
             if (std::isnan(pos[0]) || std::isinf(pos[0]) || std::isnan(pos[1]) || std::isinf(pos[1]) || std::isnan(pos[2]) || std::isinf(pos[2])) continue;
             if (fabsf(pos[0]) < 0.5f && fabsf(pos[1]) < 0.5f && fabsf(pos[2]) < 0.5f) continue;
             if (fabsf(pos[0]) > 500 || fabsf(pos[1]) > 500 || fabsf(pos[2]) > 500) continue;
-            // Rotação válida (Euler ou Quat) em tr+0xA0
             float rot[4]; if (!Rd(t, tr + Offsets::Transform_Rotation, rot, sizeof(rot))) continue;
-            for (int k = 0; k < 4; k++) if (std::isnan(rot[k]) || std::isinf(rot[k])) continue;
+            bool rot_ok = true;
+            for (int k = 0; k < 4; k++) if (std::isnan(rot[k]) || std::isinf(rot[k])) { rot_ok = false; break; }
+            if (!rot_ok) continue;
             if (fabsf(rot[0]) > 720 || fabsf(rot[1]) > 720) {
-                // Pode ser quaternion — checa magnitude
                 float mag = rot[0]*rot[0] + rot[1]*rot[1] + rot[2]*rot[2] + rot[3]*rot[3];
                 if (mag < 0.5f || mag > 1.5f) continue;
             }
@@ -456,7 +447,6 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
         u64 tr_off = 0, pos_off = 0;
         if (IsValidPlayer(t, p, tr_off, pos_off, deadline_ms)) { valid_count++; out_tr_off = tr_off; out_pos_off = pos_off; }
     }
-    // v9.14: exige ≥3 válidos (era 2). Reduz falso positivo da lista fake.
     return valid_count >= 3;
 }
 
