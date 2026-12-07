@@ -43,7 +43,6 @@ static std::atomic<bool> g_budget_logged{false};
 static std::atomic<bool> g_gf_string_diag_logged{false};
 static std::atomic<bool> g_gf_class_diag_logged{false};
 static std::atomic<bool> g_mg_validate_logged{false};
-static std::atomic<bool> g_refdiag_logged{false};
 
 static std::mutex g_stateMu;
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
@@ -99,24 +98,12 @@ static bool WriteRaw(task_t t, u64 addr, const void* buf, u64 sz) {
 static bool Rd(task_t t, u64 a, void* b, size_t s) { return ReadRaw(t,a,b,s); }
 static bool Wr(task_t t, u64 a, const void* b, size_t s) { return WriteRaw(t,a,b,s); }
 
-static void dump_hex32(task_t t, u64 addr, char* out, size_t out_cap) {
-    if (!out || out_cap < 4) return;
-    if (t == MACH_PORT_NULL || addr < 0x100000000ULL) { snprintf(out, out_cap, "(bad addr)"); return; }
-    uint8_t buf[32] = {0};
-    mach_vm_size_t got = 0;
-    if (mach_vm_read_overwrite(t, (mach_vm_address_t)addr, 32,
-                               (mach_vm_address_t)(uintptr_t)buf, &got) != KERN_SUCCESS
-        || got != 32) { snprintf(out, out_cap, "(read fail @0x%llx)", (unsigned long long)addr); return; }
-    size_t off = 0;
-    for (size_t i = 0; i < 32 && off + 4 < out_cap; i++) off += snprintf(out + off, out_cap - off, "%02x ", buf[i]);
-}
-
 static bool ReadCString(task_t t, u64 addr, char* out, size_t cap) {
     if (!addr || addr < 0x100000000ULL || cap < 2) return false;
     out[0] = 0; size_t want = cap - 1;
     if (!Rd(t, addr, out, want)) return false;
     out[want] = 0; size_t n = strnlen(out, want);
-    if (n < 2 || n > 24) return false;
+    if (n < 2 || n > 63) return false;
     for (size_t i = 0; i < n; ++i) { unsigned char c = (unsigned char)out[i]; if (c < 0x20 || c == 0x7F) return false; }
     return true;
 }
@@ -156,20 +143,38 @@ static std::vector<Range> Regions(task_t t, u64 deadline_ms = 0) {
     return out;
 }
 
-// v9.16: FindStringAll com terminador nulo obrigatório. Retorna até max_count
-// endereços onde needle\0 aparece na memória. GameFacade real aparece em ≥2 lugares
-// (metadata name table + reflection cache), precisamos de todas.
-static std::vector<u64> FindStringAll(task_t t, const char* needle,
-                                       u64 deadlineMs,
-                                       const std::vector<Range>& ranges,
-                                       int max_count,
-                                       bool require_null_term) {
+static u64 FindString(task_t t, const char* needle, u64 deadlineMs, const std::vector<Range>& ranges) {
+    if (!needle || !*needle) return 0;
+    size_t nl = strlen(needle); const size_t CHUNK = 4*1024*1024; std::vector<uint8_t> buf(CHUNK);
+    for (const auto& r : ranges) {
+        if (now_ms() > deadlineMs) return 0; if (r.size < nl || r.size > 0x40000000ULL) continue;
+        u64 off = 0;
+        while (off < r.size) {
+            if (now_ms() > deadlineMs) return 0; size_t toRead = (size_t)std::min<u64>(CHUNK, r.size - off); if (!toRead) break;
+            if (!ReadRaw(t, r.base+off, buf.data(), toRead)) { off += toRead; continue; }
+            if (toRead >= nl) {
+                const uint8_t* end = buf.data() + (toRead - nl); const uint8_t* p = buf.data();
+                int inner_tick = 0;
+                while (p <= end) {
+                    if ((++inner_tick & 0x3FF) == 0 && now_ms() > deadlineMs) return 0;
+                    const void* hit = memchr(p, (uint8_t)needle[0], (size_t)(end-p)+1); if (!hit) break;
+                    const uint8_t* hp = (const uint8_t*)hit;
+                    if (memcmp(hp, needle, nl) == 0) return r.base + off + (u64)(hp - buf.data());
+                    p = hp + 1;
+                }
+            }
+            off += toRead;
+        }
+    }
+    return 0;
+}
+
+static std::vector<u64> FindStringAll(task_t t, const char* needle, u64 deadlineMs, const std::vector<Range>& ranges, int max_count, bool require_null_term) {
     std::vector<u64> results;
     if (!needle || !*needle || max_count <= 0) return results;
     size_t nl = strlen(needle);
     const size_t CHUNK = 4*1024*1024;
     std::vector<uint8_t> buf(CHUNK);
-
     for (const auto& r : ranges) {
         if (now_ms() > deadlineMs || (int)results.size() >= max_count) break;
         size_t min_size = nl + (require_null_term ? 1 : 0);
@@ -209,18 +214,11 @@ static std::vector<u64> FindStringAll(task_t t, const char* needle,
     return results;
 }
 
-// v9.16: FindQwordAll — retorna até max_count endereços onde val aparece.
-// Pra achar todas as refs a uma string "GameFacade", pode haver várias
-// (Il2CppClass.name, reflection cache, metadata lookup, etc).
-static std::vector<u64> FindQwordAll(task_t t, u64 val,
-                                      u64 deadlineMs,
-                                      const std::vector<Range>& ranges,
-                                      int max_count) {
+static std::vector<u64> FindQwordAll(task_t t, u64 val, u64 deadlineMs, const std::vector<Range>& ranges, int max_count) {
     std::vector<u64> results;
     if (max_count <= 0) return results;
     const size_t CHUNK = 8*1024*1024;
     std::vector<u64> qbuf(CHUNK/8);
-
     for (const auto& r : ranges) {
         if (now_ms() > deadlineMs || (int)results.size() >= max_count) break;
         if (r.size < 8 || r.size > 0x40000000ULL) continue;
@@ -247,67 +245,54 @@ static std::vector<u64> FindQwordAll(task_t t, u64 val,
     return results;
 }
 
-// v9.16: ValidateMG strong (List completa).
 static bool ValidateMG(task_t t, u64 mg) {
     if (!mg || mg < 0x100000000ULL || mg >= 0x10000000000ULL) return false;
+    u64 klass = 0;
+    if (!Rd(t, mg + 0x0, &klass, 8)) return false;
+    if (klass < 0x100000000ULL || klass >= 0x10000000000ULL) return false;
+    u64 namePtr = 0;
+    if (!Rd(t, klass + 0x10, &namePtr, 8)) return false;
+    char className[32] = {0};
+    if (!ReadCString(t, namePtr, className, sizeof(className))) return false;
+    if (strcmp(className, "MatchGame") != 0) return false;
+
     u64 m = 0;
     if (!Rd(t, mg + Offsets::MatchGame_M_Match, &m, 8)) return false;
     if (m < 0x100000000ULL || m >= 0x10000000000ULL) return false;
-    u64 items = 0; u32 count = 0;
-    if (!Rd(t, m + 0x10, &items, 8)) return false;
-    if (items < 0x100000000ULL || items >= 0x10000000000ULL) return false;
-    if (!Rd(t, m + 0x18, &count, 4)) return false;
-    if (count < 1 || count > 60) return false;
-    u64 array_data = 0; u32 array_max = 0;
-    if (!Rd(t, items + 0x10, &array_data, 8)) return false;
-    if (array_data < 0x100000000ULL || array_data >= 0x10000000000ULL) return false;
-    if (!Rd(t, items + 0x18, &array_max, 4)) return false;
-    if (array_max < count) return false;
+    u64 camModeMgr = 0;
+    if (!Rd(t, mg + Offsets::MatchGame_CameraModeMgr, &camModeMgr, 8)) return false;
+    if (camModeMgr < 0x100000000ULL || camModeMgr >= 0x10000000000ULL) return false;
     return true;
 }
 
-// v9.16: ResolveGF com diag de ref. Testa nameOffs variados
-// (nome pode estar em +0x10, +0x18, +0x08 dependendo do layout il2cpp).
-// sfOff range 0x00..0x400 step 8.
 static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) {
-    static const u64 nameOffs[] = { 0x10, 0x18, 0x08, 0x20, 0x80, 0x88, 0x90 };
+    static const u64 nameOffs[] = { 0x10 };
     const u64 sf_start = 0x00;
     const u64 sf_end   = 0x400;
     const u64 sf_step  = 0x08;
     char buf[512];
-    int near_miss_count = 0;
 
     for (u64 no : nameOffs) {
         if (namePtr < no) continue;
         u64 cb = namePtr - no;
+        
+        u64 klassNamePtr = 0;
+        if (!Rd(t, cb + 0x10, &klassNamePtr, 8)) continue;
+        char klassName[32] = {0};
+        if (!ReadCString(t, klassNamePtr, klassName, sizeof(klassName))) continue;
+        if (strcmp(klassName, "GameFacade") != 0) continue;
+
         for (u64 so = sf_start; so < sf_end; so += sf_step) {
             u64 sfAddr = SafeAdd(cb, so);
             u64 sf = 0;
             if (!Rd(t, sfAddr, &sf, 8)) continue;
             if (sf < 0x100000000ULL || sf >= 0x10000000000ULL) continue;
-            u64 curGame = 0, curMatch = 0;
-            if (!Rd(t, sf + 0x00, &curGame, 8)) continue;
-            if (!Rd(t, sf + 0x08, &curMatch, 8)) continue;
-            if (curMatch < 0x100000000ULL || curMatch >= 0x10000000000ULL) continue;
-            if (curMatch == cb || curMatch == sf || curMatch == no) continue;
-            if (!ValidateMG(t, curMatch)) {
-                near_miss_count++;
-                if (near_miss_count <= 4) {
-                    snprintf(buf, sizeof(buf),
-                             "DIAG near-miss no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx curGame=0x%llx curMatch=0x%llx",
-                             (unsigned long long)no, (unsigned long long)so,
-                             (unsigned long long)cb, (unsigned long long)sf,
-                             (unsigned long long)curGame, (unsigned long long)curMatch);
-                    grLog(buf);
-                }
-                continue;
-            }
+            u64 curMatch = 0;
+            if (!Rd(t, sf + 0x8, &curMatch, 8)) continue;
+            if (!ValidateMG(t, curMatch)) continue;
             classBase = cb; staticFields = sf;
-            snprintf(buf, sizeof(buf),
-                     "GF resolved no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx curGame=0x%llx mg=0x%llx",
-                     (unsigned long long)no, (unsigned long long)so,
-                     (unsigned long long)cb, (unsigned long long)sf,
-                     (unsigned long long)curGame, (unsigned long long)curMatch);
+            snprintf(buf, sizeof(buf), "GF resolved no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx mg=0x%llx",
+                     (unsigned long long)no, (unsigned long long)so, (unsigned long long)cb, (unsigned long long)sf, (unsigned long long)curMatch);
             grLog(buf);
             return true;
         }
@@ -315,9 +300,6 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
     return false;
 }
 
-// v9.16: ResolveMatchGame itera sobre TODAS as strings "GameFacade\0" achadas
-// e TODAS as refs a cada uma. Resolve o problema do v9.15 onde a string
-// errada foi achada e o FindQword retornou ref pra essa string errada.
 static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     gfOut = 0;
     u64 regions_deadline = half_budget_deadline(deadline_ms);
@@ -326,97 +308,48 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     snprintf(buf, sizeof(buf), "Regiões de memória encontradas: %zu", ranges.size());
     grLog(buf);
 
-    if (ranges.empty()) { grLog("FALHA: nenhuma região de memória"); return 0; }
-
+    if (ranges.empty()) return 0;
     if (deadline_ms == 0) deadline_ms = now_ms() + 45000ULL;
 
     auto all_strs = FindStringAll(t, "GameFacade", deadline_ms, ranges, 64, true);
-    snprintf(buf, sizeof(buf), "DIAG GameFacade found %d instances", (int)all_strs.size());
-    grLog(buf);
-
-    if (all_strs.empty()) {
-        grLog("FALHA: string 'GameFacade' nao encontrada");
-        return 0;
-    }
-
-    if (!g_gf_string_diag_logged.exchange(true)) {
-        int shown = 0;
-        for (u64 s : all_strs) {
-            if (shown++ >= 4) break;
-            char bytes[40] = {0};
-            if (Rd(t, s, bytes, 32)) {
-                snprintf(buf, sizeof(buf), "DIAG str[%d] @0x%llx = '%.16s'",
-                         shown - 1, (unsigned long long)s, bytes);
-                grLog(buf);
-            }
-        }
-    }
-
-    int total_refs = 0;
-    int refs_with_nameptr_ok = 0;
+    if (all_strs.empty()) { grLog("FALHA: string 'GameFacade' nao encontrada"); return 0; }
 
     for (u64 gfStr : all_strs) {
         if (now_ms() > deadline_ms) break;
-
         auto refs = FindQwordAll(t, gfStr, deadline_ms, ranges, 8);
-        snprintf(buf, sizeof(buf), "DIAG gfStr=0x%llx has %d refs",
-                 (unsigned long long)gfStr, (int)refs.size());
-        grLog(buf);
-
         for (u64 namePtr : refs) {
-            total_refs++;
-            u64 verify = 0;
-            bool verified = Rd(t, namePtr, &verify, 8) && verify == gfStr;
-            if (verified) refs_with_nameptr_ok++;
-
-            if (!g_refdiag_logged.exchange(true)) {
-                snprintf(buf, sizeof(buf),
-                         "DIAG namePtr=0x%llx *(namePtr)=0x%llx verify=%s",
-                         (unsigned long long)namePtr,
-                         (unsigned long long)verify,
-                         verified ? "OK" : "MISMATCH");
-                grLog(buf);
-            }
-
             u64 cb = 0, sf = 0;
             if (!ResolveGF(t, namePtr, cb, sf)) continue;
-
             u64 mg = 0;
             if (!Rd(t, sf + 0x8, &mg, 8)) continue;
             if (!ValidateMG(t, mg)) continue;
 
             if (!g_mg_validate_logged.exchange(true)) {
-                u64 m = 0, it = 0; u32 ct = 0, am = 0;
+                u64 m = 0;
                 Rd(t, mg + Offsets::MatchGame_M_Match, &m, 8);
-                Rd(t, m + 0x10, &it, 8);
-                Rd(t, m + 0x18, &ct, 4);
-                Rd(t, it + 0x18, &am, 4);
-                snprintf(buf, sizeof(buf),
-                         "DIAG ValidateMG accept: mg=0x%llx m=0x%llx items=0x%llx count=%u array_max=%u",
-                         (unsigned long long)mg, (unsigned long long)m,
-                         (unsigned long long)it, ct, am);
+                snprintf(buf, sizeof(buf), "DIAG ValidateMG accept: mg=0x%llx m=0x%llx", (unsigned long long)mg, (unsigned long long)m);
                 grLog(buf);
             }
-
             gfOut = sf;
-            snprintf(buf, sizeof(buf),
-                     "DIAG RESOLVED via gfStr=0x%llx namePtr=0x%llx cb=0x%llx sf=0x%llx mg=0x%llx",
-                     (unsigned long long)gfStr, (unsigned long long)namePtr,
-                     (unsigned long long)cb, (unsigned long long)sf,
-                     (unsigned long long)mg);
-            grLog(buf);
             return mg;
         }
     }
-
-    snprintf(buf, sizeof(buf), "FALHA: %d strings, %d refs, %d namePtr_ok — nenhuma resolveu",
-             (int)all_strs.size(), total_refs, refs_with_nameptr_ok);
-    grLog(buf);
+    grLog("FALHA: nenhuma ref de GameFacade resolveu.");
     return 0;
 }
 
 static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u64 deadline_ms = 0) {
     if (!p || p < 0x100000000ULL || p >= 0x10000000000ULL) return false;
+    
+    u64 klass = 0;
+    if (!Rd(t, p + 0x0, &klass, 8)) return false;
+    if (klass < 0x100000000ULL || klass >= 0x10000000000ULL) return false;
+    u64 namePtr = 0;
+    if (!Rd(t, klass + 0x10, &namePtr, 8)) return false;
+    char className[32] = {0};
+    if (!ReadCString(t, namePtr, className, sizeof(className))) return false;
+    if (strcmp(className, "Player") != 0) return false;
+
     for (u64 poff = 0x20; poff < 0x1000; poff += 8) {
         if (deadline_ms && now_ms() > deadline_ms) return false;
         u64 tr = 0; if (!Rd(t, p + poff, &tr, 8)) continue;
@@ -424,8 +357,9 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u6
         for (u64 v_off : {0x38ULL, 0x90ULL}) {
             float pos[3]; if (!Rd(t, tr + v_off, pos, sizeof(pos))) continue;
             if (std::isnan(pos[0]) || std::isinf(pos[0]) || std::isnan(pos[1]) || std::isinf(pos[1]) || std::isnan(pos[2]) || std::isinf(pos[2])) continue;
-            if (fabsf(pos[0]) < 0.5f && fabsf(pos[1]) < 0.5f && fabsf(pos[2]) < 0.5f) continue;
-            if (fabsf(pos[0]) > 500 || fabsf(pos[1]) > 500 || fabsf(pos[2]) > 500) continue;
+            if (fabsf(pos[0]) < 0.1f && fabsf(pos[1]) < 0.1f && fabsf(pos[2]) < 0.1f) continue;
+            if (fabsf(pos[0]) > 2000 || fabsf(pos[1]) > 2000 || fabsf(pos[2]) > 2000) continue;
+            
             float rot[4]; if (!Rd(t, tr + Offsets::Transform_Rotation, rot, sizeof(rot))) continue;
             bool rot_ok = true;
             for (int k = 0; k < 4; k++) if (std::isnan(rot[k]) || std::isinf(rot[k])) { rot_ok = false; break; }
