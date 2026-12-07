@@ -33,6 +33,7 @@ static std::atomic<bool> g_local_logged{false};
 static std::atomic<bool> g_name_scan_logged{false};
 static std::atomic<bool> g_budget_logged{false};
 static std::atomic<bool> g_mg_validate_logged{false};
+static std::atomic<bool> g_transform_dump_logged{false};
 
 struct PlayerRow { u64 address; u64 transform; float x, y, z; float pitch, yaw; float health; int team; bool is_bot; bool have_transform; char name[32]; };
 
@@ -91,6 +92,18 @@ static bool WriteRaw(task_t t, u64 addr, const void* buf, u64 sz) {
 }
 static bool Rd(task_t t, u64 a, void* b, size_t s) { return ReadRaw(t,a,b,s); }
 static bool Wr(task_t t, u64 a, const void* b, size_t s) { return WriteRaw(t,a,b,s); }
+
+static void dump_hex32(task_t t, u64 addr, char* out, size_t out_cap) {
+    if (!out || out_cap < 4) return;
+    if (t == MACH_PORT_NULL || addr < 0x100000000ULL) { snprintf(out, out_cap, "(bad addr)"); return; }
+    uint8_t buf[32] = {0};
+    mach_vm_size_t got = 0;
+    if (mach_vm_read_overwrite(t, (mach_vm_address_t)addr, 32,
+                               (mach_vm_address_t)(uintptr_t)buf, &got) != KERN_SUCCESS
+        || got != 32) { snprintf(out, out_cap, "(read fail @0x%llx)", (unsigned long long)addr); return; }
+    size_t off = 0;
+    for (size_t i = 0; i < 32 && off + 4 < out_cap; i++) off += snprintf(out + off, out_cap - off, "%02x ", buf[i]);
+}
 
 static bool ReadCString(task_t t, u64 addr, char* out, size_t cap) {
     if (!addr || addr < 0x100000000ULL || cap < 2) return false;
@@ -296,7 +309,6 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     return 0;
 }
 
-// v9.18: IsValidPlayer agora confia no offset direto (0x3E8) e valida a classe "Player".
 static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u64 deadline_ms = 0) {
     if (!p || p < 0x100000000ULL || p >= 0x10000000000ULL) return false;
     
@@ -309,7 +321,6 @@ static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u6
     if (!ReadCString(t, namePtr, className, sizeof(className))) return false;
     if (strcmp(className, "Player") != 0) return false;
 
-    // Vai direto no offset do Transform
     u64 tr = 0;
     if (!Rd(t, p + Offsets::Player_MainCameraTransform, &tr, 8)) return false;
     if (tr < 0x100000000ULL || tr >= 0x10000000000ULL) return false;
@@ -366,7 +377,6 @@ static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAdd
     }
 }
 
-// v9.18: List<T> layout fix — leitura correta em items+0x20 em vez de array_data+0x20.
 static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off, std::vector<u64>* out_players, u64 deadline_ms = 0) {
     if (!listAddr || listAddr < 0x100000000ULL) return false;
     u64 items = 0; u32 size = 0;
@@ -389,9 +399,8 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
 }
 
 static void SetOffsetsLocked(u64 tr_off, u64 pos_off) {
-    std::lock_guard<std::mutex> lk(g_stateMu);
-    // Como agora usamos offsets fixos na validação, não precisamos sobrescrever globalmente.
-    // Mas mantemos a função por compatibilidade.
+    // v9.18+: offsets fixos, sem dynamic override.
+    (void)tr_off; (void)pos_off;
 }
 
 static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
@@ -544,7 +553,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
     out.reserve((size_t)cnt); int lastIsQuat = -1; int valid_count = 0; u64 name_off = g_name_off.load();
     for (u32 i = 0; i < cnt; ++i) {
         u64 p = 0;
-        // v9.18: Leitura direta de items + 0x20 (vector)
         if (!Rd(t, items + 0x20 + (u64)i*8, &p, 8) || !p || p < 0x100000000ULL) continue;
         PlayerRow pr{}; pr.address = p;
         
@@ -555,6 +563,31 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         if (!ReadVec3(t, tr + Offsets::Transform_Position, pr.x, pr.y, pr.z)) continue;
         int isQuat = -1; 
         if (!ReadRotation(t, tr + Offsets::Transform_Rotation, pr.pitch, pr.yaw, &isQuat)) continue;
+
+        // v9.19: dump one-shot do Transform no primeiro player válido.
+        // Confirma em runtime se 0x38/0xA0 batem com o FF atual.
+        if (!g_transform_dump_logged.exchange(true)) {
+            char hex_pos[200] = {0}, hex_rot[200] = {0}, hex_hdr[200] = {0};
+            dump_hex32(t, tr, hex_hdr, sizeof(hex_hdr));
+            dump_hex32(t, tr + Offsets::Transform_Position, hex_pos, sizeof(hex_pos));
+            dump_hex32(t, tr + Offsets::Transform_Rotation, hex_rot, sizeof(hex_rot));
+            char buf[800];
+            snprintf(buf, sizeof(buf),
+                     "DIAG Transform tr=0x%llx\n"
+                     "  +0x00 bytes: %s\n"
+                     "  +0x%02x (Position) bytes: %s\n"
+                     "  +0x%02x (Rotation) bytes: %s",
+                     (unsigned long long)tr,
+                     hex_hdr,
+                     (unsigned)Offsets::Transform_Position, hex_pos,
+                     (unsigned)Offsets::Transform_Rotation, hex_rot);
+            grLog(buf);
+            // Log também dos floats lidos pra confirmação imediata
+            snprintf(buf, sizeof(buf),
+                     "DIAG Transform floats: Pos(%.2f,%.2f,%.2f) Rot(%.1f,%.1f) isQuat=%d",
+                     pr.x, pr.y, pr.z, pr.pitch, pr.yaw, isQuat);
+            grLog(buf);
+        }
         
         lastIsQuat = isQuat; pr.have_transform = true;
         int32_t team = 0, bot = 0;
