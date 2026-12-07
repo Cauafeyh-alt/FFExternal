@@ -398,10 +398,7 @@ static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_o
     return valid_count >= 3;
 }
 
-static void SetOffsetsLocked(u64 tr_off, u64 pos_off) {
-    // v9.18+: offsets fixos, sem dynamic override.
-    (void)tr_off; (void)pos_off;
-}
+static void SetOffsetsLocked(u64 tr_off, u64 pos_off) { (void)tr_off; (void)pos_off; }
 
 static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
     if (!mg) return 0;
@@ -480,10 +477,13 @@ static bool ReadRotation(task_t t, u64 addr, float& pitch, float& yaw, int* isQu
     pitch = v[0]; yaw = v[1]; if (isQuatOut) *isQuatOut = 0; return true;
 }
 
+// v9.20: HP não mapeado no dump, usamos fallback para não desenhar barra errada.
 static bool ReadHealth(task_t t, u64 playerAddr, float& hpOut) {
-    float hp = -1.0f;
-    if (Rd(t, playerAddr + Offsets::Player_TeamModeID + 4, &hp, 4)) {
-        if (hp >= 0.0f && hp <= 100.0f && !std::isnan(hp)) { hpOut = hp; return true; }
+    // Tenta ler o backing field IsDead (0xA6C), se não estiver morto, assume HP 100.
+    int32_t is_dead = 0;
+    if (Rd(t, playerAddr + Offsets::Player_IsDeadBackingField, &is_dead, 4)) {
+        if (is_dead != 0) { hpOut = 0.0f; return true; }
+        hpOut = 100.0f; return true;
     }
     hpOut = -1.0f; return false;
 }
@@ -564,8 +564,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         int isQuat = -1; 
         if (!ReadRotation(t, tr + Offsets::Transform_Rotation, pr.pitch, pr.yaw, &isQuat)) continue;
 
-        // v9.19: dump one-shot do Transform no primeiro player válido.
-        // Confirma em runtime se 0x38/0xA0 batem com o FF atual.
         if (!g_transform_dump_logged.exchange(true)) {
             char hex_pos[200] = {0}, hex_rot[200] = {0}, hex_hdr[200] = {0};
             dump_hex32(t, tr, hex_hdr, sizeof(hex_hdr));
@@ -582,7 +580,6 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
                      (unsigned)Offsets::Transform_Position, hex_pos,
                      (unsigned)Offsets::Transform_Rotation, hex_rot);
             grLog(buf);
-            // Log também dos floats lidos pra confirmação imediata
             snprintf(buf, sizeof(buf),
                      "DIAG Transform floats: Pos(%.2f,%.2f,%.2f) Rot(%.1f,%.1f) isQuat=%d",
                      pr.x, pr.y, pr.z, pr.pitch, pr.yaw, isQuat);
@@ -594,7 +591,12 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         if (Rd(t, p + Offsets::Player_TeamModeID, &team, 4)) pr.team = team;
         if (Rd(t, p + Offsets::Player_IsClientBot, &bot,  4)) pr.is_bot = (bot != 0);
         ReadHealth(t, p, pr.health);
-        if (name_off) { u64 namePtr = 0; if (Rd(t, p + name_off, &namePtr, 8)) { ReadCString(t, namePtr, pr.name, sizeof(pr.name)); } }
+        
+        // Usa o offset fixo 0x490 caso g_name_off não tenha resolvido
+        u64 final_name_off = (name_off != 0) ? name_off : Offsets::Player_Name;
+        u64 namePtr = 0; 
+        if (Rd(t, p + final_name_off, &namePtr, 8)) { ReadCString(t, namePtr, pr.name, sizeof(pr.name)); }
+        
         out.push_back(pr); valid_count++;
     }
 
