@@ -15,10 +15,11 @@ namespace Offsets {
     constexpr uintptr_t JM_Candidate_Max  = 0x200;
     constexpr uintptr_t JM_Candidate_Step = 0x8;
 
-    constexpr uintptr_t Player_MainCameraTransform = 0x3D0;
+    // v9.18: Confirmado via dump.cs (Manus)
+    constexpr uintptr_t Player_MainCameraTransform = 0x3E8;
     constexpr uintptr_t Player_TeamModeID          = 0x434;
     constexpr uintptr_t Player_IsClientBot         = 0x4A0;
-    constexpr uintptr_t Player_CurrentAimRotation  = 0x1AA4;
+    constexpr uintptr_t Player_CurrentAimRotation  = 0x1AA4; // Acesso nativo
     constexpr uintptr_t Player_CachedTransform     = 0x58;
 
     constexpr uintptr_t Transform_Position = 0x38;
