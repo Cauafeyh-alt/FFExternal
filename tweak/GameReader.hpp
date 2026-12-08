@@ -15,9 +15,9 @@ struct FFConfig {
     bool esp_line = false;
     bool esp_health = false;
     bool esp_name = false;
-    float aimbot_fov = 150.0f;
+    float aimbot_fov = 195.0f;    // cone do aimbot
     float aimbot_smooth = 2.0f;
-    float fov = 60.0f; // v9.22: FOV dinâmico vindo do plist
+    float fov = 60.0f;            // Goirola usou `GetConfig().fov` no W2S
 };
 
 struct FFEntity {
@@ -70,4 +70,4 @@ private:
 
 } // namespace oll
 
-#endif // GAMEREADER_HPP
+#endif

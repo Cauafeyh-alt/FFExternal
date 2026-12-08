@@ -217,7 +217,7 @@ static bool AttachTask() {
     return true;
 }
 
-struct Range { u64 base, size; };
+struct Range { u64 base, size; u32 prot; };
 
 static std::vector<Range> Regions(task_t t, u64 deadline_ms = 0) {
     std::vector<Range> out;
@@ -234,7 +234,7 @@ static std::vector<Range> Regions(task_t t, u64 deadline_ms = 0) {
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
         if (sz == 0) break;
         if (info.protection & VM_PROT_READ) {
-            try { out.push_back({(u64)a, (u64)sz}); } catch (...) { break; }
+            try { out.push_back({(u64)a, (u64)sz, (u32)info.protection}); } catch (...) { break; }
         }
         u64 next = SafeAdd((u64)a, (u64)sz);
         if (!next || next <= (u64)a) break;
@@ -299,6 +299,8 @@ static std::vector<u64> FindQwordAll(task_t t, u64 val, u64 deadlineMs,
     for (const auto& r : ranges) {
         if (now_ms() > deadlineMs || (int)results.size() >= max_count) break;
         if (r.size < 8 || r.size > 0x40000000ULL) continue;
+        // Il2CppClass/static fields vivem em memoria gravavel; pular __TEXT e mapped files.
+        if (!(r.prot & VM_PROT_WRITE)) continue;
         u64 off = 0;
         while (off < r.size && (int)results.size() < max_count) {
             if (now_ms() > deadlineMs) break;
@@ -431,15 +433,30 @@ static bool ReadHealth(task_t t, u64 playerAddr, float& hpOut, float& maxOut) {
 // ============================================================================
 // MatchGame / lista de jogadores
 // ============================================================================
+// MatchGame e abstrata e o objeto real e uma subclasse (OOEOLBJEIHL, AKFIPICCGAP...):
+// nao da pra exigir nome de classe exato. Validamos a estrutura que realmente usamos:
+// mg+0x90 -> JMAGGLCNGIG -> 0x158/0x160 -> List<Player> consistente.
 static bool ValidateMG(task_t t, u64 mg) {
-    if (!mg || mg < 0x100000000ULL || mg >= 0x10000000000ULL) return false;
-    char className[32] = {0};
-    if (!ReadClassName(t, mg, className, sizeof(className))) return false;
-    if (strcmp(className, "MatchGame") != 0) return false;
-    u64 m = 0;
-    if (!Rd(t, mg + Offsets::MatchGame_M_Match, &m, 8)) return false;
-    if (!PlausiblePtr(m)) return false;
-    return true;
+    if (!PlausiblePtr(mg)) return false;
+    u64 jm = 0;
+    if (!Rd(t, mg + Offsets::MatchGame_M_Match, &jm, 8) || !PlausiblePtr(jm)) return false;
+    const u64 offs[] = { Offsets::JM_PlayerList, Offsets::JM_PlayerList2, Offsets::JM_PlayerList3 };
+    for (u64 off : offs) {
+        u64 list = 0;
+        if (!Rd(t, jm + off, &list, 8) || !PlausiblePtr(list)) continue;
+        u64 items = 0;
+        u32 count = 0, amax = 0;
+        if (!Rd(t, list + Offsets::List_Data, &items, 8) || !PlausiblePtr(items)) continue;
+        if (!Rd(t, list + Offsets::List_Count, &count, 4) || count > 60) continue;
+        if (!Rd(t, items + Offsets::Array_Length, &amax, 4) || amax < count) continue;
+        if (count == 0) return true; // lista existe mas ainda vazia (match carregando)
+        u64 p = 0;
+        if (!Rd(t, items + Offsets::Array_Elements, &p, 8) || !PlausiblePtr(p)) continue;
+        u64 tr = 0;
+        if (!Rd(t, p + Offsets::Entity_CachedTransform, &tr, 8) || !PlausiblePtr(tr)) continue;
+        return true;
+    }
+    return false;
 }
 
 static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) {
@@ -453,6 +470,7 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
     if (strcmp(className, "GameFacade") != 0) return false;
 
     char buf[256];
+    int nearMiss = 0;
     for (u64 so = 0; so < 0x400; so += 8) {
         u64 sfAddr = SafeAdd(cb, so);
         u64 sf = 0;
@@ -460,11 +478,23 @@ static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) 
         if (!PlausiblePtr(sf)) continue;
         u64 curMatch = 0;
         if (!Rd(t, sf + Offsets::GameFacade_CurrentMatchGame, &curMatch, 8)) continue;
-        if (!ValidateMG(t, curMatch)) continue;
+        if (!ValidateMG(t, curMatch)) {
+            if (curMatch && nearMiss < 2) {
+                char cn[32] = {0};
+                ReadClassName(t, curMatch, cn, sizeof(cn));
+                snprintf(buf, sizeof(buf), "DIAG MG near-miss mg=0x%llx class='%s' so=0x%llx",
+                         (unsigned long long)curMatch, cn, (unsigned long long)so);
+                grLog(buf);
+                nearMiss++;
+            }
+            continue;
+        }
         classBase = cb; staticFields = sf;
-        snprintf(buf, sizeof(buf), "GF resolved so=0x%llx cb=0x%llx sf=0x%llx mg=0x%llx",
+        char cn[32] = {0};
+        ReadClassName(t, curMatch, cn, sizeof(cn));
+        snprintf(buf, sizeof(buf), "GF resolved so=0x%llx cb=0x%llx sf=0x%llx mg=0x%llx mgclass='%s'",
                  (unsigned long long)so, (unsigned long long)cb,
-                 (unsigned long long)sf, (unsigned long long)curMatch);
+                 (unsigned long long)sf, (unsigned long long)curMatch, cn);
         grLog(buf);
         return true;
     }
@@ -489,9 +519,15 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     snprintf(buf, sizeof(buf), "ResolveMatchGame: encontrou %d strings", (int)all_strs.size());
     grLog(buf);
 
+    int refDiag = 0;
     for (u64 gfStr : all_strs) {
         if (now_ms() > deadline_ms) break;
-        auto refs = FindQwordAll(t, gfStr, deadline_ms, ranges, 8);
+        auto refs = FindQwordAll(t, gfStr, deadline_ms, ranges, 32);
+        if (refDiag < 3) {
+            snprintf(buf, sizeof(buf), "DIAG gfStr=0x%llx refs=%d", (unsigned long long)gfStr, (int)refs.size());
+            grLog(buf);
+            refDiag++;
+        }
         for (u64 namePtr : refs) {
             u64 cb = 0, sf = 0;
             if (!ResolveGF(t, namePtr, cb, sf)) continue;
@@ -510,7 +546,10 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     return 0;
 }
 
-// valida uma List<Player> gerenciada e (opcional) devolve os ponteiros
+// valida uma List<Player> gerenciada e (opcional) devolve os ponteiros.
+// Nao exige nome de classe exato: Player tem subclasses (PlayerNetwork,
+// Player_TrainingHumanTarget, Player_Watching...). Validamos pelo Transform
+// cached de cada elemento.
 static bool ValidateList(task_t t, u64 listAddr, std::vector<u64>* outPlayers) {
     if (!PlausiblePtr(listAddr)) return false;
     u64 items = 0;
@@ -523,12 +562,15 @@ static bool ValidateList(task_t t, u64 listAddr, std::vector<u64>* outPlayers) {
 
     int valid = 0;
     if (outPlayers) outPlayers->clear();
-    for (u32 i = 0; i < size && i < 10; ++i) {
+    for (u32 i = 0; i < size && i < 5; ++i) {
         u64 p = 0;
         if (!Rd(t, items + Offsets::Array_Elements + (u64)i*8, &p, 8)) continue;
         if (outPlayers) outPlayers->push_back(p);
-        char cn[32] = {0};
-        if (ReadClassName(t, p, cn, sizeof(cn)) && strcmp(cn, "Player") == 0) valid++;
+        if (!PlausiblePtr(p)) continue;
+        u64 tr = 0;
+        if (!Rd(t, p + Offsets::Entity_CachedTransform, &tr, 8) || !PlausiblePtr(tr)) continue;
+        Vec3 pos; Quat rot;
+        if (ReadTransformWorld(t, tr, pos, rot)) valid++;
     }
     return valid >= 1;
 }
@@ -537,7 +579,7 @@ static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
     if (!mg) return 0;
     u64 matchObj = 0;
     if (Rd(t, mg + Offsets::MatchGame_M_Match, &matchObj, 8) && PlausiblePtr(matchObj)) {
-        const u64 offs[] = { Offsets::JM_PlayerList, Offsets::JM_PlayerList2 };
+        const u64 offs[] = { Offsets::JM_PlayerList, Offsets::JM_PlayerList2, Offsets::JM_PlayerList3 };
         char buf[128];
         for (u64 off : offs) {
             if (deadline_ms && now_ms() > deadline_ms) return 0;
@@ -785,12 +827,6 @@ static int WalkPlayers(task_t t, u64 mg, u64 gf, u64& localOut, std::vector<Play
 // ============================================================================
 // W2S
 // ============================================================================
-static inline float NormalizeDelta180(float d) { while (d > 180.0f) d -= 360.0f; while (d < -180.0f) d += 360.0f; return d; }
-static float AngleDist(float p1, float y1, float p2, float y2) {
-    float dp = NormalizeDelta180(p1 - p2);
-    float dy = NormalizeDelta180(y1 - y2);
-    return sqrtf(dp*dp + dy*dy);
-}
 static void VecToAngles(float dx, float dy, float dz, float& pitch, float& yaw) {
     const float R2D = 57.2957795f;
     float horiz = sqrtf(dx*dx + dz*dz);
@@ -1004,6 +1040,8 @@ void GameReader::AimbotThread() {
             for (const auto& r : rows) if (r.address == local) { lp = &r; break; }
             if (!lp || !lp->have_transform) { ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
 
+            // selecao de alvo por angulo real entre a mira atual e a direcao do alvo (dot product)
+            Vec3 curFwd = QuatRotate(AnglesToQuat(lp->pitch, lp->yaw), {0, 0, 1});
             float bestAng = cfg.aimbot_fov;
             u64 bestP = 0;
             float bestPitch = 0, bestYaw = 0;
@@ -1013,10 +1051,17 @@ void GameReader::AimbotThread() {
                 float dx = r.x - lp->x;
                 float dy = (r.y + 1.5f) - lp->y;
                 float dz = r.z - lp->z;
-                float tp, ty;
-                VecToAngles(dx, dy, dz, tp, ty);
-                float ad = AngleDist(lp->pitch, lp->yaw, tp, ty);
-                if (ad < bestAng) { bestAng = ad; bestP = r.address; bestPitch = tp; bestYaw = ty; }
+                float len = sqrtf(dx*dx + dy*dy + dz*dz);
+                if (len < 0.001f) continue;
+                float dot = (dx*curFwd.x + dy*curFwd.y + dz*curFwd.z) / len;
+                if (dot < -1.0f) dot = -1.0f;
+                if (dot >  1.0f) dot =  1.0f;
+                float angDeg = acosf(dot) * 57.2957795f;
+                if (angDeg < bestAng) {
+                    bestAng = angDeg;
+                    bestP = r.address;
+                    VecToAngles(dx, dy, dz, bestPitch, bestYaw);
+                }
             }
 
             if (bestP) {

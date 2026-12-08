@@ -55,13 +55,9 @@ static NSString *GroupDir(void) {
 static BOOL writeMarker(NSString *name, NSString *body) {
     NSMutableArray<NSString*> *candidates = [NSMutableArray array];
     const char *home = getenv("HOME");
-    if (home) {
-        [candidates addObject:[NSString stringWithFormat:@"%s/Documents/%@", home, name]];
-    }
+    if (home) [candidates addObject:[NSString stringWithFormat:@"%s/Documents/%@", home, name]];
     NSString *gd = GroupDir();
-    if (gd) {
-        [candidates addObject:[NSString stringWithFormat:@"%@/%@", gd, name]];
-    }
+    if (gd) [candidates addObject:[NSString stringWithFormat:@"%@/%@", gd, name]];
     [candidates addObject:[NSString stringWithFormat:@"%@/%@", kFallback, name]];
 
     NSData *data = [[body stringByAppendingFormat:@"\n%@\n", [NSDate date]]
@@ -195,14 +191,18 @@ static void FFReadSharedConfig(oll::FFConfig& out) {
     }
     if (!d) return;
 
-    if (d[@"esp_box"])        out.esp_box       = [d[@"esp_box"] boolValue];
-    if (d[@"esp_line"])       out.esp_line      = [d[@"esp_line"] boolValue];
-    if (d[@"esp_health"])     out.esp_health    = [d[@"esp_health"] boolValue];
-    if (d[@"esp_name"])       out.esp_name      = [d[@"esp_name"] boolValue];
-    if (d[@"aimbot"])         out.aimbot        = [d[@"aimbot"] boolValue];
-    if (d[@"aimbot_fov"])     out.aimbot_fov    = [d[@"aimbot_fov"] floatValue];
+    if (d[@"esp_box"])        out.esp_box    = [d[@"esp_box"] boolValue];
+    if (d[@"esp_line"])       out.esp_line   = [d[@"esp_line"] boolValue];
+    if (d[@"esp_health"])     out.esp_health = [d[@"esp_health"] boolValue];
+    if (d[@"esp_name"])       out.esp_name   = [d[@"esp_name"] boolValue];
+    if (d[@"aimbot"])         out.aimbot     = [d[@"aimbot"] boolValue];
+
+    // v9.22: `aimbot_fov` é cone do aimbot; `fov` é FOV vertical do W2S
+    if (d[@"aimbot_fov"])     out.aimbot_fov = [d[@"aimbot_fov"] floatValue];
+    if (d[@"fov"])            out.fov        = [d[@"fov"] floatValue];
+
     if (d[@"aimbot_smooth"])  out.aimbot_smooth = [d[@"aimbot_smooth"] floatValue];
-    if (d[@"fov"])            out.fov           = [d[@"fov"] floatValue]; // v9.22
+    else if (d[@"smooth"])    out.aimbot_smooth = [d[@"smooth"] floatValue];
 }
 
 static void FFSyncConfigLoop(void) {
@@ -226,7 +226,6 @@ static void FFSyncConfigLoop(void) {
                 }
             }
         }
-
         FFSyncConfigLoop();
     });
 }
@@ -235,21 +234,17 @@ static void oll_boot_overlay(void) {
     CGRect sb = [UIScreen mainScreen].bounds;
     g_screenW = (float)sb.size.width;
     g_screenH = (float)sb.size.height;
-
     tweakLog("oll_boot_overlay iniciado. Tela: %.0fx%.0f", g_screenW, g_screenH);
-
     oll::GameReader::Instance().Start();
 
     UIWindowScene *activeScene = nil;
     if (@available(iOS 13.0, *)) {
         for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
             if ([s isKindOfClass:[UIWindowScene class]] && s.activationState == UISceneActivationStateForegroundActive) {
-                activeScene = (UIWindowScene *)s;
-                break;
+                activeScene = (UIWindowScene *)s; break;
             }
         }
     }
-
     if (@available(iOS 13.0, *)) {
         if (activeScene) {
             g_overlayWin = [[UIWindow alloc] initWithWindowScene:activeScene];
@@ -260,16 +255,13 @@ static void oll_boot_overlay(void) {
     } else {
         g_overlayWin = [[UIWindow alloc] initWithFrame:sb];
     }
-
     g_overlayWin.windowLevel = UIWindowLevelAlert + 1000;
     g_overlayWin.backgroundColor = [UIColor clearColor];
     g_overlayWin.rootViewController = [[FFOverlayVC alloc] init];
     g_overlayWin.userInteractionEnabled = NO;
     g_overlayWin.hidden = NO;
     [g_overlayWin makeKeyAndVisible];
-
     tweakLog("UIWindow inicializada (userInteraction=NO).");
-
     FFSyncConfigLoop();
 }
 
@@ -279,16 +271,11 @@ static void oll_overlay_init(void) {
         const char *home = getenv("HOME");
         NSString *body = [NSString stringWithFormat:
             @"FFOverlay ctor OK\npid=%d\nuid=%d\nhome=%s",
-            (int)getpid(), (int)getuid(),
-            home ? home : "(null)"];
-        if (writeMarker(kCtorMarker, body)) {
-            g_wrote_ctor_marker = true;
-        } else {
-            tweakLog("marker CTOR write FALHOU — dylib carregou mas marker ausente");
-        }
+            (int)getpid(), (int)getuid(), home ? home : "(null)"];
+        if (writeMarker(kCtorMarker, body)) g_wrote_ctor_marker = true;
+        else tweakLog("marker CTOR write FALHOU — dylib carregou mas marker ausente");
     }
     tweakLog("oll_overlay_init ctor entrou (pid=%d, uid=%d)", (int)getpid(), (int)getuid());
-
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         oll_boot_overlay();
     });
