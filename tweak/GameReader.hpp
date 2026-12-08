@@ -17,6 +17,7 @@ struct FFConfig {
     bool esp_name = false;
     float aimbot_fov = 150.0f;
     float aimbot_smooth = 2.0f;
+    float fov = 60.0f; // v9.22: FOV dinâmico vindo do plist
 };
 
 struct FFEntity {

@@ -24,21 +24,108 @@ extern "C" void oll_screen_size(float& w, float& h);
 namespace oll {
 typedef uint64_t u64;
 typedef uint32_t u32;
+typedef int32_t  i32;
 
-static std::atomic<u64> g_name_off{0};
+// ============================================================================
+// Matematica (Vector3 / Quaternion no layout do Unity: x,y,z,w)
+// ============================================================================
+struct Vec3 { float x, y, z; };
+struct Quat { float x, y, z, w; };
+
+static Quat QuatNorm(Quat q) {
+    float m = sqrtf(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w);
+    if (m < 1e-6f) return {0, 0, 0, 1};
+    float inv = 1.0f / m;
+    return { q.x*inv, q.y*inv, q.z*inv, q.w*inv };
+}
+// q = a * b (ordem do Unity: aplicar b primeiro, depois a)
+static Quat QuatMul(const Quat& a, const Quat& b) {
+    return {
+        a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y,
+        a.w*b.y - a.x*b.z + a.y*b.w + a.z*b.x,
+        a.w*b.z + a.x*b.y - a.y*b.x + a.z*b.w,
+        a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z
+    };
+}
+static Vec3 QuatRotate(const Quat& qIn, const Vec3& v) {
+    Quat q = QuatNorm(qIn);
+    Vec3 u = { q.x, q.y, q.z };
+    float s = q.w;
+    Vec3 t = { 2.0f*(u.y*v.z - u.z*v.y),
+               2.0f*(u.z*v.x - u.x*v.z),
+               2.0f*(u.x*v.y - u.y*v.x) };
+    return { v.x + s*t.x + (u.y*t.z - u.z*t.y),
+             v.y + s*t.y + (u.z*t.x - u.x*t.z),
+             v.z + s*t.z + (u.x*t.y - u.y*t.x) };
+}
+static Quat QuatSlerp(Quat a, Quat b, float t) {
+    if (t <= 0.0f) return a;
+    if (t >= 1.0f) return b;
+    float d = a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
+    if (d < 0.0f) { b.x=-b.x; b.y=-b.y; b.z=-b.z; b.w=-b.w; d=-d; }
+    if (d > 0.9995f) {
+        return QuatNorm({ a.x+(b.x-a.x)*t, a.y+(b.y-a.y)*t, a.z+(b.z-a.z)*t, a.w+(b.w-a.w)*t });
+    }
+    float th = acosf(d);
+    float st = sinf(th);
+    if (fabsf(st) < 1e-6f) return b;
+    float wa = sinf((1.0f-t)*th) / st;
+    float wb = sinf(t*th) / st;
+    return QuatNorm({ a.x*wa+b.x*wb, a.y*wa+b.y*wb, a.z*wa+b.z*wb, a.w*wa+b.w*wb });
+}
+// Convencao: forward = rotacionar(quat, (0,0,1)) -> yaw em Y, pitch em X.
+static void QuatToAngles(const Quat& q, float& pitch, float& yaw) {
+    const float R2D = 57.2957795f;
+    Vec3 f = QuatRotate(q, {0, 0, 1});
+    yaw   = atan2f(f.x, f.z) * R2D;
+    pitch = atan2f(-f.y, sqrtf(f.x*f.x + f.z*f.z)) * R2D;
+}
+static Quat AnglesToQuat(float pitch, float yaw) {
+    const float D2R = 0.0174532925f;
+    float hp = pitch * D2R * 0.5f;
+    float hy = yaw   * D2R * 0.5f;
+    Quat qp = { sinf(hp), 0, 0, cosf(hp) };
+    Quat qy = { 0, sinf(hy), 0, cosf(hy) };
+    return QuatMul(qy, qp);
+}
+static bool PlausiblePtr(u64 v) { return v >= 0x100000000ULL && v < 0x10000000000ULL; }
+static bool QuatLooksValid(const Quat& q) {
+    float m = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+    if (std::isnan(m) || std::isinf(m) || m < 0.5f || m > 1.5f) return false;
+    return true;
+}
+
+// ============================================================================
+// Estado global
+// ============================================================================
+struct PlayerRow {
+    u64 address;
+    u64 transform;
+    u64 camTransform;
+    u64 userID;
+    float x, y, z;
+    float pitch, yaw;
+    float health, maxHealth;
+    int team;
+    bool is_bot;
+    bool have_transform;
+    bool have_health;
+    char name[32];
+};
+
+static task_t g_task = MACH_PORT_NULL;
+static std::mutex g_taskMu;
 static std::atomic<bool> g_rotation_logged{false};
 static std::atomic<bool> g_mg_logged{false};
 static std::atomic<bool> g_global_scan_logged{false};
 static std::atomic<bool> g_local_logged{false};
-static std::atomic<bool> g_name_scan_logged{false};
 static std::atomic<bool> g_budget_logged{false};
 static std::atomic<bool> g_mg_validate_logged{false};
 static std::atomic<bool> g_transform_dump_logged{false};
+static std::atomic<bool> g_loop_heartbeat_logged{false};
+static std::atomic<bool> g_health_logged{false};
+static std::atomic<bool> g_aim_logged{false};
 
-struct PlayerRow { u64 address; u64 transform; float x, y, z; float pitch, yaw; float health; int team; bool is_bot; bool have_transform; char name[32]; };
-
-static task_t g_task = MACH_PORT_NULL;
-static std::mutex g_taskMu;
 static std::mutex g_stateMu;
 static std::unordered_map<u64, std::pair<float,float>> g_lastAimRot;
 static u64 g_cached_list_addr = 0;
@@ -58,13 +145,12 @@ static constexpr int kMgFailBackoffAfter      = 3;
 static int g_mg_bad_attempts = 0;
 static constexpr int kMgBadThreshold = 3;
 
-static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a,b,&r)?0:r; }
+static u64 SafeAdd(u64 a, u64 b) { u64 r; return __builtin_add_overflow(a, b, &r) ? 0 : r; }
 
 static u64 now_ms() {
     return (u64)std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-
 static u64 half_budget_deadline(u64 deadline_ms) {
     if (!deadline_ms) return 0;
     u64 now = now_ms();
@@ -81,37 +167,36 @@ static void grLog(const char* msg) {
     if (f) { fprintf(f, "[GameReader] %s\n", msg); fflush(f); fclose(f); }
 }
 
+// ============================================================================
+// Memoria
+// ============================================================================
 static bool ReadRaw(task_t t, u64 addr, void* buf, u64 sz) {
     if (t == MACH_PORT_NULL || !buf || !sz || sz > 0x40000000ULL) return false;
     mach_vm_size_t got = 0;
-    return mach_vm_read_overwrite(t, (mach_vm_address_t)addr, (mach_vm_size_t)sz, (mach_vm_address_t)(uintptr_t)buf, &got) == KERN_SUCCESS && got == (mach_vm_size_t)sz;
+    return mach_vm_read_overwrite(t, (mach_vm_address_t)addr, (mach_vm_size_t)sz,
+                                  (mach_vm_address_t)(uintptr_t)buf, &got) == KERN_SUCCESS
+           && got == (mach_vm_size_t)sz;
 }
 static bool WriteRaw(task_t t, u64 addr, const void* buf, u64 sz) {
     if (t == MACH_PORT_NULL || !buf || !sz || sz > 0x10000000ULL) return false;
-    return mach_vm_write(t, (mach_vm_address_t)addr, (vm_offset_t)(uintptr_t)buf, (mach_msg_type_number_t)sz) == KERN_SUCCESS;
+    return mach_vm_write(t, (mach_vm_address_t)addr, (vm_offset_t)(uintptr_t)buf,
+                         (mach_msg_type_number_t)sz) == KERN_SUCCESS;
 }
-static bool Rd(task_t t, u64 a, void* b, size_t s) { return ReadRaw(t,a,b,s); }
-static bool Wr(task_t t, u64 a, const void* b, size_t s) { return WriteRaw(t,a,b,s); }
-
-static void dump_hex32(task_t t, u64 addr, char* out, size_t out_cap) {
-    if (!out || out_cap < 4) return;
-    if (t == MACH_PORT_NULL || addr < 0x100000000ULL) { snprintf(out, out_cap, "(bad addr)"); return; }
-    uint8_t buf[32] = {0};
-    mach_vm_size_t got = 0;
-    if (mach_vm_read_overwrite(t, (mach_vm_address_t)addr, 32,
-                               (mach_vm_address_t)(uintptr_t)buf, &got) != KERN_SUCCESS
-        || got != 32) { snprintf(out, out_cap, "(read fail @0x%llx)", (unsigned long long)addr); return; }
-    size_t off = 0;
-    for (size_t i = 0; i < 32 && off + 4 < out_cap; i++) off += snprintf(out + off, out_cap - off, "%02x ", buf[i]);
-}
+static bool Rd(task_t t, u64 a, void* b, size_t s) { return ReadRaw(t, a, b, s); }
+static bool Wr(task_t t, u64 a, const void* b, size_t s) { return WriteRaw(t, a, b, s); }
 
 static bool ReadCString(task_t t, u64 addr, char* out, size_t cap) {
     if (!addr || addr < 0x100000000ULL || cap < 2) return false;
-    out[0] = 0; size_t want = cap - 1;
+    out[0] = 0;
+    size_t want = cap - 1;
     if (!Rd(t, addr, out, want)) return false;
-    out[want] = 0; size_t n = strnlen(out, want);
-    if (n < 2 || n > 63) return false;
-    for (size_t i = 0; i < n; ++i) { unsigned char c = (unsigned char)out[i]; if (c < 0x20 || c == 0x7F) return false; }
+    out[want] = 0;
+    size_t n = strnlen(out, want);
+    if (n < 1) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)out[i];
+        if (c < 0x20 || c == 0x7F) return false;
+    }
     return true;
 }
 
@@ -135,22 +220,32 @@ static bool AttachTask() {
 struct Range { u64 base, size; };
 
 static std::vector<Range> Regions(task_t t, u64 deadline_ms = 0) {
-    std::vector<Range> out; mach_vm_address_t cur = 0;
+    std::vector<Range> out;
+    mach_vm_address_t cur = 0;
+    try { out.reserve(1000); } catch (...) { grLog("Regions: reserve falhou"); return out; }
     for (;;) {
-        if (deadline_ms && now_ms() > deadline_ms) break;
-        mach_vm_address_t a = cur; mach_vm_size_t sz = 0;
-        vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        if (deadline_ms && now_ms() > deadline_ms) { grLog("Regions: deadline hit"); break; }
+        mach_vm_address_t a = cur;
+        mach_vm_size_t sz = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t obj = MACH_PORT_NULL;
         if (mach_vm_region(t, &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
         if (sz == 0) break;
-        if (info.protection & VM_PROT_READ) out.push_back({(u64)a,(u64)sz});
-        u64 next = SafeAdd((u64)a, (u64)sz); if (!next || next <= (u64)a) break; cur = (mach_vm_address_t)next;
+        if (info.protection & VM_PROT_READ) {
+            try { out.push_back({(u64)a, (u64)sz}); } catch (...) { break; }
+        }
+        u64 next = SafeAdd((u64)a, (u64)sz);
+        if (!next || next <= (u64)a) break;
+        cur = (mach_vm_address_t)next;
     }
     return out;
 }
 
-static std::vector<u64> FindStringAll(task_t t, const char* needle, u64 deadlineMs, const std::vector<Range>& ranges, int max_count, bool require_null_term) {
+static std::vector<u64> FindStringAll(task_t t, const char* needle, u64 deadlineMs,
+                                     const std::vector<Range>& ranges, int max_count,
+                                     bool require_null_term) {
     std::vector<u64> results;
     if (!needle || !*needle || max_count <= 0) return results;
     size_t nl = strlen(needle);
@@ -195,7 +290,8 @@ static std::vector<u64> FindStringAll(task_t t, const char* needle, u64 deadline
     return results;
 }
 
-static std::vector<u64> FindQwordAll(task_t t, u64 val, u64 deadlineMs, const std::vector<Range>& ranges, int max_count) {
+static std::vector<u64> FindQwordAll(task_t t, u64 val, u64 deadlineMs,
+                                    const std::vector<Range>& ranges, int max_count) {
     std::vector<u64> results;
     if (max_count <= 0) return results;
     const size_t CHUNK = 8*1024*1024;
@@ -226,67 +322,172 @@ static std::vector<u64> FindQwordAll(task_t t, u64 val, u64 deadlineMs, const st
     return results;
 }
 
+// ============================================================================
+// Il2Cpp class-name helpers
+// ============================================================================
+static bool ReadClassName(task_t t, u64 object, char* out, size_t cap) {
+    u64 klass = 0;
+    if (!Rd(t, object, &klass, 8) || !PlausiblePtr(klass)) return false;
+    u64 namePtr = 0;
+    if (!Rd(t, klass + 0x10, &namePtr, 8) || !PlausiblePtr(namePtr)) return false;
+    return ReadCString(t, namePtr, out, cap);
+}
+
+// ============================================================================
+// Transform nativo: m_CachedPtr -> Transform -> hierarchy/index -> TransformData
+// ============================================================================
+static bool ReadTransformWorld(task_t t, u64 managedTransform, Vec3& outPos, Quat& outRot) {
+    if (!PlausiblePtr(managedTransform)) return false;
+    u64 native = 0;
+    if (!Rd(t, managedTransform + Offsets::UnityObject_CachedPtr, &native, 8) || !PlausiblePtr(native)) return false;
+    u64 hierarchy = 0;
+    if (!Rd(t, native + Offsets::NativeTransform_Hierarchy, &hierarchy, 8) || !PlausiblePtr(hierarchy)) return false;
+    u32 index = 0;
+    if (!Rd(t, native + Offsets::NativeTransform_Index, &index, 4)) return false;
+    if (index >= 0x100000u) return false;
+
+    u64 dataPtr = 0, parentPtr = 0;
+    if (!Rd(t, hierarchy + Offsets::TransformHierarchy_Data, &dataPtr, 8) || !PlausiblePtr(dataPtr)) return false;
+    if (!Rd(t, hierarchy + Offsets::TransformHierarchy_Parents, &parentPtr, 8) || !PlausiblePtr(parentPtr)) return false;
+
+    unsigned char entry[Offsets::TransformData_Stride];
+    if (!Rd(t, dataPtr + (u64)index * Offsets::TransformData_Stride, entry, sizeof(entry))) return false;
+    Vec3 pos;
+    Quat rot;
+    memcpy(&pos, entry + Offsets::TransformData_Position, sizeof(pos));
+    memcpy(&rot, entry + Offsets::TransformData_Rotation, sizeof(rot));
+    if (std::isnan(pos.x) || std::isnan(pos.y) || std::isnan(pos.z)) return false;
+    if (std::isnan(rot.x) || std::isnan(rot.y) || std::isnan(rot.z) || std::isnan(rot.w)) return false;
+
+    i32 parent = -1;
+    if (!Rd(t, parentPtr + (u64)index*4, &parent, 4)) parent = -1;
+
+    i32 visited[64];
+    int visitedCount = 0;
+    visited[visitedCount++] = (i32)index;
+    int guard = 0;
+    while (parent >= 0 && guard++ < 64) {
+        if ((u32)parent >= 0x100000u) return false;
+        bool cycle = false;
+        for (int k = 0; k < visitedCount; ++k) if (visited[k] == parent) { cycle = true; break; }
+        if (cycle) break;
+        if (visitedCount < 64) visited[visitedCount++] = parent;
+
+        unsigned char pe[Offsets::TransformData_Stride];
+        if (!Rd(t, dataPtr + (u64)parent * Offsets::TransformData_Stride, pe, sizeof(pe))) return false;
+        Vec3 pp, ps;
+        Quat pq;
+        memcpy(&pp, pe + Offsets::TransformData_Position, sizeof(pp));
+        memcpy(&pq, pe + Offsets::TransformData_Rotation, sizeof(pq));
+        memcpy(&ps, pe + Offsets::TransformData_Scale,    sizeof(ps));
+        if (std::isnan(pq.x) || std::isnan(pq.y) || std::isnan(pq.z) || std::isnan(pq.w)) return false;
+
+        pos.x *= ps.x; pos.y *= ps.y; pos.z *= ps.z;
+        pos = QuatRotate(pq, pos);
+        pos.x += pp.x; pos.y += pp.y; pos.z += pp.z;
+        rot = QuatMul(QuatNorm(pq), rot);
+
+        i32 next = -1;
+        if (!Rd(t, parentPtr + (u64)parent*4, &next, 4)) break;
+        parent = next;
+    }
+
+    if (std::isnan(pos.x) || std::isnan(pos.y) || std::isnan(pos.z)) return false;
+    outPos = pos;
+    outRot = QuatNorm(rot);
+    return true;
+}
+
+// ============================================================================
+// Dados replicados (HP)
+// ============================================================================
+static bool ReadPoolFloat(task_t t, u64 player, u32 index, float& out) {
+    u64 pool = 0;
+    if (!Rd(t, player + Offsets::ReplicationEntity_PRIDataPool, &pool, 8) || !PlausiblePtr(pool)) return false;
+    i32 maxCount = 0;
+    if (!Rd(t, pool + Offsets::ReplicationPool_MaxVarCount, &maxCount, 4)) return false;
+    if (maxCount <= 0 || (i32)index >= maxCount) return false;
+    u64 datas = 0;
+    if (!Rd(t, pool + Offsets::ReplicationPool_Datas, &datas, 8) || !PlausiblePtr(datas)) return false;
+    u32 len = 0;
+    if (!Rd(t, datas + Offsets::ReplicationArray_Length, &len, 4)) return false;
+    if (index >= len) return false;
+    u64 elem = 0;
+    if (!Rd(t, datas + Offsets::ReplicationArray_Elements + (u64)index*8, &elem, 8) || !PlausiblePtr(elem)) return false;
+    float v = 0;
+    if (!Rd(t, elem + Offsets::ReplicationData_Value, &v, 4)) return false;
+    out = v;
+    return true;
+}
+static bool ReadHealth(task_t t, u64 playerAddr, float& hpOut, float& maxOut) {
+    float hp = -1.0f, mx = 100.0f;
+    bool ok = ReadPoolFloat(t, playerAddr, 0, hp); // CurHP
+    if (!ReadPoolFloat(t, playerAddr, 1, mx) || mx <= 0.0f) mx = 100.0f; // MaxHP
+    if (!ok || std::isnan(hp) || hp < 0.0f || hp > 1000000.0f) { hpOut = -1.0f; maxOut = 100.0f; return false; }
+    hpOut = hp; maxOut = mx;
+    return true;
+}
+
+// ============================================================================
+// MatchGame / lista de jogadores
+// ============================================================================
 static bool ValidateMG(task_t t, u64 mg) {
     if (!mg || mg < 0x100000000ULL || mg >= 0x10000000000ULL) return false;
-    u64 klass = 0;
-    if (!Rd(t, mg + 0x0, &klass, 8)) return false;
-    if (klass < 0x100000000ULL || klass >= 0x10000000000ULL) return false;
-    u64 namePtr = 0;
-    if (!Rd(t, klass + 0x10, &namePtr, 8)) return false;
     char className[32] = {0};
-    if (!ReadCString(t, namePtr, className, sizeof(className))) return false;
+    if (!ReadClassName(t, mg, className, sizeof(className))) return false;
     if (strcmp(className, "MatchGame") != 0) return false;
-
     u64 m = 0;
     if (!Rd(t, mg + Offsets::MatchGame_M_Match, &m, 8)) return false;
-    if (m < 0x100000000ULL || m >= 0x10000000000ULL) return false;
+    if (!PlausiblePtr(m)) return false;
     return true;
 }
 
 static bool ResolveGF(task_t t, u64 namePtr, u64& classBase, u64& staticFields) {
-    static const u64 nameOffs[] = { 0x10 };
-    const u64 sf_start = 0x00;
-    const u64 sf_end   = 0x400;
-    const u64 sf_step  = 0x08;
-    char buf[512];
+    const u64 no = 0x10; // Il2CppClass.name
+    if (namePtr < no) return false;
+    u64 cb = namePtr - no;
+    u64 verify = 0;
+    if (!Rd(t, cb + 0x10, &verify, 8) || verify != namePtr) return false;
+    char className[32] = {0};
+    if (!ReadCString(t, namePtr, className, sizeof(className))) return false;
+    if (strcmp(className, "GameFacade") != 0) return false;
 
-    for (u64 no : nameOffs) {
-        if (namePtr < no) continue;
-        u64 cb = namePtr - no;
-        u64 klassNamePtr = 0;
-        if (!Rd(t, cb + 0x10, &klassNamePtr, 8)) continue;
-        char klassName[32] = {0};
-        if (!ReadCString(t, klassNamePtr, klassName, sizeof(klassName))) continue;
-        if (strcmp(klassName, "GameFacade") != 0) continue;
-
-        for (u64 so = sf_start; so < sf_end; so += sf_step) {
-            u64 sfAddr = SafeAdd(cb, so);
-            u64 sf = 0;
-            if (!Rd(t, sfAddr, &sf, 8)) continue;
-            if (sf < 0x100000000ULL || sf >= 0x10000000000ULL) continue;
-            u64 curMatch = 0;
-            if (!Rd(t, sf + 0x8, &curMatch, 8)) continue;
-            if (!ValidateMG(t, curMatch)) continue;
-            classBase = cb; staticFields = sf;
-            snprintf(buf, sizeof(buf), "GF resolved no=0x%llx so=0x%llx cb=0x%llx sf=0x%llx mg=0x%llx",
-                     (unsigned long long)no, (unsigned long long)so, (unsigned long long)cb, (unsigned long long)sf, (unsigned long long)curMatch);
-            grLog(buf);
-            return true;
-        }
+    char buf[256];
+    for (u64 so = 0; so < 0x400; so += 8) {
+        u64 sfAddr = SafeAdd(cb, so);
+        u64 sf = 0;
+        if (!Rd(t, sfAddr, &sf, 8)) continue;
+        if (!PlausiblePtr(sf)) continue;
+        u64 curMatch = 0;
+        if (!Rd(t, sf + Offsets::GameFacade_CurrentMatchGame, &curMatch, 8)) continue;
+        if (!ValidateMG(t, curMatch)) continue;
+        classBase = cb; staticFields = sf;
+        snprintf(buf, sizeof(buf), "GF resolved so=0x%llx cb=0x%llx sf=0x%llx mg=0x%llx",
+                 (unsigned long long)so, (unsigned long long)cb,
+                 (unsigned long long)sf, (unsigned long long)curMatch);
+        grLog(buf);
+        return true;
     }
     return false;
 }
 
 static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
     gfOut = 0;
+    grLog("ResolveMatchGame: inicio");
     u64 regions_deadline = half_budget_deadline(deadline_ms);
+    grLog("ResolveMatchGame: chamando Regions");
     auto ranges = Regions(t, regions_deadline);
-    char buf[512];
+    char buf[256];
+    snprintf(buf, sizeof(buf), "Regiões de memória encontradas: %zu", ranges.size());
+    grLog(buf);
     if (ranges.empty()) return 0;
     if (deadline_ms == 0) deadline_ms = now_ms() + 45000ULL;
 
+    grLog("ResolveMatchGame: buscando strings");
     auto all_strs = FindStringAll(t, "GameFacade", deadline_ms, ranges, 64, true);
-    if (all_strs.empty()) return 0;
+    if (all_strs.empty()) { grLog("ResolveMatchGame: string GameFacade nao encontrada"); return 0; }
+    snprintf(buf, sizeof(buf), "ResolveMatchGame: encontrou %d strings", (int)all_strs.size());
+    grLog(buf);
 
     for (u64 gfStr : all_strs) {
         if (now_ms() > deadline_ms) break;
@@ -295,128 +496,78 @@ static u64 ResolveMatchGame(task_t t, u64& gfOut, u64 deadline_ms) {
             u64 cb = 0, sf = 0;
             if (!ResolveGF(t, namePtr, cb, sf)) continue;
             u64 mg = 0;
-            if (!Rd(t, sf + 0x8, &mg, 8)) continue;
+            if (!Rd(t, sf + Offsets::GameFacade_CurrentMatchGame, &mg, 8)) continue;
             if (!ValidateMG(t, mg)) continue;
-
             if (!g_mg_validate_logged.exchange(true)) {
-                snprintf(buf, sizeof(buf), "DIAG ValidateMG accept: mg=0x%llx", (unsigned long long)mg);
+                snprintf(buf, sizeof(buf), "DIAG ValidateMG accept: mg=0x%llx sf=0x%llx", (unsigned long long)mg, (unsigned long long)sf);
                 grLog(buf);
             }
             gfOut = sf;
             return mg;
         }
     }
+    grLog("ResolveMatchGame: todas refs falharam");
     return 0;
 }
 
-static bool IsValidPlayer(task_t t, u64 p, u64& out_tr_off, u64& out_pos_off, u64 deadline_ms = 0) {
-    if (!p || p < 0x100000000ULL || p >= 0x10000000000ULL) return false;
-    
-    u64 klass = 0;
-    if (!Rd(t, p + 0x0, &klass, 8)) return false;
-    if (klass < 0x100000000ULL || klass >= 0x10000000000ULL) return false;
-    u64 namePtr = 0;
-    if (!Rd(t, klass + 0x10, &namePtr, 8)) return false;
-    char className[32] = {0};
-    if (!ReadCString(t, namePtr, className, sizeof(className))) return false;
-    if (strcmp(className, "Player") != 0) return false;
-
-    u64 tr = 0;
-    if (!Rd(t, p + Offsets::Player_MainCameraTransform, &tr, 8)) return false;
-    if (tr < 0x100000000ULL || tr >= 0x10000000000ULL) return false;
-
-    float pos[3];
-    if (!Rd(t, tr + Offsets::Transform_Position, pos, sizeof(pos))) return false;
-    if (std::isnan(pos[0]) || std::isinf(pos[0]) || std::isnan(pos[1]) || std::isinf(pos[1]) || std::isnan(pos[2]) || std::isinf(pos[2])) return false;
-    if (fabsf(pos[0]) < 0.1f && fabsf(pos[1]) < 0.1f && fabsf(pos[2]) < 0.1f) return false;
-    if (fabsf(pos[0]) > 2000 || fabsf(pos[1]) > 2000 || fabsf(pos[2]) > 2000) return false;
-
-    out_tr_off = Offsets::Player_MainCameraTransform;
-    out_pos_off = Offsets::Transform_Position;
-    return true;
-}
-
-static bool TryResolveNameOffset(task_t t, u64 playerAddr, u64& out_off, char* out_str, size_t cap, u64 deadline_ms = 0) {
-    if (!playerAddr || playerAddr < 0x100000000ULL) return false;
-    for (u64 off = 0x20; off <= 0x300; off += 8) {
-        if (deadline_ms && now_ms() > deadline_ms) return false;
-        u64 strPtr = 0;
-        if (!Rd(t, playerAddr + off, &strPtr, 8)) continue;
-        if (strPtr < 0x100000000ULL || strPtr >= 0x10000000000ULL) continue;
-        char tmp[32] = {0};
-        if (!ReadCString(t, strPtr, tmp, sizeof(tmp))) continue;
-        out_off = off;
-        if (out_str && cap) {
-            size_t n = strnlen(tmp, sizeof(tmp));
-            if (n >= cap) n = cap - 1;
-            memcpy(out_str, tmp, n);
-            out_str[n] = 0;
-        }
-        return true;
-    }
-    return false;
-}
-
-static void ResolveNameOffsetForList(task_t t, const std::vector<u64>& playerAddrs, u64 deadline_ms = 0) {
-    if (g_name_off.load() != 0) return;
-    std::unordered_map<u64, int> votes;
-    for (size_t i = 0; i < playerAddrs.size() && i < 3; ++i) {
-        if (deadline_ms && now_ms() > deadline_ms) return;
-        u64 off = 0;
-        if (TryResolveNameOffset(t, playerAddrs[i], off, nullptr, 0, deadline_ms)) votes[off]++;
-    }
-    u64 bestOff = 0; int bestVotes = 0;
-    for (auto& kv : votes) if (kv.second > bestVotes) { bestVotes = kv.second; bestOff = kv.first; }
-    if (bestVotes >= 2) {
-        g_name_off.store(bestOff);
-        if (!g_name_scan_logged.exchange(true)) {
-            char buf[128];
-            snprintf(buf, sizeof(buf), "NAME OFF resolvido: 0x%llx", (unsigned long long)bestOff);
-            grLog(buf);
-        }
-    }
-}
-
-static bool ValidateList(task_t t, u64 listAddr, u64& out_tr_off, u64& out_pos_off, std::vector<u64>* out_players, u64 deadline_ms = 0) {
-    if (!listAddr || listAddr < 0x100000000ULL) return false;
-    u64 items = 0; u32 size = 0;
-    if (!Rd(t, listAddr + 0x10, &items, 8) || items < 0x100000000ULL) return false;
-    if (!Rd(t, listAddr + 0x18, &size, 4)) return false;
+// valida uma List<Player> gerenciada e (opcional) devolve os ponteiros
+static bool ValidateList(task_t t, u64 listAddr, std::vector<u64>* outPlayers) {
+    if (!PlausiblePtr(listAddr)) return false;
+    u64 items = 0;
+    u32 size = 0;
+    if (!Rd(t, listAddr + Offsets::List_Data, &items, 8) || !PlausiblePtr(items)) return false;
+    if (!Rd(t, listAddr + Offsets::List_Count, &size, 4)) return false;
     if (size < 1 || size > 60) return false;
+    u32 arrayMax = 0;
+    if (!Rd(t, items + Offsets::Array_Length, &arrayMax, 4) || arrayMax < size) return false;
 
-    u32 array_max = 0;
-    if (!Rd(t, items + 0x18, &array_max, 4) || array_max < size) return false;
-
-    int valid_count = 0; if (out_players) out_players->clear();
-    for (u32 i = 0; i < std::min<u32>(size, 10); ++i) {
-        if (deadline_ms && now_ms() > deadline_ms) return false;
-        u64 p = 0; if (!Rd(t, items + 0x20 + i*8, &p, 8)) continue;
-        if (out_players) out_players->push_back(p);
-        u64 tr_off = 0, pos_off = 0;
-        if (IsValidPlayer(t, p, tr_off, pos_off, deadline_ms)) { valid_count++; out_tr_off = tr_off; out_pos_off = pos_off; }
+    int valid = 0;
+    if (outPlayers) outPlayers->clear();
+    for (u32 i = 0; i < size && i < 10; ++i) {
+        u64 p = 0;
+        if (!Rd(t, items + Offsets::Array_Elements + (u64)i*8, &p, 8)) continue;
+        if (outPlayers) outPlayers->push_back(p);
+        char cn[32] = {0};
+        if (ReadClassName(t, p, cn, sizeof(cn)) && strcmp(cn, "Player") == 0) valid++;
     }
-    return valid_count >= 3;
+    return valid >= 1;
 }
-
-static void SetOffsetsLocked(u64 tr_off, u64 pos_off) { (void)tr_off; (void)pos_off; }
 
 static u64 FindListFromMG(task_t t, u64 mg, u64 deadline_ms) {
     if (!mg) return 0;
-    std::vector<u64> bases = { mg }; u64 matchObj = 0;
-    if (Rd(t, mg + Offsets::MatchGame_M_Match, &matchObj, 8) && matchObj > 0x100000000ULL) bases.push_back(matchObj);
+    u64 matchObj = 0;
+    if (Rd(t, mg + Offsets::MatchGame_M_Match, &matchObj, 8) && PlausiblePtr(matchObj)) {
+        const u64 offs[] = { Offsets::JM_PlayerList, Offsets::JM_PlayerList2 };
+        char buf[128];
+        for (u64 off : offs) {
+            if (deadline_ms && now_ms() > deadline_ms) return 0;
+            u64 list = 0;
+            if (!Rd(t, matchObj + off, &list, 8) || !PlausiblePtr(list)) continue;
+            if (ValidateList(t, list, nullptr)) {
+                snprintf(buf, sizeof(buf), "Lista exata em JM+0x%llx = 0x%llx", (unsigned long long)off, (unsigned long long)list);
+                grLog(buf);
+                return list;
+            }
+        }
+    }
+
+    // fallback: varredura por perto do MatchGame / m_Match
+    std::vector<u64> bases = { mg };
+    if (matchObj) bases.push_back(matchObj);
     int budget_tick = 0;
     for (u64 base : bases) {
         for (u64 off = 0; off < 0x40000; off += 8) {
-            if ((++budget_tick & 0x0F) == 0 && now_ms() > deadline_ms) return 0;
-            u64 listAddr = 0; if (!Rd(t, base + off, &listAddr, 8) || listAddr < 0x100000000ULL) continue;
-            u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
-            if (ValidateList(t, listAddr, tr_off, pos_off, &players, deadline_ms)) {
-                SetOffsetsLocked(tr_off, pos_off);
-                if (!players.empty()) ResolveNameOffsetForList(t, players, deadline_ms);
-                if (!g_global_scan_logged.exchange(true)) {
-                    char buf[256]; snprintf(buf, sizeof(buf), "LISTA ENCONTRADA (MG)! cnt=%d", (int)players.size());
-                    grLog(buf);
-                }
+            if ((++budget_tick & 0x0F) == 0 && now_ms() > deadline_ms) {
+                if (!g_budget_logged.exchange(true)) grLog("FindListFromMG: deadline hit, abortando scan");
+                return 0;
+            }
+            u64 listAddr = 0;
+            if (!Rd(t, base + off, &listAddr, 8) || !PlausiblePtr(listAddr)) continue;
+            if (ValidateList(t, listAddr, nullptr)) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "Lista encontrada por scan em 0x%llx (base 0x%llx +0x%llx)",
+                         (unsigned long long)listAddr, (unsigned long long)base, (unsigned long long)off);
+                grLog(buf);
                 return listAddr;
             }
         }
@@ -429,96 +580,78 @@ static u64 FindPlayerListGlobal(task_t t, u64 deadline_ms) {
     auto ranges = Regions(t, regions_deadline);
     if (ranges.empty()) return 0;
     grLog("Iniciando varredura global...");
-    const size_t CHUNK_SIZE = 4 * 1024 * 1024; std::vector<uint8_t> buffer(CHUNK_SIZE);
+    const size_t CHUNK_SIZE = 4 * 1024 * 1024;
+    std::vector<uint8_t> buffer(CHUNK_SIZE);
     for (const auto& r : ranges) {
         if (r.size < 0x1000) continue;
         for (u64 off = 0; off < r.size; off += CHUNK_SIZE) {
-            if (now_ms() > deadline_ms) return 0;
+            if (now_ms() > deadline_ms) { grLog("FindPlayerListGlobal: deadline hit"); return 0; }
             size_t to_read = (size_t)std::min<u64>(CHUNK_SIZE, r.size - off);
             if (!ReadRaw(t, r.base + off, buffer.data(), to_read)) continue;
             if (to_read < 0x20) continue;
             for (size_t i = 0; i + 0x20 <= to_read; i += 8) {
-                if (now_ms() > deadline_ms) return 0;
-                u64 list_addr = r.base + off + i; u64 items = 0; u32 size = 0;
+                if (now_ms() > deadline_ms) { grLog("FindPlayerListGlobal: deadline hit no chunk"); return 0; }
+                u64 list_addr = r.base + off + i;
+                u64 items = 0;
+                u32 size = 0;
                 memcpy(&items, buffer.data() + i + 0x10, 8);
                 memcpy(&size,  buffer.data() + i + 0x18, 4);
                 if (size < 1 || size > 60) continue;
                 if (items < 0x100000000ULL || items >= 0x10000000000ULL) continue;
-                u64 tr_off = 0, pos_off = 0; std::vector<u64> players;
-                if (ValidateList(t, list_addr, tr_off, pos_off, &players, deadline_ms)) {
-                    SetOffsetsLocked(tr_off, pos_off);
-                    if (!players.empty()) ResolveNameOffsetForList(t, players, deadline_ms);
-                    char buf[256]; snprintf(buf, sizeof(buf), "GLOBAL: Lista em 0x%llx (cnt=%u)", (unsigned long long)list_addr, size);
+                if (ValidateList(t, list_addr, nullptr)) {
+                    char buf[128];
+                    snprintf(buf, sizeof(buf), "GLOBAL: Lista em 0x%llx (cnt=%u)", (unsigned long long)list_addr, size);
                     grLog(buf);
                     return list_addr;
                 }
             }
         }
     }
+    grLog("FALHA: varredura global não encontrou lista");
     return 0;
 }
 
-static bool ReadVec3(task_t t, u64 addr, float& x, float& y, float& z) {
-    float v[3]; if (!Rd(t, addr, v, sizeof(v))) return false; x = v[0]; y = v[1]; z = v[2]; return true;
+// ============================================================================
+// Leitura de jogadores
+// ============================================================================
+static bool ReadQuat(task_t t, u64 addr, Quat& q) {
+    return Rd(t, addr, &q, sizeof(q));
 }
 
-static bool ReadRotation(task_t t, u64 addr, float& pitch, float& yaw, int* isQuatOut) {
-    float v[4]; if (!Rd(t, addr, v, sizeof(v))) return false;
-    float mag = v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3];
-    bool looksQuat = (mag > 0.9f && mag < 1.1f) && fabsf(v[0]) <= 1.01f && fabsf(v[1]) <= 1.01f && fabsf(v[2]) <= 1.01f && fabsf(v[3]) <= 1.01f && mag > 0.0f;
-    if (looksQuat) {
-        float x = v[0], y = v[1], z = v[2], w = v[3]; float inv = 1.0f / sqrtf(mag);
-        x *= inv; y *= inv; z *= inv; w *= inv;
-        const float R2D = 57.2957795f; float sinp = -2.0f * (y*z - w*x);
-        if (sinp >  1.0f) sinp =  1.0f; if (sinp < -1.0f) sinp = -1.0f;
-        pitch = asinf(sinp) * R2D; yaw = atan2f(2.0f * (w*y + x*z), 1.0f - 2.0f*(x*x + y*y)) * R2D;
-        if (isQuatOut) *isQuatOut = 1; return true;
+static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows, u64 gf) {
+    // 1) caminho exato: UserID do Player == GameFacade.LocalPlayerUserID
+    if (gf) {
+        u64 uid = 0;
+        if (Rd(t, gf + Offsets::GameFacade_LocalPlayerUserID, &uid, 8) && uid != 0) {
+            for (const auto& p : rows) if (p.userID == uid) return p.address;
+        }
     }
-    pitch = v[0]; yaw = v[1]; if (isQuatOut) *isQuatOut = 0; return true;
-}
-
-// v9.20: HP não mapeado no dump, usamos fallback para não desenhar barra errada.
-static bool ReadHealth(task_t t, u64 playerAddr, float& hpOut) {
-    // Tenta ler o backing field IsDead (0xA6C), se não estiver morto, assume HP 100.
-    int32_t is_dead = 0;
-    if (Rd(t, playerAddr + Offsets::Player_IsDeadBackingField, &is_dead, 4)) {
-        if (is_dead != 0) { hpOut = 0.0f; return true; }
-        hpOut = 100.0f; return true;
-    }
-    hpOut = -1.0f; return false;
-}
-
-static u64 PickLocalPlayer(task_t t, std::vector<PlayerRow>& rows) {
-    u64 bestDeltaAddr = 0; float bestDelta = 0.5f;
+    // 2) fallback: maior variacao de mira entre frames
+    u64 bestDeltaAddr = 0;
+    float bestDelta = 0.5f;
     for (const auto& p : rows) {
         if (p.is_bot || !p.have_transform) continue;
-        if (p.health <= 0.0f) continue;
-        float aim[2] = {0.0f, 0.0f}; if (!Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) continue;
-        if (std::isnan(aim[0]) || std::isnan(aim[1])) continue;
+        if (p.have_health && p.health <= 0.0f) continue;
         auto it = g_lastAimRot.find(p.address);
         if (it != g_lastAimRot.end()) {
-            float dp = aim[0] - it->second.first; float dy = aim[1] - it->second.second;
+            float dp = p.pitch - it->second.first;
+            float dy = p.yaw   - it->second.second;
             float delta = sqrtf(dp*dp + dy*dy);
             if (delta > bestDelta) { bestDelta = delta; bestDeltaAddr = p.address; }
         }
-        g_lastAimRot[p.address] = {aim[0], aim[1]};
+        g_lastAimRot[p.address] = {p.pitch, p.yaw};
     }
     if (bestDeltaAddr) return bestDeltaAddr;
+    // 3) fallback: primeiro player valido nao-bot
     for (const auto& p : rows) {
-        if (p.is_bot || !p.have_transform) continue;
-        if (p.health <= 0.0f) continue;
-        float aim[2] = {0.0f, 0.0f}; if (Rd(t, p.address + Offsets::Player_CurrentAimRotation, aim, sizeof(aim))) {
-            if (!std::isnan(aim[0]) && !std::isnan(aim[1]) && !(aim[0] == 0.0f && aim[1] == 0.0f)) return p.address;
-        }
-    }
-    for (const auto& p : rows) {
-        if (!p.is_bot && p.have_transform && p.health > 0.0f) return p.address;
+        if (!p.is_bot && p.have_transform) return p.address;
     }
     return 0;
 }
 
-static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& out) {
-    localOut = 0; out.clear();
+static int WalkPlayers(task_t t, u64 mg, u64 gf, u64& localOut, std::vector<PlayerRow>& out) {
+    localOut = 0;
+    out.clear();
     u64 listAddr = 0;
     { std::lock_guard<std::mutex> lk(g_stateMu); listAddr = g_cached_list_addr; }
     if (!listAddr) {
@@ -527,7 +660,8 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
             std::lock_guard<std::mutex> lk(g_list_attempt_mu);
             auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_list_attempt).count() >= 1000) {
-                g_last_list_attempt = now; should_try_list = true;
+                g_last_list_attempt = now;
+                should_try_list = true;
             }
         }
         if (should_try_list) {
@@ -536,108 +670,152 @@ static int WalkPlayers(task_t t, u64 mg, u64& localOut, std::vector<PlayerRow>& 
         }
         if (!listAddr) {
             bool should_scan = false;
-            { std::lock_guard<std::mutex> lk(g_stateMu); auto now = std::chrono::steady_clock::now();
-              if (std::chrono::duration_cast<std::chrono::seconds>(now - g_last_scan_time).count() >= 5) { g_last_scan_time = now; should_scan = true; } }
+            {
+                std::lock_guard<std::mutex> lk(g_stateMu);
+                auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::seconds>(now - g_last_scan_time).count() >= 5) {
+                    g_last_scan_time = now;
+                    should_scan = true;
+                }
+            }
             if (should_scan) {
                 u64 deadline = now_ms() + 1500;
                 listAddr = FindPlayerListGlobal(t, deadline);
                 if (listAddr) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = listAddr; }
             }
-        } else { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = listAddr; }
+        } else {
+            std::lock_guard<std::mutex> lk(g_stateMu);
+            g_cached_list_addr = listAddr;
+        }
         if (!listAddr) return 0;
     }
-    u64 items = 0; u32 cnt  = 0;
-    if (!Rd(t, listAddr + 0x10, &items, 8) || !items) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0; }
-    if (!Rd(t, listAddr + 0x18, &cnt,  4) || cnt < 1 || cnt > 60) { std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0; }
 
-    out.reserve((size_t)cnt); int lastIsQuat = -1; int valid_count = 0; u64 name_off = g_name_off.load();
-    for (u32 i = 0; i < cnt; ++i) {
-        u64 p = 0;
-        if (!Rd(t, items + 0x20 + (u64)i*8, &p, 8) || !p || p < 0x100000000ULL) continue;
-        PlayerRow pr{}; pr.address = p;
-        
-        u64 tr = 0; 
-        if (!Rd(t, p + Offsets::Player_MainCameraTransform, &tr, 8) || !tr) continue; 
-        pr.transform = tr;
-        
-        if (!ReadVec3(t, tr + Offsets::Transform_Position, pr.x, pr.y, pr.z)) continue;
-        int isQuat = -1; 
-        if (!ReadRotation(t, tr + Offsets::Transform_Rotation, pr.pitch, pr.yaw, &isQuat)) continue;
-
-        if (!g_transform_dump_logged.exchange(true)) {
-            char hex_pos[200] = {0}, hex_rot[200] = {0}, hex_hdr[200] = {0};
-            dump_hex32(t, tr, hex_hdr, sizeof(hex_hdr));
-            dump_hex32(t, tr + Offsets::Transform_Position, hex_pos, sizeof(hex_pos));
-            dump_hex32(t, tr + Offsets::Transform_Rotation, hex_rot, sizeof(hex_rot));
-            char buf[800];
-            snprintf(buf, sizeof(buf),
-                     "DIAG Transform tr=0x%llx\n"
-                     "  +0x00 bytes: %s\n"
-                     "  +0x%02x (Position) bytes: %s\n"
-                     "  +0x%02x (Rotation) bytes: %s",
-                     (unsigned long long)tr,
-                     hex_hdr,
-                     (unsigned)Offsets::Transform_Position, hex_pos,
-                     (unsigned)Offsets::Transform_Rotation, hex_rot);
-            grLog(buf);
-            snprintf(buf, sizeof(buf),
-                     "DIAG Transform floats: Pos(%.2f,%.2f,%.2f) Rot(%.1f,%.1f) isQuat=%d",
-                     pr.x, pr.y, pr.z, pr.pitch, pr.yaw, isQuat);
-            grLog(buf);
-        }
-        
-        lastIsQuat = isQuat; pr.have_transform = true;
-        int32_t team = 0, bot = 0;
-        if (Rd(t, p + Offsets::Player_TeamModeID, &team, 4)) pr.team = team;
-        if (Rd(t, p + Offsets::Player_IsClientBot, &bot,  4)) pr.is_bot = (bot != 0);
-        ReadHealth(t, p, pr.health);
-        
-        // Usa o offset fixo 0x490 caso g_name_off não tenha resolvido
-        u64 final_name_off = (name_off != 0) ? name_off : Offsets::Player_Name;
-        u64 namePtr = 0; 
-        if (Rd(t, p + final_name_off, &namePtr, 8)) { ReadCString(t, namePtr, pr.name, sizeof(pr.name)); }
-        
-        out.push_back(pr); valid_count++;
+    u64 items = 0;
+    u32 cnt = 0;
+    if (!Rd(t, listAddr + Offsets::List_Data, &items, 8) || !PlausiblePtr(items)) {
+        std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0;
+    }
+    if (!Rd(t, listAddr + Offsets::List_Count, &cnt, 4) || cnt < 1 || cnt > 60) {
+        std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0; return 0;
     }
 
-    if (valid_count > 0 && lastIsQuat >= 0 && !g_rotation_logged.load()) {
-        if (g_rotation_logged.exchange(true) == false) { char buf[128]; snprintf(buf, sizeof(buf), "rotation format = %s", lastIsQuat ? "QUAT" : "EULER"); grLog(buf); }
+    out.reserve((size_t)cnt);
+    for (u32 i = 0; i < cnt; ++i) {
+        u64 p = 0;
+        if (!Rd(t, items + Offsets::Array_Elements + (u64)i*8, &p, 8) || !PlausiblePtr(p)) continue;
+
+        u64 tr = 0;
+        if (!Rd(t, p + Offsets::Entity_CachedTransform, &tr, 8) || !PlausiblePtr(tr)) continue;
+        Vec3 pos;
+        Quat rot;
+        if (!ReadTransformWorld(t, tr, pos, rot)) continue;
+
+        PlayerRow pr{};
+        pr.address = p;
+        pr.transform = tr;
+        pr.x = pos.x; pr.y = pos.y; pr.z = pos.z;
+        pr.have_transform = true;
+
+        // mira: m_CurrentAimRotation (0x1A8C) -> fallback <AKKPEKIHGAH> (0x614) -> rotacao do transform
+        Quat aim;
+        if (ReadQuat(t, p + Offsets::Player_CurrentAimRotation, aim) && QuatLooksValid(aim)) {
+            QuatToAngles(aim, pr.pitch, pr.yaw);
+        } else if (ReadQuat(t, p + Offsets::Player_AimRotation, aim) && QuatLooksValid(aim)) {
+            QuatToAngles(aim, pr.pitch, pr.yaw);
+        } else {
+            QuatToAngles(rot, pr.pitch, pr.yaw);
+        }
+
+        i32 team = 0;
+        if (Rd(t, p + Offsets::Player_TeamIndex, &team, 4)) pr.team = team;
+        unsigned char bot = 0;
+        if (Rd(t, p + Offsets::Player_IsClientBot, &bot, 1)) pr.is_bot = (bot != 0);
+        u64 uid = 0;
+        if (Rd(t, p + Offsets::Player_UserID, &uid, 8)) pr.userID = uid;
+
+        pr.have_health = ReadHealth(t, p, pr.health, pr.maxHealth);
+
+        u64 namePtr = 0;
+        if (Rd(t, p + Offsets::Player_NickName, &namePtr, 8) && PlausiblePtr(namePtr)) {
+            ReadCString(t, namePtr, pr.name, sizeof(pr.name));
+        } else if (Rd(t, p + Offsets::Player_OriginalNickName, &namePtr, 8) && PlausiblePtr(namePtr)) {
+            ReadCString(t, namePtr, pr.name, sizeof(pr.name));
+        }
+
+        u64 cam = 0;
+        if (Rd(t, p + Offsets::Player_MainCameraTransform, &cam, 8) && PlausiblePtr(cam)) pr.camTransform = cam;
+
+        if (!g_transform_dump_logged.exchange(true)) {
+            char buf[512];
+            snprintf(buf, sizeof(buf),
+                     "DIAG Transform p=0x%llx tr=0x%llx pos=(%.1f, %.1f, %.1f) rotQ=(%.2f,%.2f,%.2f,%.2f) aim=(%.1f,%.1f) hp=%.1f/%.1f team=%d bot=%d uid=0x%llx",
+                     (unsigned long long)p, (unsigned long long)tr, pr.x, pr.y, pr.z,
+                     rot.x, rot.y, rot.z, rot.w, pr.pitch, pr.yaw, pr.health, pr.maxHealth,
+                     pr.team, (int)pr.is_bot, (unsigned long long)pr.userID);
+            grLog(buf);
+        }
+        if (pr.have_health && !g_health_logged.exchange(true)) {
+            char buf[192];
+            snprintf(buf, sizeof(buf), "DIAG HP pool: cur=%.1f max=%.1f (p=0x%llx)", pr.health, pr.maxHealth, (unsigned long long)p);
+            grLog(buf);
+        }
+
+        out.push_back(pr);
     }
 
     {
         std::lock_guard<std::mutex> lk(g_stateMu);
-        localOut = PickLocalPlayer(t, out);
-        if (!g_local_logged.load()) {
-            if (g_local_logged.exchange(true) == false) {
-                char buf[256];
-                if (localOut) {
-                    snprintf(buf, sizeof(buf), "Jogadores: %d. Local Player: 0x%llx (P0 Pos %.1f,%.1f,%.1f)", valid_count, (unsigned long long)localOut, out[0].x, out[0].y, out[0].z);
-                } else {
-                    snprintf(buf, sizeof(buf), "Jogadores: %d. ALERTA: Local Player NAO ACHADO.", valid_count);
-                }
-                grLog(buf);
+        localOut = PickLocalPlayer(t, out, gf);
+        if (!g_local_logged.exchange(true)) {
+            char buf[256];
+            if (localOut) {
+                u64 uid = 0;
+                for (const auto& p : out) if (p.address == localOut) { uid = p.userID; break; }
+                snprintf(buf, sizeof(buf), "Jogadores: %d. Local Player: 0x%llx (uid=0x%llx, MatchGameGF=0x%llx)",
+                         (int)out.size(), (unsigned long long)localOut, (unsigned long long)uid, (unsigned long long)gf);
+            } else {
+                snprintf(buf, sizeof(buf), "Jogadores: %d. ALERTA: Local Player NAO ACHADO.", (int)out.size());
             }
+            grLog(buf);
         }
     }
     return (int)out.size();
 }
 
-static void VecToAngles(float dx, float dy, float dz, float& pitch, float& yaw) {
-    const float R2D = 57.2957795f; float horiz = sqrtf(dx*dx + dz*dz);
-    yaw   = atan2f(dx, dz)  * R2D; pitch = atan2f(-dy, horiz) * R2D;
-}
+// ============================================================================
+// W2S
+// ============================================================================
 static inline float NormalizeDelta180(float d) { while (d > 180.0f) d -= 360.0f; while (d < -180.0f) d += 360.0f; return d; }
-static float AngleDist(float p1, float y1, float p2, float y2) { float dp = NormalizeDelta180(p1 - p2); float dy = NormalizeDelta180(y1 - y2); return sqrtf(dp*dp + dy*dy); }
-
-static bool W2S(float wx, float wy, float wz, float cx, float cy, float cz, float pitch, float yaw, float sw, float sh, float& ox, float& oy) {
-    const float PI = 3.14159265f; float yr = yaw * PI / 180.0f; float pr = pitch * PI / 180.0f;
-    float dx = wx - cx, dy = wy - cy, dz = wz - cz; float cyaw = cosf(yr), syaw = sinf(yr);
-    float cp = cosf(pr), sp = sinf(pr); float x1 = cyaw*dx + syaw*dz; float z1 = -syaw*dx + cyaw*dz;
-    float y2 = cp*dy - sp*z1; float z2 = sp*dy + cp*z1; if (z2 <= 0.1f) return false;
-    const float FOV_Y = 60.0f * PI / 180.0f; float focal = (sh * 0.5f) / tanf(FOV_Y * 0.5f);
-    ox = sw * 0.5f + (x1 / z2) * focal; oy = sh * 0.5f - (y2 / z2) * focal; return true;
+static float AngleDist(float p1, float y1, float p2, float y2) {
+    float dp = NormalizeDelta180(p1 - p2);
+    float dy = NormalizeDelta180(y1 - y2);
+    return sqrtf(dp*dp + dy*dy);
+}
+static void VecToAngles(float dx, float dy, float dz, float& pitch, float& yaw) {
+    const float R2D = 57.2957795f;
+    float horiz = sqrtf(dx*dx + dz*dz);
+    yaw   = atan2f(dx, dz)  * R2D;
+    pitch = atan2f(-dy, horiz) * R2D;
+}
+static bool W2S(float wx, float wy, float wz, float cx, float cy, float cz,
+                float pitch, float yaw, float fovDeg, float sw, float sh, float& ox, float& oy) {
+    float dx = wx - cx, dy = wy - cy, dz = wz - cz;
+    // Leva o delta do mundo para o espaco local da camera: x=direita, y=cima, z=frente.
+    Quat q = AnglesToQuat(pitch, yaw);
+    Quat qInv = { -q.x, -q.y, -q.z, q.w };
+    Vec3 local = QuatRotate(qInv, { dx, dy, dz });
+    if (local.z <= 0.1f) return false;
+    const float PI = 3.14159265f;
+    float fov = (fovDeg >= 20.0f && fovDeg <= 120.0f) ? fovDeg : 60.0f;
+    float focal = (sh * 0.5f) / tanf(fov * PI / 360.0f);
+    ox = sw * 0.5f + (local.x / local.z) * focal;
+    oy = sh * 0.5f - (local.y / local.z) * focal;
+    return true;
 }
 
+// ============================================================================
+// GameReader
+// ============================================================================
 GameReader& GameReader::Instance() { static GameReader g; return g; }
 GameReader::~GameReader() { Stop(); InvalidateTask(); }
 void GameReader::SetConfig(const FFConfig& c) { std::lock_guard<std::mutex> lk(mu_); cfg_ = c; }
@@ -647,115 +825,228 @@ uint64_t GameReader::MatchGameAddr() const { return mg_.load(); }
 int      GameReader::PlayerCount()  const { return count_.load(); }
 bool     GameReader::HaveTaskPort() const { return taskOk_.load(); }
 
-void GameReader::Start() { if (running_.exchange(true)) return; loopThread_ = std::thread([this]{ LoopThread(); }); aimbotThread_ = std::thread([this]{ AimbotThread(); }); }
-void GameReader::Stop() { running_.store(false); if (loopThread_.joinable()) loopThread_.join(); if (aimbotThread_.joinable()) aimbotThread_.join(); }
+void GameReader::Start() {
+    if (running_.exchange(true)) return;
+    loopThread_ = std::thread([this]{ LoopThread(); });
+    aimbotThread_ = std::thread([this]{ AimbotThread(); });
+}
+void GameReader::Stop() {
+    running_.store(false);
+    if (loopThread_.joinable()) loopThread_.join();
+    if (aimbotThread_.joinable()) aimbotThread_.join();
+}
 
 void GameReader::LoopThread() {
-    float screenW = 0, screenH = 0; int failStreak = 0;
+    float screenW = 0, screenH = 0;
+    int failStreak = 0;
+    grLog("LoopThread: iniciado");
     while (running_.load()) {
-        task_t t = T();
-        if (!t) { taskOk_.store(false); { std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0); } AttachTask(); std::this_thread::sleep_for(std::chrono::milliseconds(500)); continue; }
-        taskOk_.store(true);
-        u64 mg = mg_.load();
-        bool mg_valid = mg && ValidateMG(t, mg);
-        if (!mg_valid) {
-            int cooldown = (g_mg_fail_streak >= kMgFailBackoffAfter) ? kMgResolveCooldownSlowMs : kMgResolveCooldownMs;
-            bool should_resolve = false;
-            {
-                std::lock_guard<std::mutex> lk(g_mg_resolve_mu);
-                auto now = std::chrono::steady_clock::now();
-                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_mg_resolve).count() >= cooldown) should_resolve = true;
-            }
-            if (!should_resolve) {
+        try {
+            task_t t = T();
+            if (!t) {
+                taskOk_.store(false);
                 { std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0); }
-                ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue;
+                AttachTask();
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
             }
-            u64 budget_ms = (g_mg_attempts == 0) ? 45000ULL : 5000ULL;
-            u64 deadline = now_ms() + budget_ms;
-            g_mg_attempts++;
-            u64 gf = 0;
-            mg = ResolveMatchGame(t, gf, deadline);
-            mg_.store(mg); gf_.store(gf);
-            { std::lock_guard<std::mutex> lk(g_mg_resolve_mu); g_last_mg_resolve = std::chrono::steady_clock::now(); }
-            if (mg) {
-                g_mg_fail_streak = 0; failStreak = 0;
-                if (!g_mg_logged.load()) {
-                    if (g_mg_logged.exchange(true) == false) {
+            taskOk_.store(true);
+            if (!g_loop_heartbeat_logged.exchange(true)) grLog("LoopThread: task port OK, iniciando busca de MatchGame");
+
+            u64 mg = mg_.load();
+            u64 gf = gf_.load();
+            bool mg_valid = mg && ValidateMG(t, mg);
+            if (!mg_valid) {
+                int cooldown = (g_mg_fail_streak >= kMgFailBackoffAfter) ? kMgResolveCooldownSlowMs : kMgResolveCooldownMs;
+                bool should_resolve = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mg_resolve_mu);
+                    auto now = std::chrono::steady_clock::now();
+                    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_last_mg_resolve).count() >= cooldown) should_resolve = true;
+                }
+                if (!should_resolve) {
+                    { std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0); }
+                    ReleaseTask(t);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    continue;
+                }
+                u64 budget_ms = (g_mg_attempts == 0) ? 45000ULL : 5000ULL;
+                u64 deadline = now_ms() + budget_ms;
+                g_mg_attempts++;
+                u64 newGf = 0;
+                mg = ResolveMatchGame(t, newGf, deadline);
+                gf = newGf;
+                mg_.store(mg);
+                gf_.store(gf);
+                { std::lock_guard<std::mutex> lk(g_mg_resolve_mu); g_last_mg_resolve = std::chrono::steady_clock::now(); }
+                if (mg) {
+                    g_mg_fail_streak = 0;
+                    failStreak = 0;
+                    if (!g_mg_logged.exchange(true)) {
                         char buf[128];
                         snprintf(buf, sizeof(buf), "MatchGame resolvido em 0x%llx (attempt=%d)", (unsigned long long)mg, g_mg_attempts);
                         grLog(buf);
                     }
-                }
-            } else {
-                g_mg_fail_streak++;
-                if (++failStreak > 60) {
-                    taskOk_.store(false); InvalidateTask(); failStreak = 0; AttachTask();
-                    std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0);
+                } else {
+                    g_mg_fail_streak++;
+                    if (++failStreak > 60) {
+                        taskOk_.store(false);
+                        InvalidateTask();
+                        failStreak = 0;
+                        AttachTask();
+                        std::lock_guard<std::mutex> lk(mu_);
+                        entities_.clear();
+                        count_.store(0);
+                    }
                 }
             }
-        }
-        if (mg) {
-            u64 local = 0; std::vector<PlayerRow> rows; int n = WalkPlayers(t, mg, local, rows);
-            if (n == 0) {
-                g_mg_bad_attempts++;
-                if (g_mg_bad_attempts >= kMgBadThreshold) {
-                    char buf[128];
-                    snprintf(buf, sizeof(buf), "MG guard: %d ciclos sem jogadores, invalidando mg=0x%llx", g_mg_bad_attempts, (unsigned long long)mg);
-                    grLog(buf);
-                    mg_.store(0); g_mg_bad_attempts = 0;
-                    std::lock_guard<std::mutex> lk(g_stateMu); g_cached_list_addr = 0;
-                }
-            } else g_mg_bad_attempts = 0;
 
-            local_.store(local); count_.store(n);
-            oll_screen_size(screenW, screenH); if (screenW < 1 || screenH < 1) { screenW = 390; screenH = 844; }
-            std::vector<FFEntity> ents; const PlayerRow* localRow = nullptr;
-            for (const auto& r : rows) { if (r.address == local) { localRow = &r; break; } }
-            for (const auto& r : rows) {
-                if (r.address == local || !r.have_transform) continue;
-                FFEntity e{}; e.address = r.address; e.health = r.health; e.team = r.team;
-                float fx, fy, hx, hy;
-                bool fok = localRow && W2S(r.x, r.y, r.z, localRow->x, localRow->y, localRow->z, localRow->pitch, localRow->yaw, screenW, screenH, fx, fy);
-                bool hok = localRow && W2S(r.x, r.y + 1.6f, r.z, localRow->x, localRow->y, localRow->z, localRow->pitch, localRow->yaw, screenW, screenH, hx, hy);
-                if (!fok || !hok || hx < -100 || hx > screenW + 100 || fy < -100 || hy > screenH + 100) continue;
-                e.screen_x = fx; e.screen_y = fy; e.head_x = hx; e.head_y = hy; e.visible = true;
-                if (localRow) { float dx = r.x - localRow->x, dy = r.y - localRow->y, dz = r.z - localRow->z; e.distance = sqrtf(dx*dx + dy*dy + dz*dz); } else e.distance = -1.0f;
-                if (r.name[0]) { strncpy(e.name, r.name, sizeof(e.name) - 1); e.name[sizeof(e.name) - 1] = 0; } else { e.name[0] = 0; }
-                ents.push_back(e);
+            if (mg) {
+                u64 local = 0;
+                std::vector<PlayerRow> rows;
+                int n = WalkPlayers(t, mg, gf, local, rows);
+                if (n == 0) {
+                    g_mg_bad_attempts++;
+                    if (g_mg_bad_attempts >= kMgBadThreshold) {
+                        char buf[128];
+                        snprintf(buf, sizeof(buf), "MG guard: %d ciclos sem jogadores, invalidando mg=0x%llx", g_mg_bad_attempts, (unsigned long long)mg);
+                        grLog(buf);
+                        mg_.store(0);
+                        g_mg_bad_attempts = 0;
+                        std::lock_guard<std::mutex> lk(g_stateMu);
+                        g_cached_list_addr = 0;
+                    }
+                } else {
+                    g_mg_bad_attempts = 0;
+                }
+
+                local_.store(local);
+                count_.store(n);
+                oll_screen_size(screenW, screenH);
+                if (screenW < 1 || screenH < 1) { screenW = 390; screenH = 844; }
+
+                // camera do player local (MainCameraTransform) -> origem e angulos do W2S
+                const PlayerRow* localRow = nullptr;
+                for (const auto& r : rows) if (r.address == local) { localRow = &r; break; }
+
+                Vec3 camPos = {0, 0, 0};
+                float viewPitch = 0, viewYaw = 0;
+                float viewFov = GetConfig().fov;
+                bool haveView = false;
+                if (localRow) {
+                    Quat camRot;
+                    if (localRow->camTransform && ReadTransformWorld(t, localRow->camTransform, camPos, camRot)) {
+                        QuatToAngles(camRot, viewPitch, viewYaw);
+                        haveView = true;
+                    } else {
+                        camPos = { localRow->x, localRow->y, localRow->z };
+                        viewPitch = localRow->pitch;
+                        viewYaw = localRow->yaw;
+                        haveView = true;
+                    }
+                }
+
+                std::vector<FFEntity> ents;
+                for (const auto& r : rows) {
+                    if (r.address == local || !r.have_transform) continue;
+                    if (!haveView) continue;
+                    FFEntity e{};
+                    e.address = r.address;
+                    e.health = r.health;
+                    e.team = r.team;
+                    float fx, fy, hx, hy;
+                    bool fok = W2S(r.x, r.y, r.z, camPos.x, camPos.y, camPos.z, viewPitch, viewYaw, viewFov, screenW, screenH, fx, fy);
+                    bool hok = W2S(r.x, r.y + 1.6f, r.z, camPos.x, camPos.y, camPos.z, viewPitch, viewYaw, viewFov, screenW, screenH, hx, hy);
+                    if (!fok || !hok || hx < -100 || hx > screenW + 100 || fy < -100 || hy > screenH + 100) continue;
+                    e.screen_x = fx; e.screen_y = fy;
+                    e.head_x = hx;   e.head_y = hy;
+                    e.visible = true;
+                    float dx = r.x - camPos.x, dy = r.y - camPos.y, dz = r.z - camPos.z;
+                    e.distance = sqrtf(dx*dx + dy*dy + dz*dz);
+                    if (r.name[0]) { strncpy(e.name, r.name, sizeof(e.name) - 1); e.name[sizeof(e.name) - 1] = 0; }
+                    ents.push_back(e);
+                }
+                { std::lock_guard<std::mutex> lk(mu_); entities_ = std::move(ents); }
+            } else {
+                std::lock_guard<std::mutex> lk(mu_);
+                entities_.clear();
+                count_.store(0);
             }
-            { std::lock_guard<std::mutex> lk(mu_); entities_ = std::move(ents); }
-        } else { std::lock_guard<std::mutex> lk(mu_); entities_.clear(); count_.store(0); }
-        ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            ReleaseTask(t);
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        } catch (...) {
+            grLog("LoopThread: EXCECAO capturada, reiniciando loop");
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 }
 
 void GameReader::AimbotThread() {
     while (running_.load()) {
-        task_t t = T();
-        if (!t) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); continue; }
-        FFConfig cfg = GetConfig(); u64 local = local_.load();
-        if (!cfg.aimbot || !local) { ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
-        u64 mg = mg_.load(); if (!mg) { ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
-        u64 localOut = 0; std::vector<PlayerRow> rows;
-        if (WalkPlayers(t, mg, localOut, rows) <= 0 || localOut != local) { ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
-        const PlayerRow* lp = nullptr; for (const auto& r : rows) if (r.address == local) { lp = &r; break; }
-        if (!lp || !lp->have_transform) { ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
-        float bestAng = cfg.aimbot_fov; u64 bestP = 0; float bestPitch = 0, bestYaw = 0;
-        for (const auto& r : rows) {
-            if (r.address == local || r.is_bot || r.team == lp->team || !r.have_transform) continue;
-            if (r.health <= 0.0f) continue;
-            float dx = r.x - lp->x; float dy = (r.y + 1.5f) - lp->y; float dz = r.z - lp->z;
-            float tp, ty; VecToAngles(dx, dy, dz, tp, ty); float ad = AngleDist(lp->pitch, lp->yaw, tp, ty);
-            if (ad < bestAng) { bestAng = ad; bestP = r.address; bestPitch = tp; bestYaw = ty; }
+        try {
+            task_t t = T();
+            if (!t) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); continue; }
+            FFConfig cfg = GetConfig();
+            u64 local = local_.load();
+            if (!cfg.aimbot || !local) { ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
+            u64 mg = mg_.load();
+            u64 gf = gf_.load();
+            if (!mg) { ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
+
+            u64 localOut = 0;
+            std::vector<PlayerRow> rows;
+            if (WalkPlayers(t, mg, gf, localOut, rows) <= 0 || localOut != local) {
+                ReleaseTask(t);
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
+            }
+            const PlayerRow* lp = nullptr;
+            for (const auto& r : rows) if (r.address == local) { lp = &r; break; }
+            if (!lp || !lp->have_transform) { ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
+
+            float bestAng = cfg.aimbot_fov;
+            u64 bestP = 0;
+            float bestPitch = 0, bestYaw = 0;
+            for (const auto& r : rows) {
+                if (r.address == local || r.is_bot || r.team == lp->team || !r.have_transform) continue;
+                if (r.have_health && r.health <= 0.0f) continue;
+                float dx = r.x - lp->x;
+                float dy = (r.y + 1.5f) - lp->y;
+                float dz = r.z - lp->z;
+                float tp, ty;
+                VecToAngles(dx, dy, dz, tp, ty);
+                float ad = AngleDist(lp->pitch, lp->yaw, tp, ty);
+                if (ad < bestAng) { bestAng = ad; bestP = r.address; bestPitch = tp; bestYaw = ty; }
+            }
+
+            if (bestP) {
+                // mira atual -> alvo, com slerp
+                Quat cur = {0, 0, 0, 1};
+                if (!ReadQuat(t, local + Offsets::Player_CurrentAimRotation, cur) || !QuatLooksValid(cur)) {
+                    if (!ReadQuat(t, local + Offsets::Player_AimRotation, cur) || !QuatLooksValid(cur)) cur = {0, 0, 0, 1};
+                }
+                Quat target = AnglesToQuat(bestPitch, bestYaw);
+                float s = cfg.aimbot_smooth < 1.0f ? 1.0f : cfg.aimbot_smooth;
+                Quat nq = QuatSlerp(cur, target, 1.0f / s);
+                bool ok = Wr(t, local + Offsets::Player_CurrentAimRotation, &nq, sizeof(nq));
+                if (!g_aim_logged.exchange(true)) {
+                    char buf[256];
+                    float np, ny;
+                    QuatToAngles(nq, np, ny);
+                    snprintf(buf, sizeof(buf),
+                             "DIAG aim write=%s cur=(%.2f,%.2f,%.2f,%.2f) target=(%.2f,%.2f,%.2f,%.2f) new=(%.2f,%.2f,%.2f,%.2f) ang=(%.1f,%.1f)",
+                             ok ? "OK" : "FAIL",
+                             cur.x, cur.y, cur.z, cur.w,
+                             target.x, target.y, target.z, target.w,
+                             nq.x, nq.y, nq.z, nq.w, np, ny);
+                    grLog(buf);
+                }
+            }
+            ReleaseTask(t);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } catch (...) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        if (bestP) {
-            u64 aimAddr = local + Offsets::Player_CurrentAimRotation; float cur[2] = { lp->pitch, lp->yaw }; Rd(t, aimAddr, cur, sizeof(cur));
-            float s = cfg.aimbot_smooth < 1.0f ? 1.0f : cfg.aimbot_smooth;
-            float np = NormalizeDelta180(NormalizeDelta180(bestPitch - cur[0]) / s + cur[0]);
-            float ny = NormalizeDelta180(NormalizeDelta180(bestYaw   - cur[1]) / s + cur[1]);
-            float out[2] = { np, ny }; Wr(t, aimAddr, out, sizeof(out));
-        }
-        ReleaseTask(t); std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
 } // namespace oll

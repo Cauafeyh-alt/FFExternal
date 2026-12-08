@@ -52,8 +52,6 @@ static NSString *GroupDir(void) {
     return nil;
 }
 
-// v9.11: writeMarker tenta HOME/Documents → App Group → /var/mobile.
-// HOME do FF é o único path que o sandbox garante escrita (uid 501).
 static BOOL writeMarker(NSString *name, NSString *body) {
     NSMutableArray<NSString*> *candidates = [NSMutableArray array];
     const char *home = getenv("HOME");
@@ -204,6 +202,7 @@ static void FFReadSharedConfig(oll::FFConfig& out) {
     if (d[@"aimbot"])         out.aimbot        = [d[@"aimbot"] boolValue];
     if (d[@"aimbot_fov"])     out.aimbot_fov    = [d[@"aimbot_fov"] floatValue];
     if (d[@"aimbot_smooth"])  out.aimbot_smooth = [d[@"aimbot_smooth"] floatValue];
+    if (d[@"fov"])            out.fov           = [d[@"fov"] floatValue]; // v9.22
 }
 
 static void FFSyncConfigLoop(void) {
